@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="docs/JRP_SPEC.md">JRP/1.1 Protocol Spec (CC0/MIT)</a> · <a href="docs/wave5_cli.md">Controlled CLI Guide</a> · <a href="AGENTS.md">Architecture Map</a> · <a href="CHANGELOG.md">Changelog</a>
+  <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="PROTOCOL.md">Protocol Contract</a> · <a href="PROTOCOL_ZH.md">协议契约</a> · <a href="docs/JRP_SPEC.md">JRP/1.1 Protocol Spec (CC0/MIT)</a> · <a href="docs/wave5_cli.md">Controlled CLI Guide</a> · <a href="AGENTS.md">Architecture Map</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 ---
