@@ -542,7 +542,7 @@ class TestPatchMatcherAndCatalog(unittest.TestCase):
                 grounder.locate(png_bytes=scene_png, query="nonexistent_anchor", hwnd=4242)
 
             # Default anchor_dir resolves under JIZAI_HOME/anchors
-            fake_home = tmp_path / "jizai_home_test"
+            fake_home = (tmp_path / "jizai_home_test").resolve()
             with mock.patch.dict(os.environ, {ENV_HOME: str(fake_home)}):
                 default_catalog = AnchorCatalog()
                 self.assertEqual(default_catalog.anchor_dir, fake_home / "anchors")

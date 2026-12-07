@@ -117,7 +117,8 @@ class _FakeUser32:
         ihwnd = int(hwnd)
         self.timeout_calls.append((ihwnd, int(msg), int(flags), int(timeout_ms)))
         if ihwnd in self.timeout_hwnds:
-            ctypes.set_last_error(ERROR_TIMEOUT)
+            if hasattr(ctypes, "set_last_error"):
+                ctypes.set_last_error(ERROR_TIMEOUT)
             return 0
         if msg == WM_GETTEXT:
             text = self.texts.get(ihwnd, "")[: max(0, int(wparam) - 1)]

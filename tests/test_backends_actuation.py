@@ -152,8 +152,12 @@ class TestPixelAndStructHelpers(unittest.TestCase):
             bgra_to_rgba(b"\x00\x01\x02")
 
     def test_win32_input_struct_size_and_protocol_surface(self) -> None:
-        # Win32 INPUT struct is 28 bytes on x86 and 40 bytes on x64
-        self.assertIn(ctypes.sizeof(_INPUT), (28, 40))
+        # Win32 INPUT struct is 28 bytes on x86 and 40 bytes on x64 (Windows LLP64);
+        # on POSIX LP64, ctypes.c_ulong is 8 bytes so sizeof(_INPUT) is larger.
+        if sys.platform == "win32":
+            self.assertIn(ctypes.sizeof(_INPUT), (28, 40))
+        else:
+            self.assertGreaterEqual(ctypes.sizeof(_INPUT), 28)
         # Verify production classes expose the expected methods without instantiating Win32InputBackend
         self.assertTrue(hasattr(Win32CaptureBackend, "capture_window"))
         self.assertTrue(hasattr(Win32InputBackend, "click"))

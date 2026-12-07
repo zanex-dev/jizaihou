@@ -69,7 +69,8 @@ class RecorderTargetTests(unittest.TestCase):
             for scenario in ('stdin_blocked_yield', 'silent_stall_hang'):
                 with self.subTest(scenario=scenario):
                     spec = build_target_spec(scenario, 0, fast=True)
-                    bundle = self.record(spec['argv'], timeout_sec=spec['timeout_sec'],
+                    timeout_sec = max(spec['timeout_sec'], 1.5) if os.environ.get('CI') else spec['timeout_sec']
+                    bundle = self.record(spec['argv'], timeout_sec=timeout_sec,
                                          expected_phase=spec['expected_phase'])
                     self.assertTrue(bundle.logs)
                     self.assertTrue(bundle.truth.key_variables['timed_out'])

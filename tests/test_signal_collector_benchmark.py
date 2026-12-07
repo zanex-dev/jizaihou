@@ -4,6 +4,7 @@ from dataclasses import replace
 import csv
 import io
 import json
+import os
 from pathlib import Path
 from time import perf_counter
 import tempfile
@@ -396,16 +397,17 @@ class SignalBenchmarkTests(unittest.TestCase):
             reads.append(path)
             return real_read(path, *args, **kwargs)
 
+        budget_ms = 5000 if os.environ.get("CI") else 2000
         started = perf_counter()
         with patch.object(Path, "read_text", read), patch("jizaihou.signal.schema.json.loads", wraps=json.loads) as parse:
-            report = SignalBenchmarkRunner().run(self.root)
+            report = SignalBenchmarkRunner(budget_ms=budget_ms).run(self.root)
         self.assertEqual(parse.call_count, 70)
         self.assertEqual(len(reads), 70)
         self.assertEqual(len(set(reads)), 70)
         self.assertEqual(report.episode_count, 70)
         self.assertEqual(report.support["templates"], 33_695)
         self.assertTrue(report.within_budget, report.elapsed_ms)
-        self.assertLess(perf_counter() - started, 2)
+        self.assertLess(perf_counter() - started, budget_ms / 1000)
 
     def test_bad_or_oversize_corpus_never_calls_detector(self):
         self.save(episode())

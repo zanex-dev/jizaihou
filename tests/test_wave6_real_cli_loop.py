@@ -97,7 +97,7 @@ class RealCliTests(unittest.TestCase):
 
     def test_worktree_subdirectory_and_external_frozen_root(self):
         with tempfile.TemporaryDirectory() as tmp, JizaiSQLiteHub(':memory:') as hub:
-            root = Path(tmp); repo = self.repo(root); linked = root/'linked'
+            root = Path(tmp).resolve(); repo = self.repo(root); linked = root/'linked'
             subprocess.run(['git', 'worktree', 'add', '--detach', str(linked), 'HEAD'], cwd=repo, check=True, capture_output=True)
             bridge = RunEventBridge(hub); runner = ControlledCliRunner(bridge)
             try:
@@ -109,7 +109,7 @@ class RealCliTests(unittest.TestCase):
                     snap = self.wait(bridge, rid)
                     self.assertEqual(snap['state'], 'waiting', snap)
                     expected = frozen_root or Path(subprocess.check_output(['git', 'rev-parse', '--absolute-git-dir'], cwd=cwd).decode().strip())/'jizai-review'
-                    self.assertEqual(Path(snap['result']['frozen_dir']), expected/rid)
+                    self.assertEqual(Path(snap['result']['frozen_dir']).resolve(), (expected/rid).resolve())
                     self.assertEqual(snap['result']['changed_files'], ['a.txt']); self.assertEqual(snap['result']['untracked_files'], ['new.txt'])
             finally:
                 runner.close()

@@ -148,7 +148,7 @@ class SignalSchemaTests(unittest.TestCase):
 
     def test_resolve_corpus_precedence_without_creating_directories(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             env = {"JIZAIHOU_HOME": str(root / "env")}
             self.assertEqual(resolve_corpus_dir(root / "explicit", home=root / "arg", env=env), root / "explicit")
             self.assertEqual(resolve_corpus_dir(home=root / "arg", env=env), root / "arg" / "signal_corpus")
