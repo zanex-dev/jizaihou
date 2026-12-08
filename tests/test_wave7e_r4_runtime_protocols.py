@@ -25,6 +25,7 @@ class RuntimeProtocolRegressions(unittest.TestCase):
             with self.subTest(cancel_pending=cancel_pending):
                 runner = VisualAnchorRunner(Mock(), Mock(), Mock())
                 ready, release, barrier = threading.Event(), threading.Event(), threading.Barrier(2)
+                loser_done = threading.Event()
                 original_start = threading.Thread.start
                 threads, outcomes = [], []
 
@@ -41,6 +42,7 @@ class RuntimeProtocolRegressions(unittest.TestCase):
                         outcomes.append(runner.schedule_watch('same', VisualStepRule(hwnd=1), interval_sec=1))
                     except ValueError as exc:
                         outcomes.append(exc)
+                        loser_done.set()
 
                 workers = [threading.Thread(target=schedule) for _ in range(2)]
                 with patch.object(runner, 'execute_rule', return_value={'triggered': False}) as execute, \
@@ -53,6 +55,7 @@ class RuntimeProtocolRegressions(unittest.TestCase):
                             runner.cancel_job('same', timeout_sec=0)
                             with self.assertRaises(ValueError):
                                 runner.schedule_watch('same', VisualStepRule(hwnd=1), interval_sec=1)
+                        self.assertTrue(loser_done.wait(3))
                     finally:
                         release.set()
                         for worker in workers:
