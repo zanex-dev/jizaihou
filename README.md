@@ -1,7 +1,7 @@
 <h1 align="center">Jizaihou (自在法)</h1>
 
 <p align="center">
-  <strong>Zero-Dependency Python 3.15+ Universal Software Bridge, Tiered Desktop Actuation &amp; 0-Token Dual-Track Signal Microkernel (<code>v0.9.0</code>) — Bypassing Brittle Full-Screen Clicking with JRP/1.1 In-Place State Slots, 4-Tier Waterfall Actuation, Streaming Log/Process Distillation, and Staging-Gated OODA Control.</strong>
+  <strong>A zero-dependency automation tool that lets AI control and monitor local desktop apps and browsers through native interfaces—instead of fragile full-screen screenshots and blind mouse clicking (<code>v0.9.0</code>).</strong>
 </p>
 
 <p align="center">
@@ -16,6 +16,16 @@
 <p align="center">
   <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="PROTOCOL.md">Protocol Contract</a> · <a href="PROTOCOL_ZH.md">协议契约</a> · <a href="docs/JRP_SPEC.md">JRP/1.1 Protocol Spec (MIT)</a> · <a href="docs/wave5_cli.md">Controlled CLI Guide</a> · <a href="AGENTS.md">Architecture Map</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
+
+Most AI computer-use tools take full-screen screenshots on every step, guess pixel coordinates, and burn tokens watching logs—breaking the moment a window moves. **`jizaihou`** flips that around: it connects straight to an app's own interface, browser debugging port, or OS UI controls first, and only falls back to matching tiny button images when a closed-source app truly leaves no other door open.
+
+- **Use the App's Front Door First, Not Blind Clicking**: Prefers direct software hooks, browser controls, and native Windows UI controls for fast, accurate actions—and uses lightweight small-patch anchors only as a last resort.
+- **Watch Long Local Jobs at 0 Tokens**: Monitors local builds, renders, AI inference, or cross-tool runs without feeding noisy logs to your LLM, escalating only a tiny summary when something actually stalls, fails, or needs your decision.
+- **Safe by Default, Hands Off When You Touch the Mouse**: Runs 100% locally with zero third-party packages, blocks password fields and risky silent retries, logs every action in a tamper-evident audit chain, and immediately yields control the instant you move your mouse or press a key.
+
+👉 Ready to try it? Jump straight to [60-Second Quick Start](#-60-second-quick-start).
+
+> 💡 **Reading Tip**: Everything above the divider is written in plain language so you can quickly see what this does and how to try it. Below the divider are deeper architecture, protocol, and security details. If any term or mechanism feels unfamiliar, just ask your AI assistant to explain it in plain English. If you are an **AI coding agent or system integrator**, jump straight to [AGENTS.md](AGENTS.md) and [PROTOCOL.md](PROTOCOL.md).
 
 ---
 

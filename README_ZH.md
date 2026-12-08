@@ -1,7 +1,7 @@
 <h1 align="center">Jizaihou (自在法)</h1>
 
 <p align="center">
-  <strong>纯 Python 3.15+ 零依赖通用软件神经桥接层、四级桌面执行瀑布流与 0-Token 双轨信号微内核（<code>v0.9.0</code>）—— 以 JRP/1.1 原位状态槽、四层通道瀑布、流式体征/日志脱水和隔离晋升 OODA 控制环，终结高损耗全屏盲点像素。</strong>
+  <strong>让 AI 优先用软件原生接口（而不是盲目全屏截屏乱点鼠标）来安全、稳定操控与监控本地桌面软件和浏览器的零依赖自动化工具（<code>v0.9.0</code>）。</strong>
 </p>
 
 <p align="center">
@@ -16,6 +16,16 @@
 <p align="center">
   <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="PROTOCOL_ZH.md">协议与嵌合契约</a> · <a href="PROTOCOL.md">Protocol Contract</a> · <a href="docs/JRP_SPEC.md">JRP/1.1 协议规范 (MIT)</a> · <a href="docs/wave5_cli.md">受控 CLI 指南</a> · <a href="AGENTS.md">架构导览</a> · <a href="CHANGELOG_ZH.md">更新日志</a>
 </p>
+
+市面上的桌面 AI 代理大多靠“每步截全屏 + 猜坐标点鼠标”，又慢又费 Token，窗口一挪位就点歪。**`jizaihou`（自在法）**换了条更稳的路：优先直连软件自己的内部接口、浏览器和系统原生控件，实在没有接口的闭源软件才退回局部小图定位兜底。
+
+- **先走软件正门，不靠截屏盲点**：能直接读写软件状态、调浏览器或系统控件就绝不盲点像素，操作更快更准、不随窗口缩放或移位翻车。
+- **本地盯任务不烧 Token，出事再叫 AI**：盯编译、渲染、本地大模型推理或跨工具流程时稳态零 Token 消耗，只有真的卡死、报错或需要你拍板时，才发一段极简摘要叫醒 AI。
+- **默认克制防乱来，你动键鼠立刻让权**：纯 Python 标准库零外部依赖、只在本机运行，自动拦截密码框和危险的静默重试；全程记录防篡改操作日志，你只要一碰鼠标或键盘，它立刻停手让权。
+
+👉 想直接试跑？跳到 [60 秒快速上手](#-60-秒快速上手)。
+
+> 💡 **阅读提示**：分割线以上尽量用大白话讲清它能干嘛、怎么上手；分割线以下是偏深入的原理、架构与安全细节。如果看到任何没看懂的术语或机制，直接把本页或协议文件发给你的 AI 助手，让它用白话给你讲清楚就行。如果你是来接入、审计或二次开发的 **AI 编程助手 / 架构师**，请直接阅读 [AGENTS.md](AGENTS.md) 与 [PROTOCOL_ZH.md](PROTOCOL_ZH.md)。
 
 ---
 
