@@ -10,7 +10,7 @@
 
 ## [0.9.0] - 2026-12-07 — 公开首发版：双轨 0-Token 信号微内核、JRP/1.1 事件交棒、纯 ctypes COM UIA、候选隔离晋升与全栈加固
 
-**`jizaihou`（自在法）** 基于 Python `>= 3.15` 纯标准库（`dependencies = []`）的首个公开开源版本，完整贯通四级桌面执行瀑布流、冻结双轨 0-Token 信号微内核、`JRP/1.1` 事件驱动受控 CLI 闭环、纯 `ctypes` COM STA `IUIAutomation` 以及 `CandidateStagingGate` 候选隔离晋升门禁（裸核与全插件双模式 **`654/654` 项单测在 `-W error::ResourceWarning` 下全绿通过**）。
+**`jizaihou`（自在法）** 基于 Python `>= 3.15` 纯标准库（`dependencies = []`）的首个公开源码版本，完整贯通四级桌面执行瀑布流、冻结双轨 0-Token 信号微内核、`JRP/1.1` 事件驱动受控 CLI 闭环、纯 `ctypes` COM STA `IUIAutomation` 以及 `CandidateStagingGate` 候选隔离晋升门禁（裸核与全插件双模式 **`654/654` 项单测在 `-W error::ResourceWarning` 下全绿通过**）。
 
 ### 新增与升级
 - **双轨 0-Token 信号微内核（`jizaihou/signal/`、`jizaihou/vision/signal_source.py`）**：
@@ -21,7 +21,7 @@
   - 新增 `CandidateStagingGate`（`compiler/staging.py`）与 SQLite `automation_candidates` 表：顾问补丁与提炼技能一律先入隔离暂存区（`pending_review`），经空白名单 fail-closed 校验、基线摘要冲突检测与单 `IMMEDIATE` 事务 CAS 原子晋升并入审计链。
   - `OodaController` 升级为按 `(session_id, target_id)` 隔离的多路并发控制（全局顾问配额、连续失败指数退避、迟到结果作废）；`SignalRuleTrigger` 按 `(target_id, rule_id)` 隔离熔断器，遇 `outcome_unknown` 永久阻断不自动重放。
 - **`JRP/1.1` 事件桥接与受控 CLI 闭环（`jizaihou/protocol/run_events.py`、`jizaihou/launcher/cli_runner.py`、`docs/JRP_SPEC.md`）**：
-  - 协议升版至 `JRP/1.1`（保留 20 个旧方法，新增 `jrp.listen`、`jrp.snapshot`、`jrp.respond` 共 23 方法），提供 128 事件环形缓冲、游标过期自动重同步、可写/事件监听强制鉴权及 SQLite `cli_runs`/`cli_handoffs` 事务去重；正式确立《JRP/1.1 协议规范文档》与单文件薄适配器模板采用 **`CC0-1.0 OR MIT`** 双许可分离。
+  - 协议升版至 `JRP/1.1`（保留 20 个旧方法，新增 `jrp.listen`、`jrp.snapshot`、`jrp.respond` 共 23 方法），提供 128 事件环形缓冲、游标过期自动重同步、可写/事件监听强制鉴权及 SQLite `cli_runs`/`cli_handoffs` 事务去重；正式确立《JRP/1.1 协议规范文档》（`docs/JRP_SPEC.md`）与三个跨进程独立客户端模板生成输出（`node_preload`、`blender_addon`、`godot_autoload`）采用纯 **`MIT`** 许可（`python_embed` 依赖内核运行时，无 MIT 豁免）。
   - 新增 `ControlledRunProfile` 与 `jizai run {demo,exec,watch,card,snapshot,respond}`，打通「受控实现 → Git 整树冻结评审 → 跨窗口确定性审批」闭环（固定 `shell=False`、`stdin=DEVNULL` 与敏感变量过滤白名单）。
 - **纯 `ctypes` COM STA UIA 与非阻塞 Win32 后端（`jizaihou/backends/win32_uia.py`、`jizaihou/channels/tier2_uia.py`）**：
   - `Win32NativeUiaBackend` 全量改用 `SendMessageTimeoutW(..., SMTO_ABORTIFHUNG)`，拦截密码框/只读/禁用控件与挂起超时。

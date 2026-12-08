@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,8 +8,9 @@ version = "0.9.0"
 description = "Jizaihou (自在法) — Zero-dependency Python 3.15+ universal software bridge, tiered desktop actuation, dual-track 0-token signal microkernel, and JRP/1.1 reality protocol"
 readme = "README.md"
 requires-python = ">=3.15"
-license = { file = "LICENSE" }
-authors = [{ name = "zanex" }]
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE"]
+authors = [{ name = "zanex-dev" }]
 keywords = [
     "ai-agent",
     "computer-use",
@@ -35,6 +36,7 @@ classifiers = [
 [project.urls]
 Homepage = "https://github.com/zanex-dev/jizaihou"
 Repository = "https://github.com/zanex-dev/jizaihou"
+Author = "https://github.com/zanex-dev"
 Issues = "https://github.com/zanex-dev/jizaihou/issues"
 Changelog = "https://github.com/zanex-dev/jizaihou/blob/main/CHANGELOG.md"
 

@@ -352,6 +352,16 @@ class TestJrpAdapterEmitter(unittest.TestCase):
             self.assertIn("mount_reality_slot", py_src)
             self.assertIn("auto_announce=True", py_src)
 
+            for source in (node_src, blender_src, godot_src):
+                self.assertIn("SPDX-License-Identifier: MIT", source.splitlines()[0])
+                self.assertIn("Copyright (c) 2026 zanex-dev (https://github.com/zanex-dev/jizaihou)", source)
+            self.assertIn("SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0", py_src.splitlines()[0])
+            self.assertNotIn("SPDX-License-Identifier: MIT", py_src)
+            self.assertIn("Copyright (c) 2026 zanex-dev (https://github.com/zanex-dev/jizaihou)", py_src)
+            self.assertIn("https://polyformproject.org/licenses/noncommercial/1.0.0", py_src)
+            notice = (Path(__file__).resolve().parents[1] / "LICENSE").read_text(encoding="utf-8").splitlines()[2]
+            self.assertIn("# " + notice, py_src.splitlines())
+
             # Non-destructive versioning: never overwrite existing file
             node_v1 = emitter.emit("node_preload", out_dir, app_name="electron_demo", port=19011)
             node_v2 = emitter.emit("node_preload", out_dir, app_name="electron_demo", port=19012)

@@ -1,16 +1,16 @@
 # JRP/1.1 — Jizai Reality Protocol（自在干涉协议）开放标准规范
 
-> **版本**：`1.1` | **传输层**：Loopback TCP + NDJSON (JSON-RPC 2.0) | **方法数**：`23`（状态干涉 `20` + 运行事件交棒 `3`）
-> **协议文档与薄适配器许可**：`CC0-1.0 OR MIT`（见下方双许可声明）
+> **版本**：`1.1` · **作者**：[`琢玹 (zanex-dev)`](https://github.com/zanex-dev) · **源仓**：[`zanex-dev/jizaihou`](https://github.com/zanex-dev/jizaihou) · **传输层**：Loopback TCP + NDJSON (JSON-RPC 2.0) · **方法数**：`23`（状态干涉 `20` + 运行事件交棒 `3`）
+> **双许可边界**：本规范、`*PROTOCOL*.md` 与三个跨进程独立客户端模板的生成输出（`node_preload`、`blender_addon`、`godot_autoload`）按纯 [MIT](https://spdx.org/licenses/MIT.html) 开放。Copyright (c) 2026 zanex-dev；再分发须保留版权与许可声明。`adapter_emitter.py` 生成器源码、依赖运行时的 `python_embed` helper 与整个内核均受 **`PolyForm-Noncommercial-1.0.0`** 非商业源码可见许可（[`../LICENSE`](../LICENSE)）约束，不享受 MIT 豁免。
 
 ---
 
 ## 0. 协议规范与引擎代码的双许可声明（Dual-License Separation）
 
-为了让任何开源或商业桌面软件、游戏引擎、创作工具都能零法务顾虑地接入或独立实现 **JRP/1.1** 插槽，本协议采用**规范开放、引擎受控**的双许可分离策略：
+为便于桌面软件、游戏引擎与创作工具按 MIT 条款接入或独立实现 **JRP/1.1** 插槽，本协议采用**规范开放、引擎受控**的许可分离策略：
 
-- **本协议规范文档（`docs/JRP_SPEC.md`）与单文件薄适配器参考实现**（包括 `JrpAdapterEmitter` 生成的 `node_preload`、`blender_addon`、`godot_autoload`、`python_embed` 模板）：以 **`CC0-1.0`（公有领域）或 `MIT` 协议**任选其一开放。你可以在任意开源或商业软件中自由实现、修改、分发 JRP/1.1 服务端与客户端，无需商业授权。
-- **`jizaihou` 微内核引擎本仓源码**（`jizaihou/`）：继续受仓库根目录 [LICENSE](../LICENSE)（**`PolyForm Noncommercial 1.0.0`**）保护；商业集成微内核源码请另行联系作者获取授权。
+- **MIT 白名单**：本规范、`*PROTOCOL*.md` 与 `JrpAdapterEmitter` 生成的三个跨进程独立客户端模板输出（`node_preload`、`blender_addon`、`godot_autoload`）以纯 [MIT](https://spdx.org/licenses/MIT.html) 开放，复制或再分发本协议规范、模板及其实质部分时须保留版权与许可声明。Copyright (c) 2026 zanex-dev。
+- **默认范围**：除 MIT 白名单及自带声明的第三方材料外，全仓其余文件，包括 `adapter_emitter.py` 生成器源码、依赖 `jizaihou` 运行时的 `python_embed` helper 模板和整个内核，均受 [LICENSE](../LICENSE)（**PolyForm Noncommercial License 1.0.0**）非商业源码可见许可约束；超出 Permitted Purpose 的使用须事先取得 zanex-dev 书面授权。
 
 ---
 
@@ -125,6 +125,8 @@
 
 Python 3.15+ 开源项目可通过以下真实签名接入 JRP/1.1，使 AI Agent 通过 `jizai trainer` 或 MCP 工具读取与安全修改实时状态。先由宿主设置随机密钥环境变量 `JRP_AUTH_TOKEN`：
 
+> 此示例调用 PolyForm NC 运行时，使用内核须遵守其许可，不能据此主张 MIT 豁免。
+
 ```python
 from jizaihou import mount_reality_slot
 from os import environ
@@ -143,7 +145,7 @@ jizai trainer mutate --endpoint 127.0.0.1:<port> --auth-token "$JRP_AUTH_TOKEN" 
 jizai trainer undo --endpoint 127.0.0.1:<port> --auth-token "$JRP_AUTH_TOKEN"
 ```
 
-非 Python 生态可通过 `jizai trainer emit-adapter` 一键导出零依赖单文件 JRP/1.1 适配器（`node_preload`、`blender_addon`、`godot_autoload`、`python_embed`）。
+非 Python 生态可通过 `jizai trainer emit-adapter` 导出三个 MIT 跨进程独立客户端模板（`node_preload`、`blender_addon`、`godot_autoload`）；`python_embed` 则是依赖 `jizaihou` 运行时的 PolyForm NC helper，不属于 MIT 豁免。
 
 ---
 

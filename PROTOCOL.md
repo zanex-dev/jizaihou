@@ -1,9 +1,12 @@
 # Jizaihou (自在法) — Integration Protocol & Architecture Contract (`v0.9.0`)
 
-**English** · [简体中文](PROTOCOL_ZH.md) · [README](README.md) · [README (中文)](README_ZH.md) · [JRP/1.1 Spec (CC0/MIT)](docs/JRP_SPEC.md) · [Architecture Map](AGENTS.md) · [Changelog](CHANGELOG.md)
+<p align="center">
+  <strong>English</strong> · <a href="PROTOCOL_ZH.md">简体中文</a> · <a href="README.md">README</a> · <a href="README_ZH.md">README (中文)</a> · <a href="docs/JRP_SPEC.md">JRP/1.1 Spec (MIT)</a> · <a href="AGENTS.md">Architecture Map</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="LICENSE">License</a>
+</p>
 
-> **Package**: `jizaihou` `v0.9.0` · **Runtime**: Python `>= 3.15` pure standard library (`dependencies = []`) · **CLI**: `jizai`
-> **Dual License**: Microkernel source (`jizaihou/`) under `PolyForm-Noncommercial-1.0.0` ([LICENSE](LICENSE)); `JRP/1.1` spec ([docs/JRP_SPEC.md](docs/JRP_SPEC.md)) & single-file thin adapters under `CC0-1.0 OR MIT`.
+> **Contract Baseline**: `jizaihou` **`v0.9.0`** · **Author**: [`zanex-dev`](https://github.com/zanex-dev) · **Repo**: [`zanex-dev/jizaihou`](https://github.com/zanex-dev/jizaihou) · **Runtime**: Python `>=3.15` (`dependencies = []`) · **CLI**: `jizai`
+> **License Boundary**: Public protocol specifications (`*PROTOCOL*.md`), `docs/JRP_SPEC.md`, and only the generated outputs of the three standalone cross-process client templates (`node_preload`, `blender_addon`, `godot_autoload`) are licensed under [MIT](https://spdx.org/licenses/MIT.html); retain the copyright and permission notice when copying or redistributing this specification, its templates, or substantial portions thereof. Except for this whitelist and third-party materials with their own notices, all other files remain under the **`PolyForm-Noncommercial-1.0.0`** Noncommercial Source-Available license ([`LICENSE`](LICENSE)); uses outside its Permitted Purpose require prior written authorization from zanex-dev. The `adapter_emitter.py` generator source, runtime-dependent `python_embed` helper, and entire kernel remain PolyForm NC and are not MIT-exempt.
+> **MIT Notice**: Copyright (c) 2026 zanex-dev. Retain the copyright and permission notice when redistributing.
 
 This document defines the authoritative integration contract for embedding, extending, or interoperating with **`jizaihou`** as a standalone microkernel or inside multi-kernel host runtimes.
 

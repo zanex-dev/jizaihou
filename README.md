@@ -8,13 +8,13 @@
   <a href="https://github.com/zanex-dev/jizaihou/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/zanex-dev/jizaihou/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="pyproject.toml"><img alt="Version 0.9.0" src="https://img.shields.io/badge/Version-0.9.0-38bdf8?style=flat-square" /></a>
   <a href="tests/"><img alt="Tests 654/654 passing" src="https://img.shields.io/badge/Tests-654%2F654%20Dual--Mode-brightgreen?style=flat-square" /></a>
-  <a href="LICENSE"><img alt="License: PolyForm NC 1.0 + JRP CC0/MIT" src="https://img.shields.io/badge/License-PolyForm%20NC%201.0%20%7C%20JRP%20CC0%2FMIT-e11d48?style=flat-square" /></a>
+  <a href="LICENSE"><img alt="License: PolyForm NC 1.0 + JRP MIT" src="https://img.shields.io/badge/License-PolyForm%20NC%201.0%20%7C%20JRP%20MIT-e11d48?style=flat-square" /></a>
   <a href="pyproject.toml"><img alt="Python 3.15+ (0 deps)" src="https://img.shields.io/badge/Python-3.15%2B%20(0%20deps)-3776AB?style=flat-square&logo=python&logoColor=white" /></a>
   <img alt="Stdio / 127.0.0.1 Only" src="https://img.shields.io/badge/Network-stdio%20%2F%20127.0.0.1%20only-059669?style=flat-square" />
 </p>
 
 <p align="center">
-  <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="PROTOCOL.md">Protocol Contract</a> · <a href="PROTOCOL_ZH.md">协议契约</a> · <a href="docs/JRP_SPEC.md">JRP/1.1 Protocol Spec (CC0/MIT)</a> · <a href="docs/wave5_cli.md">Controlled CLI Guide</a> · <a href="AGENTS.md">Architecture Map</a> · <a href="CHANGELOG.md">Changelog</a>
+  <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="PROTOCOL.md">Protocol Contract</a> · <a href="PROTOCOL_ZH.md">协议契约</a> · <a href="docs/JRP_SPEC.md">JRP/1.1 Protocol Spec (MIT)</a> · <a href="docs/wave5_cli.md">Controlled CLI Guide</a> · <a href="AGENTS.md">Architecture Map</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 ---
@@ -236,7 +236,7 @@ $env:JIZAIHOU_DISABLE_PLUGINS = "0"; python -B -W error::ResourceWarning -m unit
 All 7 microkernels share **zero hard cross-dependencies** — interlock the full stack or drop `jizaihou` standalone into any MCP/CLI workflow:
 
 - [`zanex-dev/jizaihou`](https://github.com/zanex-dev/jizaihou) (**自在法**, `v0.9.0`) — Universal Software Bridge, JRP/1.1, 4-Tier Actuation & 0-Token Signal Microkernel
-- [`zanex-dev/shinobu`](https://github.com/zanex-dev/shinobu) (**忍野忍**, `v1.5.0`) — Zero-Dependency AI Companion Runtime (Local Desktop + 7×24 Cloud-Edge)
+- [`zanex-dev/shinobu`](https://github.com/zanex-dev/shinobu) (**忍野忍**, `v1.6.0`) — Zero-Dependency AI Companion Runtime (Local Desktop + 7×24 Cloud-Edge)
 - [`zanex-dev/reiji-maigo`](https://github.com/zanex-dev/reiji-maigo) (**零时迷子**, `v0.4.0`) — Dual-Layer Bitemporal Working Memory & Three-Bee Swarm Microkernel
 - [`zanex-dev/rasen-fuukin`](https://github.com/zanex-dev/rasen-fuukin) (**螺旋风琴**, `v0.7.0`) — Prospective Intention, Fuzetsu Sandbox & VoI Whisper Microkernel
 - [`zanex-dev/acerola-orion`](https://github.com/zanex-dev/acerola-orion) (**雅赛劳拉莉昂**) — 7-Decimal Quota Astrolabe, 250s KV Warmth Radar & Immutable Version Vault
@@ -247,5 +247,6 @@ All 7 microkernels share **zero hard cross-dependencies** — interlock the full
 
 ## ⚖️ Dual Licensing
 
-- **`jizaihou` Microkernel Source Code (`jizaihou/`)**: Licensed under [**PolyForm Noncommercial License 1.0.0**](LICENSE) (`PolyForm-Noncommercial-1.0.0`). Free for personal, academic, research, and noncommercial use; commercial use requires prior written authorization from the author.
-- **JRP/1.1 Protocol Specification (`docs/JRP_SPEC.md`) & Single-File Thin Adapter Templates (`node_preload`, `blender_addon`, `godot_autoload`, `python_embed`)**: Dual-licensed under **`CC0-1.0 OR MIT`** so any open-source or commercial application can freely adopt and implement JRP/1.1 slots with zero licensing friction.
+- **Default Scope**: Except for the MIT whitelist below and third-party materials with their own notices, all other repository files use the [PolyForm Noncommercial License 1.0.0](LICENSE) (`PolyForm-Noncommercial-1.0.0`, Noncommercial Source-Available); uses outside its Permitted Purpose require prior written authorization from zanex-dev. The `adapter_emitter.py` generator source, runtime-dependent `python_embed` helper, and entire kernel are included and are not MIT-exempt.
+- **MIT Whitelist**: Public protocol specifications (`*PROTOCOL*.md`, `docs/JRP_SPEC.md`) and only the generated outputs of the three standalone cross-process client templates (`node_preload`, `blender_addon`, `godot_autoload`) are licensed under [MIT](https://spdx.org/licenses/MIT.html); retain the copyright and permission notice when copying or redistributing the specification, templates, or substantial portions thereof. Copyright (c) 2026 zanex-dev.
+- **Contributions**: Issues and discussions are welcome; without a prior written contributor license agreement granting `zanex-dev` commercial dual-licensing rights, external code pull requests are not merged and external copyrightable patches or contributions submitted via Issues, Discussions, or other channels are not incorporated (factual feedback may be independently re-implemented).

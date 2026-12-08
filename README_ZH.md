@@ -8,13 +8,13 @@
   <a href="https://github.com/zanex-dev/jizaihou/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/zanex-dev/jizaihou/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="pyproject.toml"><img alt="Version 0.9.0" src="https://img.shields.io/badge/Version-0.9.0-38bdf8?style=flat-square" /></a>
   <a href="tests/"><img alt="Tests 654/654 passing" src="https://img.shields.io/badge/Tests-654%2F654%20Dual--Mode-brightgreen?style=flat-square" /></a>
-  <a href="LICENSE"><img alt="License: PolyForm NC 1.0 + JRP CC0/MIT" src="https://img.shields.io/badge/License-PolyForm%20NC%201.0%20%7C%20JRP%20CC0%2FMIT-e11d48?style=flat-square" /></a>
+  <a href="LICENSE"><img alt="License: PolyForm NC 1.0 + JRP MIT" src="https://img.shields.io/badge/License-PolyForm%20NC%201.0%20%7C%20JRP%20MIT-e11d48?style=flat-square" /></a>
   <a href="pyproject.toml"><img alt="Python 3.15+ (0 deps)" src="https://img.shields.io/badge/Python-3.15%2B%20(0%20deps)-3776AB?style=flat-square&logo=python&logoColor=white" /></a>
   <img alt="Stdio / 127.0.0.1 Only" src="https://img.shields.io/badge/Network-stdio%20%2F%20127.0.0.1%20only-059669?style=flat-square" />
 </p>
 
 <p align="center">
-  <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="PROTOCOL_ZH.md">协议与嵌合契约</a> · <a href="PROTOCOL.md">Protocol Contract</a> · <a href="docs/JRP_SPEC.md">JRP/1.1 协议规范 (CC0/MIT)</a> · <a href="docs/wave5_cli.md">受控 CLI 指南</a> · <a href="AGENTS.md">架构导览</a> · <a href="CHANGELOG_ZH.md">更新日志</a>
+  <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="PROTOCOL_ZH.md">协议与嵌合契约</a> · <a href="PROTOCOL.md">Protocol Contract</a> · <a href="docs/JRP_SPEC.md">JRP/1.1 协议规范 (MIT)</a> · <a href="docs/wave5_cli.md">受控 CLI 指南</a> · <a href="AGENTS.md">架构导览</a> · <a href="CHANGELOG_ZH.md">更新日志</a>
 </p>
 
 ---
@@ -236,7 +236,7 @@ $env:JIZAIHOU_DISABLE_PLUGINS = "0"; python -B -W error::ResourceWarning -m unit
 7 座微内核之间保持 **0 相互硬依赖**——既可全栈咬合，也可单拎 `jizaihou` 独立插入任意 MCP/CLI 工作流：
 
 - [`zanex-dev/jizaihou`](https://github.com/zanex-dev/jizaihou)（**自在法**，`v0.9.0`）— 通用软件神经桥接层、JRP/1.1、四级执行瀑布流与 0-Token 信号微内核
-- [`zanex-dev/shinobu`](https://github.com/zanex-dev/shinobu)（**忍野忍**，`v1.5.0`）— 零依赖 AI 伴侣微内核运行时（本地桌面 + 7×24 云边协同）
+- [`zanex-dev/shinobu`](https://github.com/zanex-dev/shinobu)（**忍野忍**，`v1.6.0`）— 零依赖 AI 伴侣微内核运行时（本地桌面 + 7×24 云边协同）
 - [`zanex-dev/reiji-maigo`](https://github.com/zanex-dev/reiji-maigo)（**零时迷子**，`v0.4.0`）— 双层工作记忆、双时态状态机与三蜂蒸馏微内核
 - [`zanex-dev/rasen-fuukin`](https://github.com/zanex-dev/rasen-fuukin)（**螺旋风琴**，`v0.7.0`）— 前瞻意图滚筒、封绝只读沙箱与 VoI 耳语微内核
 - [`zanex-dev/acerola-orion`](https://github.com/zanex-dev/acerola-orion)（**雅赛劳拉莉昂**）— 7 位精度配额星盘、250s 缓存余温雷达与不可删冷库
@@ -247,5 +247,6 @@ $env:JIZAIHOU_DISABLE_PLUGINS = "0"; python -B -W error::ResourceWarning -m unit
 
 ## ⚖️ 双许可协议（Dual Licensing）
 
-- **`jizaihou` 微内核引擎源码（`jizaihou/`）**：采用 [**PolyForm Noncommercial License 1.0.0**](LICENSE)（非商业开源）。个人学习、研究与非商业用途免费开放；商业使用请另行联系作者授权。
-- **《JRP/1.1 协议规范文档》（`docs/JRP_SPEC.md`）与单文件薄适配器参考模板（`node_preload`、`blender_addon`、`godot_autoload`、`python_embed`）**：单独采用 **`CC0-1.0 OR MIT`** 双许可开放，任何开源或商业软件均可零法务顾虑自由实现 JRP/1.1 服务端与客户端插槽。
+- **默认范围**：除下述 MIT 白名单与自带声明的第三方材料外，全仓其余文件均适用 [PolyForm Noncommercial License 1.0.0](LICENSE)（`PolyForm-Noncommercial-1.0.0`，非商业源码可见许可）；超出 Permitted Purpose 的使用须事先取得 zanex-dev 书面授权。`adapter_emitter.py` 生成器源码、依赖运行时的 `python_embed` helper 与整个内核均属此范围，不享受 MIT 豁免。
+- **MIT 白名单**：公开协议规范（`*PROTOCOL*.md`、`docs/JRP_SPEC.md`）及三个跨进程独立客户端模板的生成输出（`node_preload`、`blender_addon`、`godot_autoload`）按纯 [MIT](https://spdx.org/licenses/MIT.html) 条款开放，复制或再分发本协议规范、模板及其实质部分时须保留版权与许可声明。Copyright (c) 2026 zanex-dev。
+- **外部贡献**：欢迎通过 Issue 交流与反馈；在未事先签署允许 `zanex-dev` 进行商业双许可的书面贡献者授权协议前，本仓库暂不合并外部代码 PR，也不直接采纳通过 Issue、Discussion 或其他渠道提交的外部可版权代码/文档补丁（无书面协议时仅可基于事实性问题反馈独立实现）。

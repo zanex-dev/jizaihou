@@ -42,7 +42,9 @@ def _non_destructive_path(output_dir: Path, filename: str) -> Path:
 
 
 def _render_node_preload(app_name: str, port: int) -> str:
-    return f'''// EXPERIMENTAL Jizaihou JRP/1.1 Node/Electron adapter; inspect_only by default.
+    return f'''// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 zanex-dev (https://github.com/zanex-dev/jizaihou)
+// EXPERIMENTAL Jizaihou JRP/1.1 Node/Electron adapter; inspect_only by default.
 // Usage: node --import ./jizaihou_jrp_preload.mjs your_app.mjs
 // Enable ALLOW_WRITES explicitly and set JIZAIHOU_AUTH_TOKEN for shared-token writes.
 import net from "node:net";
@@ -264,7 +266,9 @@ server.unref();
 
 
 def _render_blender_addon(app_name: str, port: int) -> str:
-    return f'''"""EXPERIMENTAL Jizaihou Blender adapter; read-only by default.
+    return f'''# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 zanex-dev (https://github.com/zanex-dev/jizaihou)
+"""EXPERIMENTAL Jizaihou Blender adapter; read-only by default.
 Enable ALLOW_WRITES explicitly and set JIZAIHOU_AUTH_TOKEN for shared-token writes.
 """
 
@@ -622,7 +626,9 @@ def unregister():
 
 
 def _render_godot_autoload(app_name: str, port: int) -> str:
-    return f'''# EXPERIMENTAL Jizaihou JRP/1.1 Godot 4 adapter; inspect_only by default.
+    return f'''# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 zanex-dev (https://github.com/zanex-dev/jizaihou)
+# EXPERIMENTAL Jizaihou JRP/1.1 Godot 4 adapter; inspect_only by default.
 # Enable ALLOW_WRITES explicitly and set JIZAIHOU_AUTH_TOKEN for shared-token writes.
 extends Node
 
@@ -874,7 +880,12 @@ func _dispatch(req_id, method: String, params: Dictionary) -> Dictionary:
 
 
 def _render_python_embed(app_name: str, port: int) -> str:
-    return f'''"""EXPERIMENTAL Jizaihou JRP/1.1 Embedded Python Slot Helper; inspect_only by default."""
+    return f'''# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 zanex-dev (https://github.com/zanex-dev/jizaihou)
+# License: https://polyformproject.org/licenses/noncommercial/1.0.0
+# Required Notice: Copyright (c) 2026 zanex-dev (https://github.com/zanex-dev) | Source: https://github.com/zanex-dev/jizaihou. Licensed under PolyForm Noncommercial License 1.0.0. For PolyForm Noncommercial License 1.0.0 materials only, uses outside its Permitted Purpose require prior written authorization from zanex-dev. MIT materials in Dual-License Scope are excluded.
+# Depends on the jizaihou runtime; PolyForm Noncommercial License 1.0.0 applies, without the MIT exemption.
+"""EXPERIMENTAL Jizaihou JRP/1.1 Embedded Python Slot Helper; inspect_only by default."""
 
 from __future__ import annotations
 

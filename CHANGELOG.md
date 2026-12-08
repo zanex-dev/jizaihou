@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.9.0] - 2026-12-07 — Public Launch: Dual-Track 0-Token Signal Microkernel, JRP/1.1 Event Handoffs, Pure-ctypes COM UIA, Staging Gate & Full-Stack Hardening
 
-First public open-source release of **`jizaihou` (自在法)** on Python `>= 3.15` pure standard library (`dependencies = []`), unifying the 4-tier desktop actuation waterfall, the frozen 0-token dual-track signal microkernel, `JRP/1.1` event-driven CLI handoffs, pure-`ctypes` COM STA `IUIAutomation`, and `CandidateStagingGate` quarantine promotion (**654/654 dual-mode tests passing with `-W error::ResourceWarning`**).
+First public source-available release of **`jizaihou` (自在法)** on Python `>= 3.15` pure standard library (`dependencies = []`), unifying the 4-tier desktop actuation waterfall, the frozen 0-token dual-track signal microkernel, `JRP/1.1` event-driven CLI handoffs, pure-`ctypes` COM STA `IUIAutomation`, and `CandidateStagingGate` quarantine promotion (**654/654 dual-mode tests passing with `-W error::ResourceWarning`**).
 
 ### Added
 - **Dual-Track 0-Token Signal Microkernel (`jizaihou/signal/`, `jizaihou/vision/signal_source.py`)**:
@@ -21,7 +21,7 @@ First public open-source release of **`jizaihou` (自在法)** on Python `>= 3.1
   - `CandidateStagingGate` (`compiler/staging.py`) + SQLite `automation_candidates` table with fail-closed allowlist verification, digest conflict checks, and single-`IMMEDIATE`-transaction CAS promotion + hash-chained audit logging.
   - Multi-flight `OodaController` (per-`(session_id, target_id)` isolation, global advisor quotas, exponential backoff, late-result invalidation) and per-`(target_id, rule_id)` `SignalRuleTrigger` with permanent `blocked_unknown` tripping on `outcome_unknown`.
 - **`JRP/1.1` Event Bridge & Controlled CLI Closed Loop (`jizaihou/protocol/run_events.py`, `jizaihou/launcher/cli_runner.py`, `docs/JRP_SPEC.md`)**:
-  - Extended `JRP` to `1.1` (23 methods total: 20 existing + `jrp.listen`, `jrp.snapshot`, `jrp.respond`) with bounded 128-event ring buffers, epoch/seq cursor resynchronization, mandatory `auth_token` on write/event listeners, SQLite `cli_runs`/`cli_handoffs` deduplication, and `CC0-1.0 OR MIT` dual licensing for the protocol specification and single-file thin adapters.
+  - Extended `JRP` to `1.1` (23 methods total: 20 existing + `jrp.listen`, `jrp.snapshot`, `jrp.respond`) with bounded 128-event ring buffers, epoch/seq cursor resynchronization, mandatory `auth_token` on write/event listeners, SQLite `cli_runs`/`cli_handoffs` deduplication, and pure `MIT` licensing for `docs/JRP_SPEC.md` and standalone cross-process client adapter outputs (`node_preload`, `blender_addon`, `godot_autoload`; `python_embed` depends on the runtime and has no MIT exemption).
   - Added `ControlledRunProfile` (`jizai run {demo,exec,watch,card,snapshot,respond}`) for controlled `impl → frozen Git diff review → deterministic cross-window approval` workflows with `shell=False`, `stdin=DEVNULL`, and secret-filtered env allowlists.
 - **Pure-`ctypes` COM STA UIA & Non-Blocking Win32 Backends (`jizaihou/backends/win32_uia.py`, `jizaihou/channels/tier2_uia.py`)**:
   - Upgraded `Win32NativeUiaBackend` to non-blocking `SendMessageTimeoutW(..., SMTO_ABORTIFHUNG)` with password/read-only/disabled control guards.

@@ -1,9 +1,12 @@
 # Jizaihou（自在法）— 集成协议与架构契约（`v0.9.0`）
 
-[English](PROTOCOL.md) · **简体中文** · [README](README.md) · [README (中文)](README_ZH.md) · [JRP/1.1 协议规范 (CC0/MIT)](docs/JRP_SPEC.md) · [架构导览](AGENTS.md) · [更新日志](CHANGELOG_ZH.md)
+<p align="center">
+  <a href="PROTOCOL.md">English</a> · <strong>简体中文</strong> · <a href="README.md">README</a> · <a href="README_ZH.md">README (中文)</a> · <a href="docs/JRP_SPEC.md">JRP/1.1 协议规范 (MIT)</a> · <a href="AGENTS.md">架构导览</a> · <a href="CHANGELOG_ZH.md">更新日志</a> · <a href="LICENSE">许可证</a>
+</p>
 
-> **包信息**：`jizaihou` `v0.9.0` · **运行时**：Python `>= 3.15` 纯标准库（`dependencies = []`） · **CLI**：`jizai`
-> **双许可**：微内核源码（`jizaihou/`）采用 `PolyForm-Noncommercial-1.0.0`（[LICENSE](LICENSE)）；`JRP/1.1` 协议规范（[docs/JRP_SPEC.md](docs/JRP_SPEC.md)）与单文件薄适配器采用 `CC0-1.0 OR MIT`。
+> **契约基线**：`jizaihou` **`v0.9.0`** · **作者**：[`琢玹 (zanex-dev)`](https://github.com/zanex-dev) · **源仓**：[`zanex-dev/jizaihou`](https://github.com/zanex-dev/jizaihou) · **运行环境**：Python `>=3.15`（`dependencies = []`） · **CLI**：`jizai`
+> **双许可边界**：本仓公开协议规范文档（`*PROTOCOL*.md`）、`docs/JRP_SPEC.md` 与三个跨进程独立客户端模板的生成输出（`node_preload`、`blender_addon`、`godot_autoload`）按纯 [MIT](https://spdx.org/licenses/MIT.html) 条款开放，复制或再分发本协议规范、模板及其实质部分时须保留版权与许可声明。除上述白名单及自带声明的第三方材料外，其余全部文件均受 **`PolyForm-Noncommercial-1.0.0`** 非商业源码可见许可（[`LICENSE`](LICENSE)）约束；超出 Permitted Purpose 的使用须事先取得 zanex-dev 书面授权。`adapter_emitter.py` 生成器源码、依赖运行时的 `python_embed` helper 与整个内核均属 PolyForm NC，不享受 MIT 豁免。
+> **MIT 署名**：Copyright (c) 2026 zanex-dev。再分发时须保留版权与许可声明。
 
 本文档是 **`jizaihou`** 作为独立微内核或嵌合至多核宿主运行时时的权威协议、边界与挂载契约。
 
