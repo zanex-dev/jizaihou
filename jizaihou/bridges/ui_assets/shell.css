@@ -53,3 +53,8 @@ html[data-popout] body { grid-template-columns: 1fr; }
 html[data-popout] .jz-rail, html[data-popout] .jz-topbar > label, html[data-popout] #widgets { display: none; }
 html[data-popout] .jz-main { padding: 20px; }
 @media (max-width: 920px) { .jz-split { grid-template-columns: 1fr; } .jz-main { padding: 20px; } .jz-topbar { padding: 12px; gap: 8px; } }
+
+.jz-palette { width: min(640px, 90vw); color: var(--text); background: var(--surface); border: 1px solid var(--control-border); border-radius: var(--radius); }
+.jz-palette input { width: 100%; color: var(--text); background: var(--elevated); padding: 12px; }
+.jz-palette [role=listbox] { display: grid; max-height: 60vh; overflow: auto; }
+.jz-palette [aria-selected=true] { border-color: var(--accent); }
