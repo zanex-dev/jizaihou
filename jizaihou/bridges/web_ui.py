@@ -44,6 +44,7 @@ _BUILTIN_UI_PLUGINS = (
     ("trainer_write", "jizaihou.bridges.web_ui_trainer_write", "register_trainer_write_plugin"),
     ("scan_lab", "jizaihou.bridges.web_ui_scan", "register_scan_plugin"),
     ("daemon", "jizaihou.bridges.web_ui_daemon", "register_daemon_plugin"),
+    ("evidence", "jizaihou.bridges.web_ui_evidence", "register_evidence_plugin"),
     ("wal", "jizaihou.bridges.web_ui_wal", "register_wal_plugin"),
 )
 _CSP = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'"
@@ -495,6 +496,14 @@ class _Handler(BaseHTTPRequestHandler):
     def _send(self, status, body, mime="application/json; charset=utf-8", headers=None):
         if not isinstance(body, bytes):
             body = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if status == 200 and urlsplit(self.path).path == "/api/evidence/export":
+            from jizaihou.bridges.web_ui_evidence import redact_evidence
+            ui = self.server.workbench
+            package = redact_evidence(json.loads(body), (ui.token, ui.read_only_token,
+                ui.engine.token if ui._attached_daemon else None))
+            body = json.dumps(package, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            filename = "jizai-evidence-" + re.sub("[^0-9T]", "", package["created_at"]) + ".json"
+            headers = {**(headers or {}), "Content-Disposition": "attachment; filename=" + filename}
         self.send_response(status)
         for name, value in {"Content-Type": mime, "Content-Length": str(len(body)), "Connection": "close",
                             "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
