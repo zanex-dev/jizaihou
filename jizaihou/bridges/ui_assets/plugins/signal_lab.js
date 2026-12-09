@@ -7,13 +7,19 @@ export function activate(ctx) {
     host.classList.add('jz-signal-lab');
     const admin = ctx.manifest.auth_role === 'admin' && !ctx.manifest.read_only;
     const controller = new AbortController(), error = node('p'); error.setAttribute('role', 'alert'); host.append(error);
-    let disposed = false;
+    let disposed = false, activeJobs = false;
     const api = (path, body) => ctx.api('/api/' + path, {signal: controller.signal, method: body ? 'POST' : 'GET',
       headers: {'Content-Type': 'application/json'}, ...(body ? {body: JSON.stringify(body)} : {})});
     const run = async fn => { try { error.textContent = ''; await fn(); } catch (e) { if (!disposed && e.name !== 'AbortError') error.textContent = e.message; } };
     const section = title => { const el = node('section'); el.className = 'jz-card'; el.append(node('h2', title)); host.append(el); return el; };
     const field = (parent, title, value = '') => { const label = node('label', title), input = node('input'); input.value = value; label.append(input); parent.append(label); return input; };
     const button = (parent, title, fn) => { const el = node('button', title); el.onclick = () => run(fn); parent.append(el); return el; };
+    const extract = section('模板槽位单条提取（extract）'), text = field(extract, '日志文本', 'task=42 finished');
+    const template = field(extract, '模板（<*> 为变量）', 'task=<*> finished'), slots = node('pre'); text.maxLength = 8192; template.maxLength = 4096; extract.append(slots);
+    button(extract, '提取槽位', async () => {
+      const result = await api('signal-lab/extract', {text: text.value, template: template.value});
+      if (!disposed) slots.textContent = JSON.stringify(result, null, 2);
+    });
     const audit = section('语料体检与基准跑分'), corpus = field(audit, '语料目录（相对工作区）', 'signal_lab_corpus');
     const tolerance = field(audit, '收敛容差 ms 50–2000', '200'), budget = field(audit, '预算 ms 200–10000', '2000'), report = node('div'); audit.append(report);
     button(audit, '体检', async () => {
@@ -26,16 +32,35 @@ export function activate(ctx) {
         ctx.kit.table(['指标', '值'], Object.entries(result.report).map(([k, v]) => [k, JSON.stringify(v)])),
         ctx.kit.table(['样本序号', '预测阶段', '收敛 ms', '模板数', '摘要字节'], result.episodes.map(e => [e.index, e.phase, e.settled_at_ms, e.template_count, e.sketch_bytes])));
     });
-    const jobs = section('录制作业'), jobList = node('div'); jobs.append(jobList);
+    const jobs = section('录制与采集作业'), jobList = node('div'); jobs.append(jobList);
     const refresh = async () => {
       const result = await api('signal-lab/jobs'); if (disposed) return; jobList.replaceChildren();
+      activeJobs = result.jobs.some(job => ['running', 'cancelling'].includes(job.status));
       for (const job of result.jobs) {
-        const row = node('div'); row.append(ctx.kit.badge(job.status), ctx.kit.tree(job.episode_id + ' · ' + job.elapsed_ms + ' ms', job)); jobList.append(row);
-        if (admin && ['running', 'cancelling'].includes(job.status)) button(row, '取消录制', async () => { await api('signal-lab/jobs/cancel', {job_id: job.job_id}); await refresh(); });
+        const row = node('div'); row.append(ctx.kit.badge(job.status), ctx.kit.tree(job.kind + ' · ' + job.episode_id + ' · 已保存 ' + job.completed + ' · ' + job.elapsed_ms + ' ms', job)); jobList.append(row);
+        if (admin && ['running', 'cancelling'].includes(job.status)) button(row, '取消作业', async () => { await api('signal-lab/jobs/cancel', {job_id: job.job_id}); await refresh(); });
       }
     };
     button(jobs, '刷新作业', refresh);
     if (admin) {
+      const collect = section('语料分级采集（collect-a/b/c）'), tier = node('select'); tier.setAttribute('aria-label', '采集梯队');
+      for (const name of ['a', 'b', 'c']) { const option = node('option', 'collect-' + name); option.value = name; tier.append(option); }
+      tier.value = 'c'; collect.append(tier);
+      const destination = field(collect, '输出语料目录（相对工作区）', 'signal_lab_corpus'), source = field(collect, 'B：本地 Loghub 目录（可空）');
+      const datasets = field(collect, 'B：数据集（JSON 数组）', '["Windows"]'), specs = field(collect, 'A：ingest_specs（JSON 数组，空数组使用固定命令白名单）', '[]');
+      const fast = field(collect, '快速模式'); fast.type = 'checkbox';
+      const download = field(collect, 'B：允许从官方 Loghub 下载缺失文件'); download.type = 'checkbox';
+      const downloadConfirm = field(collect, '再次确认启用公网下载'); downloadConfirm.type = 'checkbox';
+      const collectConfirm = field(collect, '手输 collect-a / collect-b / collect-c 确认'), collected = node('pre'); collect.append(collected);
+      tier.onchange = () => { collectConfirm.value = ''; download.checked = false; downloadConfirm.checked = false; };
+      button(collect, '提交分级采集作业', async () => {
+        if (collectConfirm.value !== 'collect-' + tier.value) throw new Error('确认内容必须为 collect-' + tier.value);
+        const options = tier.value === 'b' ? {datasets: JSON.parse(datasets.value), ...(source.value ? {source_dir: source.value} : {}), download: download.checked, confirm_download: downloadConfirm.checked}
+          : tier.value === 'a' ? {ingest_specs: JSON.parse(specs.value)} : {};
+        const result = await api('signal-lab/collect', {tier: tier.value, corpus_dir: destination.value, fast: fast.checked, confirm: collectConfirm.value, ...options});
+        if (!disposed) { collected.textContent = JSON.stringify(result, null, 2); await refresh(); }
+      });
+      collect.append(node('p', 'A 使用固定命令或显式日志；B 默认仅本地文件；C 使用内置目标。采集共用双作业上限，同一语料目录互斥。'));
       const ingest = section('明文日志导入'), path = field(ingest, '日志路径（工作区内）');
       const metadata = parent => {
         const fields = {};
@@ -53,7 +78,8 @@ export function activate(ctx) {
       });
       record.append(node('p', '最多同时录制 2 项；结果写入工作区 signal_lab_corpus，停止工作台会取消并回收作业。'));
     }
+    const timer = setInterval(() => { if (!document.hidden && activeJobs) run(refresh); }, 2000);
     run(refresh);
-    return () => { disposed = true; controller.abort(); host.classList.remove('jz-signal-lab'); host.replaceChildren(); };
+    return () => { disposed = true; clearInterval(timer); controller.abort(); host.classList.remove('jz-signal-lab'); host.replaceChildren(); };
   }});
 }

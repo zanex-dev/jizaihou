@@ -3,6 +3,8 @@ from contextlib import closing
 import http.client
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -196,3 +198,153 @@ class AutomationTests(unittest.TestCase):
         self.assertIn("var(--danger)", css)
         for word in ("read_only", "X-Jizai-Arm", "ctx.kit.confirm", "expected", "blocked_unknown", "AbortController", "clearInterval"):
             self.assertIn(word, js)
+
+    def test_compile_routes_restore_receipts_and_quarantine_by_default(self):
+        intent = ActionIntent("trace", "uia", "invoke", "window", {"hwnd": 100, "node_id": "button"})
+        receipt = ActionReceipt("trace", True, ChannelTier.TIER_2_SEMANTIC_AX)
+        self.engine.kernel.storage.record_receipt(intent, receipt)
+        for action, fields in (("skill/compile", dict(receipts=[receipt.to_dict()])),
+                               ("macro/compile", dict(intents=[intent.to_dict()]))):
+            body = dict(name="fixture", domain="uia", trigger_pattern="fixture-only", input_schema={}, confirm=action) | fields
+            self.assertEqual(self.call(action, body, reader=True)[0], 403)
+            self.assertEqual(self.call(action, body)[0], 409)
+            code, result = self.armed(action, body, "skills")
+            self.assertEqual(code, 200, result)
+            self.assertEqual((result["status"], result["next_panel"]), ("pending_review", "approval"))
+            candidate = self.engine.get_candidate(result["candidate_id"])
+            self.assertEqual(candidate["payload"]["steps"][0]["params"]["hwnd"], 100)
+            self.assertIsNone(self.engine.kernel.storage.get_skill(result["skill_id"]))
+        self.assertTrue(self.engine.verify_audit()["ok"])
+
+    def test_compile_validation_and_explicit_live_macro(self):
+        base = dict(name="fixture", domain="uia", trigger_pattern="fixture-only", confirm="skill/compile",
+                    receipts=[dict(intent_id="trace", ok=True)], steps_override=[dict(operation="invoke", params={"hwnd": 100})])
+        with patch.object(self.engine, "compile_skill") as compile:
+            for fields in ({"receipts": [dict(intent_id="trace", ok=1)]}, {"receipts": [dict(intent_id="trace", ok=True, elapsed_ms=True)]},
+                           {"receipts": [dict(intent_id="trace", ok=True, elapsed_ms=-1)]}, {"receipts": [dict(intent_id="trace", ok=True, extra=True)]},
+                           {"receipts": [dict(intent_id="trace", ok=True, elapsed_ms=10**400)]},
+                           {"domain": []}, {"input_schema": []}, {"stage_candidate": 1}, {"confirm": ""},
+                           {"steps_override": [dict(operation=1)]}, {"receipts": [] , "steps_override": []}):
+                self.assertEqual(self.armed("skill/compile", base | fields, "skills")[0], 400, fields)
+            compile.assert_not_called()
+        body = dict(name="live", domain="uia", trigger_pattern="live-only", confirm="macro/compile",
+                    intents=[dict(operation="invoke", params={"hwnd": 100})], stage_candidate=False)
+        code, result = self.armed("macro/compile", body, "skills")
+        self.assertEqual(code, 200, result); self.assertIsNone(result["candidate_id"])
+        self.assertIsNotNone(self.engine.kernel.storage.get_skill(result["skill_id"]))
+
+    def test_direct_staging_contract_and_seven_domain_consumer_operations(self):
+        payload = dict(patch_id="patch", rule_id="rule", action="delete")
+        body = dict(kind="policy_patch", payload=payload, confirm="candidates/stage", target_id="window")
+        self.assertEqual(self.call("candidates/stage", body, reader=True)[0], 403)
+        for fields in ({"kind": "unknown"}, {"payload": []}, {"payload": dict(patch_id=1, rule_id="rule")}, {"confirm": ""}):
+            self.assertEqual(self.armed("candidates/stage", body | fields, "skills")[0], 400)
+        code, result = self.armed("candidates/stage", body, "skills")
+        self.assertEqual(code, 200, result); self.assertEqual(result["next_panel"], "approval")
+        self.assertEqual(self.engine.get_candidate(result["candidate_id"])["target_id"], "window")
+        payload = self.skill().to_dict()
+        code, staged = self.armed("candidates/stage", body | dict(kind="skill", payload=payload), "skills")
+        self.assertEqual(code, 200, staged)
+        self.assertEqual(self.engine.get_candidate(staged["candidate_id"])["payload"]["skill_id"], payload["skill_id"])
+        with patch.object(self.engine, "execute", return_value=ActionReceipt("mock", True)) as execute:
+            for domain, operation in (("desktop", "click"), ("uia", "invoke"), ("visual", "click"), ("cdp", "evaluate_js"),
+                                      ("trainer", "state_inspect"), ("jrp", "state_mutate"), ("com", "com_get_property")):
+                params = {"prog_id": "Excel.Application", "property": "Version"} if domain == "com" else {}
+                body = self.act | dict(domain=domain, operation=operation, params=params, confirm=f"{domain}:{operation}:window")
+                self.assertEqual(self.armed("act", body, "act:window")[0], 200, domain)
+            self.assertEqual(execute.call_count, 7)
+
+    def test_single_step_rejects_retries_and_com_identifier_bypass(self):
+        with patch.object(self.engine, "execute", return_value=ActionReceipt("mock", True)) as execute:
+            self.assertEqual(self.armed("act", self.act | dict(params={"node_id": "button", "expect": {"retries": 2}}), "act:window")[0], 400)
+            com = self.act | dict(domain="com", operation="com_get_property", confirm="com:com_get_property:window")
+            for params in ({"prog_id": "Excel.Application", "property": "Version\n"},
+                           {"prog_id": "Excel.Application;bad", "property": "Version"},
+                           {"prog_id": "Excel.Application", "property": []},
+                           {"prog_id": "Excel.Application", "property": "Version", "timeout": True}):
+                self.assertEqual(self.armed("act", com | dict(params=params), "act:window")[0], 400, params)
+            execute.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for DOM runtime probe")
+    def test_automation_and_signal_lab_forms_runtime(self):
+        root = Path(__file__).parents[1] / "jizaihou/bridges/ui_assets/plugins"
+        modules = {name: (root / (name + ".js")).read_text(encoding="utf-8") for name in ("automation", "signal_lab")}
+        script = r'''
+import assert from 'node:assert/strict';
+class Element {
+  constructor(tag) { this.tagName = tag; this.children = []; this._text = ''; this.value = ''; this.checked = false; this.classList = {add(){}, remove(){}}; }
+  set textContent(value) { this._text = String(value); this.children = []; }
+  get textContent() { return this._text + this.children.map(n => n.textContent).join(''); }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = []; this._text = ''; this.append(...nodes); }
+  setAttribute(key, value) { assert.notEqual(key, 'style'); this[key] = value; }
+}
+const head = new Element('head'), nav = new Element('button'), timers = new Map(); let timerId = 0, navigated = false;
+nav.click = () => { navigated = true; };
+globalThis.document = {head, hidden: false, createElement: tag => new Element(tag), getElementById: id => head.children.find(n => n.id === id), querySelector: () => nav};
+globalThis.Option = function(label, value) { const el = new Element('option'); el.textContent = label; el.value = value; return el; };
+globalThis.setInterval = fn => { timers.set(++timerId, fn); return timerId; }; globalThis.clearInterval = id => timers.delete(id);
+const all = el => [el, ...el.children.flatMap(all)];
+const input = (el, label) => all(el).find(n => n.tagName === 'label' && n._text === label).children[0];
+const section = (el, title) => all(el).find(n => ['section','details'].includes(n.tagName) && n.children[0]?._text === title);
+const click = async (el, title) => { const b = all(el).find(n => n.tagName === 'button' && n._text === title); assert(b && !b.disabled, title); await b.onclick(); await new Promise(r => setImmediate(r)); };
+const panels = new Map(), calls = []; let targetChanged, role = 'admin';
+const ctx = {manifest: {auth_role: role, read_only: false}, registerPanel: (id, spec) => panels.set(id, spec),
+  target: {get: () => 'window', onChange: fn => { targetChanged = fn; return () => { targetChanged = null; }; }},
+  kit: {confirm: (title, fn) => { const b = new Element('button'); b.textContent = title; b.onclick = fn; return b; },
+    tree: (title, data) => { const el = new Element('pre'); el.textContent = title + JSON.stringify(data); return el; },
+    badge: value => { const el = new Element('span'); el.textContent = value; return el; }, table: () => new Element('table')},
+  api: async (path, options = {}) => {
+    const body = options.body ? JSON.parse(options.body) : null; calls.push({path, body, headers: options.headers});
+    if (path.endsWith('/arm')) return {arm_token: 'secret', expires_in: 60};
+    if (path.endsWith('skills/list')) return {skills: []}; if (path.endsWith('skills/status')) return {skills: []};
+    if (path.endsWith('/jobs')) return {jobs: [{job_id: 'job', kind: 'collect-c', episode_id: 'collect-c', completed: 2, status: 'running', elapsed_ms: 1}]};
+    if (path.endsWith('/collect')) return {job_id: 'job', status: 'running'};
+    return {candidate_id: 'candidate', skill_id: 'skill', receipt: {ok: true}, matched: true, positional: ['42'], named: {task: '42'}};
+  }};
+for (const [name, source] of Object.entries(MODULES)) {
+  const {activate} = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64')); activate(ctx);
+}
+const host = new Element('main'), dispose = panels.get('automation').mount(ctx, host);
+await new Promise(r => setImmediate(r));
+const act = section(host, '单步受控试探（展开操作）'), arming = section(host, '作用域布防');
+const domain = input(act, '域'), operation = input(act, '操作');
+assert.deepEqual(domain.children.map(n => n.value), ['desktop','uia','visual','cdp','trainer','jrp','com']);
+input(act, '执行原因（1–500 字）').value = 'test';
+for (const name of domain.children.map(n => n.value)) {
+  domain.value = name; domain.onchange();
+  const op = operation.value;
+  if (name === 'com') { input(act, 'prog_id').value = 'Excel.Application'; input(act, 'property').value = 'Version'; }
+  if (name === 'trainer' || name === 'jrp') assert.equal(op, 'state_table');
+  await click(act, '应用常用参数至高级 JSON'); await click(act, '填入当前确认内容'); await click(act, '选择当前目标布防作用域');
+  await click(arming, '布防 60 秒（单次）'); await click(act, '确认执行一次动作试探');
+  const last = calls.at(-1); assert.equal(last.path, '/api/automation/act'); assert.equal(last.body.confirm, `${name}:${op}:window`); assert.equal(last.headers['X-Jizai-Arm'], 'secret');
+}
+for (const [title, route, entries] of [['从 Intent 编宏','macro/compile','Intents（JSON 数组）'], ['从 Receipt 编技能','skill/compile','Receipts（JSON 数组，使用已存回执 ID）'], ['直接暂存候选项','candidates/stage', null]]) {
+  const form = section(host, title);
+  if (entries) { input(form, '名称').value = 'fixture'; input(form, '触发模式').value = 'fixture-only'; input(form, entries).value = '[{"operation":"invoke"}]'; }
+  input(form, '手输 ' + route + ' 确认').value = route;
+  input(arming, '作用域：demo / skills / ooda / act:目标').value = 'skills';
+  await click(arming, '布防 60 秒（单次）'); await click(form, '确认提交（skills 布防）');
+  assert.equal(calls.at(-1).path, '/api/automation/' + route); if (entries) assert.equal(calls.at(-1).body.stage_candidate, true);
+  await click(form, '跳转 Approval 审批台'); assert(navigated);
+}
+dispose(); assert.equal(timers.size, 0); assert.equal(targetChanged, null);
+const lab = new Element('main'), disposeLab = panels.get('signal_lab').mount(ctx, lab); await new Promise(r => setImmediate(r));
+await click(lab, '提取槽位'); assert.equal(calls.at(-1).path, '/api/signal-lab/extract');
+const collect = section(lab, '语料分级采集（collect-a/b/c）'), tier = all(collect).find(n => n.tagName === 'select');
+for (const value of ['a','b','c']) {
+  tier.value = value; tier.onchange(); input(collect, '手输 collect-a / collect-b / collect-c 确认').value = 'collect-' + value;
+  await click(collect, '提交分级采集作业');
+  const call = calls.filter(c => c.path.endsWith('/collect')).at(-1); assert.equal(call.body.tier, value); if (value === 'b') assert.equal(call.body.download, false);
+}
+await click(lab, '取消作业'); assert(calls.some(c => c.path.endsWith('/jobs/cancel') && c.body.job_id === 'job'));
+disposeLab(); assert.equal(timers.size, 0);
+ctx.manifest = {auth_role: 'read_only', read_only: true}; const before = calls.length;
+const reader = new Element('main'), cleanup = panels.get('automation').mount(ctx, reader); assert(!all(reader).some(n => n.tagName === 'button')); cleanup(); assert.equal(calls.length, before);
+const readLab = new Element('main'), cleanLab = panels.get('signal_lab').mount(ctx, readLab); await new Promise(r => setImmediate(r));
+assert(!readLab.textContent.includes('提交分级采集作业')); await click(readLab, '提取槽位'); cleanLab(); assert.equal(timers.size, 0);
+'''.replace('MODULES', json.dumps(modules))
+        result = subprocess.run([shutil.which("node"), "--input-type=module", "-"], input=script,
+                                text=True, encoding="utf-8", capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)

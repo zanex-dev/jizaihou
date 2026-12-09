@@ -1,11 +1,19 @@
-"""Read-only window, UIA and loopback CDP inspection for the web workbench."""
+"""Window inspection and explicitly armed, single-step UIA/COM operations."""
 
+import hmac
+from pathlib import Path
+import re
+import secrets
 import sys
+import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from jizaihou.core.contracts import ActionIntent, ChannelTier, OriginTrust
-from .web_ui import HttpJsonError, _redact, read_json_body
+from jizaihou.security.taint_gate import CapabilityScope
+from .web_ui import HttpJsonError, _redact, read_json_body, send_json
+from .web_ui_audit import _redact as redact_audit
 
 
 def _integer(value, low, high, name):
@@ -45,6 +53,80 @@ def _bounded_tree(source, limit):
 
 def register_observe_plugin(workbench):
     engine = workbench.engine
+    lock, arm, closed = threading.RLock(), None, False
+
+    def text(value, limit=200, *, empty=False):
+        if not isinstance(value, str) or len(value) > limit or "\x00" in value or (not empty and not value.strip()):
+            raise HttpJsonError(400, "invalid_text")
+        return value
+
+    def act(request):
+        nonlocal arm
+        if request.token_role != "admin": raise HttpJsonError(403, "readonly_token")
+        action = urlsplit(request.path).path.rsplit("/", 1)[-1]
+        allowed = {"arm": {"scope_key"}, "uia-act": {"hwnd", "node_id", "query", "operation", "value", "confirm"},
+                   "com-probe": {"prog_id", "member", "action", "args", "value", "confirm"}}
+        body = read_json_body(request)
+        if body.keys() - allowed[action]: raise HttpJsonError(400, "unknown_field")
+        with lock:
+            if closed: raise HttpJsonError(503, "observe_stopped")
+            if action == "arm":
+                scope = text(body.get("scope_key"))
+                if scope == "disarm": arm = None; return dict(armed=False)
+                if scope not in ("uia-act", "com-probe"): raise HttpJsonError(400, "invalid_scope")
+                arm = dict(token=secrets.token_hex(32), scope=scope, expires=time.monotonic() + 60)
+                return dict(arm_token=arm["token"], scope_key=scope, expires_in=60)
+            headers = request.headers.get_all("X-Jizai-Arm", [])
+            if arm is None or len(headers) != 1 or not hmac.compare_digest(headers[0].encode(), arm["token"].encode()):
+                raise HttpJsonError(409, "not_armed")
+            if time.monotonic() >= arm["expires"]:
+                arm = None
+                raise HttpJsonError(409, "arm_expired")
+            if arm["scope"] != action: raise HttpJsonError(403, "arm_scope_mismatch")
+            arm = None
+            if action == "uia-act":
+                hwnd = _integer(body.get("hwnd"), 1, sys.maxsize, "hwnd")
+                operation = text(body.get("operation"))
+                if operation not in ("invoke", "set_value"): raise HttpJsonError(400, "invalid_operation")
+                params = dict(hwnd=hwnd)
+                for key in ("node_id", "query"):
+                    if key in body: params[key] = text(body[key], empty=True)
+                if not (params.get("node_id") or params.get("query")): raise HttpJsonError(400, "node_required")
+                if operation == "set_value": params["value"] = text(body.get("value"), 4096, empty=True)
+                expected = f"uia:{operation}:{hwnd}"
+                domain, target, tier = "uia", str(hwnd), ChannelTier.TIER_2_SEMANTIC_AX
+            else:
+                prog_id, member = text(body.get("prog_id"), 128), text(body.get("member"), 128)
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+", prog_id) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", member):
+                    raise HttpJsonError(400, "invalid_com_identifier")
+                verb = text(body.get("action"))
+                if verb not in ("get", "describe", "inspect", "invoke", "set"): raise HttpJsonError(400, "invalid_action")
+                args = body.get("args", [])
+                if not isinstance(args, list) or len(args) > 16: raise HttpJsonError(400, "invalid_args")
+                operation = {"invoke": "com_invoke", "set": "com_set_property"}.get(verb, "com_get_property")
+                params = dict(prog_id=prog_id, **{"method" if verb == "invoke" else "property": member})
+                if verb == "invoke": params["args"] = args
+                if verb == "set":
+                    if "value" not in body: raise HttpJsonError(400, "value_required")
+                    params["value"] = body["value"]
+                expected = f"com:{verb}:{prog_id}:{member}"
+                domain, target, tier = "com", prog_id, ChannelTier.TIER_1_PROTOCOL
+            if body.get("confirm") != expected: raise HttpJsonError(400, "confirmation_required")
+            intent = ActionIntent("observe-" + uuid4().hex, domain, operation, target, params, max_tier=tier)
+            if engine.compiler is not None and engine.compiler.match_skill(intent) is not None:
+                raise HttpJsonError(409, "macro_not_single_step")
+            scope = CapabilityScope(allowed_paths=(str(Path(engine.kernel.home).resolve()),), allowed_operations=(operation,), max_tier=tier)
+            receipt = engine.execute(intent, scope=scope)
+            result = _redact(redact_audit(receipt.to_dict()))
+            engine.audit_ledger.append("observe_" + action.replace("-", "_"), dict(domain=domain, operation=operation, target=target, receipt=result))
+            if not receipt.pre_guard_passed:
+                send_json(request, 403, dict(error="policy_denied", receipt=result))
+                return None
+            return dict(receipt=result)
+
+    def stop():
+        nonlocal arm, closed
+        with lock: arm, closed = None, True
 
     def handle(request):
         parsed = urlsplit(request.path)
@@ -122,3 +204,6 @@ def register_observe_plugin(workbench):
                                  plugin_name="observe")
     for method, path in (("GET", "windows"), ("POST", "snapshot"), ("GET", "cdp"), ("GET", "focus")):
         workbench.register_api_route(method, "/api/observe/" + path, handle, plugin_name="observe")
+    for path in ("arm", "uia-act", "com-probe"):
+        workbench.register_api_route("POST", "/api/observe/" + path, act, plugin_name="observe", read_only=False)
+    workbench.register_stop_hook(stop, plugin_name="observe")

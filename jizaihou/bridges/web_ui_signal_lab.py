@@ -10,14 +10,15 @@ import secrets
 import threading
 import time
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from jizaihou.bridges.web_ui import HttpJsonError, _redact, read_json_body, send_json
 from jizaihou.bridges.web_ui_audit import _redact as redact_audit
 from jizaihou.signal.benchmark import BaselineStubDetector, SignalBenchmarkRunner
-from jizaihou.signal.collector import SignalCorpusCollector
+from jizaihou.signal.collector import LOGHUB_2K_DATASETS, LOGHUB_MAX_FILE_BYTES, SignalCorpusCollector
 from jizaihou.signal.recorder import NativeProcessVitalProbe, ScopeFlightRecorder
 from jizaihou.signal.schema import SignalPhase
+from jizaihou.signal.templates import extract_template_slots
 
 
 class _CancellationProbe(NativeProcessVitalProbe):
@@ -48,13 +49,14 @@ def register_signal_lab_plugin(workbench, *, collector=None, benchmark_factory=N
         return value
 
     def number(value, low, high, *, integer=True):
-        if (type(value) not in ((int,) if integer else (int, float)) or not math.isfinite(value) or not low <= value <= high):
+        if (type(value) not in ((int,) if integer else (int, float)) or not low <= value <= high or not math.isfinite(value)):
             raise HttpJsonError(400, "invalid_number")
         return value
 
     def local(value):
-        raw = Path(text(value, 2048))
-        if ".." in raw.parts: raise HttpJsonError(400, "path_forbidden")
+        raw = Path(text(unquote(text(value, 2048)), 2048))
+        if ".." in raw.parts or any(":" in part for part in raw.parts if part != raw.anchor) or (raw.drive and not raw.is_absolute()):
+            raise HttpJsonError(400, "path_forbidden")
         candidate = home / raw
         if not candidate.is_relative_to(home) or any(p.is_symlink() or p.is_junction() for p in (candidate, *candidate.parents)):
             raise HttpJsonError(400, "path_forbidden")
@@ -87,6 +89,75 @@ def register_signal_lab_plugin(workbench, *, collector=None, benchmark_factory=N
     def summary(bundle):
         return _redact(redact_audit(asdict(bundle.meta)))
 
+    def source_files(source, datasets):
+        for dataset in datasets:
+            for suffix in (".log", ".log_structured.csv"):
+                for path in (source / dataset / (dataset + "_2k" + suffix), source / (dataset + "_2k" + suffix)):
+                    path = local(str(path))
+                    if path.exists() and (not path.is_file() or path.stat().st_size > LOGHUB_MAX_FILE_BYTES):
+                        raise HttpJsonError(400, "invalid_source_file")
+
+    def run_collect(job, tier, path, options):
+        status, error, result = "completed", None, None
+        try:
+            worker = SignalCorpusCollector(recorder=recorder_factory(job["cancel"]))
+            save = worker._save
+            def save_checked(bundle, corpus_dir, output_tier):
+                # Validate each actual output again at the write boundary, including junctions.
+                with lock:
+                    if job["cancel"].is_set(): raise CancelledError()
+                    root = corpus(dict(corpus_dir=str(path)))
+                    local(str(root / ("tier_" + output_tier.lower()) / (bundle.meta.episode_id + ".json")))
+                    saved = save(bundle, root, output_tier)
+                    job["completed"] += 1
+                    return saved
+            worker._save = save_checked
+            if job["cancel"].is_set(): raise CancelledError()
+            if tier == "c":
+                worker.collect_tier_c(path, fast=options["fast"])
+            elif tier == "b":
+                for dataset in options["datasets"]:
+                    if job["cancel"].is_set(): raise CancelledError()
+                    if options["source_dir"] is not None: source_files(options["source_dir"], [dataset])
+                    worker.collect_tier_b(path, source_dir=options["source_dir"], download=options["download"],
+                                          datasets=[dataset], timeout_sec=options["timeout_sec"])
+            elif options["ingest_specs"]:
+                for spec in options["ingest_specs"]:
+                    if job["cancel"].is_set(): raise CancelledError()
+                    spec = dict(spec, log_path=local(str(spec["log_path"])))
+                    worker.ingest_tier_a_logs(path, [spec])
+            else:
+                collected = worker.collect_tier_a_commands(path, fast=options["fast"])
+                result = dict(skipped=collected["skipped"])
+            if job["cancel"].is_set(): raise CancelledError()
+        except CancelledError:
+            status = "cancelled"
+        except Exception as exc:
+            status, error = "failed", type(exc).__name__
+            logging.getLogger(__name__).error("Signal lab collection failed: %s", error)
+        finally:
+            with lock:
+                result = dict(result or {}, collected=job["completed"])
+                job.update(status=status, result=result, error=error, elapsed_ms=round((time.monotonic() - job["started"]) * 1000))
+                engine.audit_ledger.append("signal_lab_collected", dict(job_id=job["job_id"], tier=tier, status=status, **result, error=error))
+
+    def submit(request, kind, episode_id, path, worker, *args):
+        if sum(j["status"] in ("running", "cancelling") for j in jobs.values()) >= 2:
+            raise HttpJsonError(429, "record_limit")
+        for job in jobs.values():
+            if job["status"] in ("running", "cancelling") and (kind.startswith("collect-") or job.get("kind", "record").startswith("collect-")):
+                if path.is_relative_to(job["corpus"]) or job["corpus"].is_relative_to(path):
+                    raise HttpJsonError(409, "corpus_busy")
+        while len(jobs) >= 32:
+            del jobs[next(jid for jid, job in jobs.items() if job["status"] not in ("running", "cancelling"))]
+        jid = secrets.token_hex(12)
+        job = dict(job_id=jid, kind=kind, status="running", episode_id=episode_id, started=time.monotonic(), cancel=threading.Event(),
+                   corpus=path, completed=0, result=None, error=None)
+        jobs[jid] = job
+        engine.audit_ledger.append("signal_lab_job_started", dict(job_id=jid, kind=kind))
+        pool.submit(worker, job, *args)
+        send_json(request, 202, dict(job_id=jid, status="running"))
+
     def run_job(job, argv, meta, options):
         result, status, error = None, "completed", None
         try:
@@ -95,6 +166,7 @@ def register_signal_lab_plugin(workbench, *, collector=None, benchmark_factory=N
             with lock:
                 if job["cancel"].is_set(): raise CancelledError()
                 collector._save(bundle, output(meta), meta["tier"])
+                job["completed"] = 1
                 result = summary(bundle)
                 engine.audit_ledger.append("signal_lab_recorded", result)
         except CancelledError:
@@ -110,9 +182,12 @@ def register_signal_lab_plugin(workbench, *, collector=None, benchmark_factory=N
 
     def view(job):
         return {key: job[key] for key in ("job_id", "status", "episode_id", "result", "error")} | dict(
+            kind=job["kind"], completed=job["completed"],
             elapsed_ms=job.get("elapsed_ms", round((time.monotonic() - job["started"]) * 1000)))
 
     def dispatch(request, action, body, query):
+        if action == "extract":
+            return asdict(extract_template_slots(text(body.get("text"), 8192, empty=True), text(body.get("template"), 4096)))
         if action in ("audit", "bench"):
             path = corpus(body)
             if action == "audit":
@@ -146,6 +221,37 @@ def register_signal_lab_plugin(workbench, *, collector=None, benchmark_factory=N
                 if job is None: raise HttpJsonError(404, "job_not_found")
                 if job["status"] == "running": job["cancel"].set(); job["status"] = "cancelling"
                 return dict(job=view(job))
+            if action == "collect":
+                tier = body.get("tier")
+                if not isinstance(tier, str) or tier not in ("a", "b", "c"): raise HttpJsonError(400, "invalid_tier")
+                if body.get("confirm") != "collect-" + tier: raise HttpJsonError(400, "confirmation_required")
+                fast, download, confirmed = (body.get(key, False) for key in ("fast", "download", "confirm_download"))
+                if any(type(flag) is not bool for flag in (fast, download, confirmed)): raise HttpJsonError(400, "invalid_boolean")
+                if download and (tier != "b" or not confirmed): raise HttpJsonError(400, "download_confirmation_required")
+                datasets = body.get("datasets", list(LOGHUB_2K_DATASETS))
+                if not isinstance(datasets, list) or not datasets or any(not isinstance(d, str) or d not in LOGHUB_2K_DATASETS for d in datasets) or len(set(datasets)) != len(datasets):
+                    raise HttpJsonError(400, "invalid_datasets")
+                path = corpus(body)
+                source = local(body["source_dir"]) if body.get("source_dir") is not None else None
+                if source is not None:
+                    if source.exists() and not source.is_dir(): raise HttpJsonError(400, "invalid_source")
+                    source_files(source, datasets)
+                raw_specs, specs = body.get("ingest_specs", []), []
+                if not isinstance(raw_specs, list) or len(raw_specs) > 20 or (raw_specs and tier != "a"):
+                    raise HttpJsonError(400, "invalid_ingest_specs")
+                for raw in raw_specs:
+                    if not isinstance(raw, dict) or raw.keys() - (common - {"tier"} | {"log_path", "max_lines", "long_lived"}):
+                        raise HttpJsonError(400, "invalid_ingest_spec")
+                    meta = metadata(dict(raw, tier="A")); meta.pop("tier")
+                    log = local(raw.get("log_path"))
+                    if not log.is_file() or log.suffix.lower() not in (".log", ".txt", ".jsonl", ".json", ".out", ".err", ".csv") or log.stat().st_size > LOGHUB_MAX_FILE_BYTES:
+                        raise HttpJsonError(400, "invalid_log")
+                    long_lived = raw.get("long_lived", False)
+                    if type(long_lived) is not bool: raise HttpJsonError(400, "invalid_boolean")
+                    specs.append(dict(meta, log_path=log, max_lines=number(raw.get("max_lines", 2000), 1, 2000), long_lived=long_lived))
+                options = dict(fast=fast, download=download, source_dir=source, datasets=datasets, ingest_specs=specs,
+                               timeout_sec=number(body.get("timeout_sec", 20), 1, 20, integer=False))
+                return submit(request, "collect-" + tier, "collect-" + tier, path, run_collect, tier, path, options)
             meta = metadata(body)
             key = (meta["tier"], meta["episode_id"])
             if key in reserved: raise HttpJsonError(409, "episode_exists")
@@ -173,18 +279,14 @@ def register_signal_lab_plugin(workbench, *, collector=None, benchmark_factory=N
             for index, arg in enumerate(argv): text(arg, 2048, empty=index > 0)
             options = dict(timeout_sec=number(body.get("timeout_sec", 10), 1, 30, integer=False),
                            sample_interval_ms=number(body.get("sample_interval_ms", 100), 50, 1000))
-            if sum(j["status"] in ("running", "cancelling") for j in jobs.values()) >= 2:
-                raise HttpJsonError(429, "record_limit")
-            while len(jobs) >= 32:
-                del jobs[next(jid for jid, job in jobs.items() if job["status"] not in ("running", "cancelling"))]
-            jid = secrets.token_hex(12)
-            job = dict(job_id=jid, status="running", episode_id=meta["episode_id"], started=time.monotonic(), cancel=threading.Event(), result=None, error=None)
-            jobs[jid] = job; reserved.add(key)
-            pool.submit(run_job, job, argv, meta, options)
-            send_json(request, 202, dict(job_id=jid, status="running"))
+            result = submit(request, "record", meta["episode_id"], out, run_job, argv, meta, options)
+            reserved.add(key)
+            return result
 
     common = {"episode_id", "tier", "track", "software", "log_format", "expected_phase"}
     allowed = {"audit": {"corpus_dir"}, "bench": {"corpus_dir", "settle_tolerance_ms", "budget_ms"},
+               "extract": {"text", "template"},
+               "collect": {"tier", "corpus_dir", "source_dir", "fast", "download", "confirm_download", "datasets", "ingest_specs", "timeout_sec", "confirm"},
                "ingest": common | {"log_path", "max_lines", "long_lived"},
                "record": common | {"argv", "confirm", "timeout_sec", "sample_interval_ms"}, "jobs": set(), "jobs/cancel": {"job_id"}}
 
@@ -212,5 +314,5 @@ def register_signal_lab_plugin(workbench, *, collector=None, benchmark_factory=N
     workbench.register_ui_plugin("signal_lab", title="信号实验室", module_url="/plugins/signal_lab.js", order=22, icon="SL", plugin_name="signal_lab")
     for action in allowed:
         workbench.register_api_route("GET" if action == "jobs" else "POST", "/api/signal-lab/" + action,
-                                     handle, plugin_name="signal_lab", read_only=action in ("audit", "bench", "jobs"))
+                                     handle, plugin_name="signal_lab", read_only=action in ("audit", "bench", "jobs", "extract"))
     workbench.register_stop_hook(stop, plugin_name="signal_lab")

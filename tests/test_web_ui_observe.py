@@ -19,7 +19,7 @@ from jizaihou.core.contracts import ActionReceipt, ChannelTier, OriginTrust, Sem
 
 class ObserveUiTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         env = patch.dict(os.environ, {"JIZAIHOU_DISABLE_PLUGINS": "0", "JIZAIHOU_DISABLED_PLUGINS": ""})
         env.start()
@@ -37,11 +37,95 @@ class ObserveUiTests(unittest.TestCase):
         platform = patch("jizaihou.bridges.web_ui_observe.sys.platform", "win32")
         platform.start()
         self.addCleanup(platform.stop)
-        self.ui = JizaiWebWorkbench(self.engine, token="observe-test")
-        self.ui.unregister_plugin("observe")
+        with patch("jizaihou.bridges.web_ui._BUILTIN_UI_PLUGINS", ()):
+            self.ui = JizaiWebWorkbench(self.engine, token="observe-test", read_only_token="reader")
         register_observe_plugin(self.ui)
         self.ui.start()
         self.addCleanup(self.ui.stop)
+
+    def armed_action(self, action, body):
+        code, arm = self.request("/api/observe/arm", "POST", {"scope_key": action})
+        self.assertEqual(code, 200, arm)
+        return self.request("/api/observe/" + action, "POST", body, {"X-Jizai-Arm": arm["arm_token"]})
+
+    def test_write_gates_scopes_confirmation_and_single_use(self):
+        body = dict(hwnd=11, node_id="button", operation="invoke", confirm="uia:invoke:11")
+        for action in ("arm", "uia-act", "com-probe"):
+            self.assertEqual(self.request("/api/observe/" + action, "POST", {}, {"Authorization": "Bearer reader"})[0], 403)
+        self.assertEqual(self.request("/api/observe/uia-act", "POST", body)[0], 409)
+        code, arm = self.request("/api/observe/arm", "POST", {"scope_key": "uia-act"})
+        headers = {"X-Jizai-Arm": arm["arm_token"]}
+        self.assertEqual(self.request("/api/observe/com-probe", "POST", {}, headers)[0], 403)
+        self.assertEqual(self.request("/api/observe/uia-act", "POST", body, headers)[0], 200)
+        self.assertEqual(self.request("/api/observe/uia-act", "POST", body, headers)[0], 409)
+        intent = self.engine.execute.call_args.args[0]; scope = self.engine.execute.call_args.kwargs["scope"]
+        self.assertEqual((intent.domain, intent.operation, intent.params), ("uia", "invoke", {"hwnd": 11, "node_id": "button"}))
+        self.assertEqual(scope.max_tier, ChannelTier.TIER_2_SEMANTIC_AX)
+        self.assertEqual(scope.allowed_operations, ("invoke",)); self.assertFalse(scope.read_only)
+        self.assertTrue(self.engine.verify_audit()["ok"])
+
+    def test_uia_value_validation_macro_block_and_policy_denial(self):
+        base = dict(hwnd=11, node_id="field", operation="set_value", value="", confirm="uia:set_value:11")
+        for fields in ({"hwnd": True}, {"node_id": []}, {"value": 1}, {"value": "x" * 4097}, {"operation": "click"},
+                       {"confirm": ""}, {"node_id": ""}, {"params": {"hwnd": 12}}):
+            self.assertEqual(self.armed_action("uia-act", base | fields)[0], 400, fields)
+        self.engine.execute.assert_not_called()
+        self.assertEqual(self.armed_action("uia-act", base)[0], 200)
+        self.assertEqual(self.engine.execute.call_args.args[0].params["value"], "")
+        self.assertEqual(self.armed_action("uia-act", base | dict(node_id="", query="Save"))[0], 200)
+        with patch.object(self.engine.compiler, "match_skill", return_value=Mock()):
+            self.assertEqual(self.armed_action("uia-act", base)[0], 409)
+        self.engine.execute.return_value = ActionReceipt("denied", False, pre_guard_passed=False)
+        self.assertEqual(self.armed_action("uia-act", base)[0], 403)
+
+    def test_com_exact_consumer_mapping_and_injection_rejection(self):
+        base = dict(prog_id="Excel.Application", member="Version", action="get", confirm="com:get:Excel.Application:Version")
+        for fields in ({"prog_id": "Excel.Application;whoami"}, {"member": "Version\n"}, {"member": "x.y"},
+                       {"member": "$x"}, {"prog_id": []}, {"action": []}, {"args": {}}, {"confirm": ""}):
+            self.assertEqual(self.armed_action("com-probe", base | fields)[0], 400, fields)
+        self.engine.execute.assert_not_called()
+        for action, operation in (("get", "com_get_property"), ("describe", "com_get_property"), ("inspect", "com_get_property"),
+                                  ("invoke", "com_invoke"), ("set", "com_set_property")):
+            body = base | dict(action=action, confirm=f"com:{action}:Excel.Application:Version", args=[], value=False)
+            self.assertEqual(self.armed_action("com-probe", body)[0], 200)
+            intent = self.engine.execute.call_args.args[0]; scope = self.engine.execute.call_args.kwargs["scope"]
+            self.assertEqual((intent.domain, intent.operation, intent.target), ("com", operation, "Excel.Application"))
+            self.assertEqual(intent.params["method" if action == "invoke" else "property"], "Version")
+            self.assertEqual(scope.max_tier, ChannelTier.TIER_1_PROTOCOL)
+        self.assertTrue(self.engine.verify_audit()["ok"])
+
+    def test_real_com_and_uia_consumers_use_only_mock_backends(self):
+        from jizaihou.channels.tier1_com import Tier1ComDriver
+        from jizaihou.channels.tier2_uia import Tier2SemanticUiaDriver
+        com = Mock(); com.invoke.return_value = "mock-version"
+        uia = Mock(); uia.is_window_minimized.return_value = False; uia.get_window_area.return_value = 10000
+        uia.collect_nodes.return_value = [SemanticNode("button", "Button", name="Save", rect=(0, 0, 30, 20), actionable=True)]
+        uia.invoke_node.return_value = {"ok": True}; uia.set_node_value.return_value = {"ok": True}
+        visual = Mock(tier=ChannelTier.TIER_3_VISUAL_GUI)
+        self.engine.router.set_drivers([Tier1ComDriver(backend=com), Tier2SemanticUiaDriver(uia), visual])
+        self.engine.execute = JizaiEngine.execute.__get__(self.engine)
+        for operation in ("invoke", "set_value"):
+            code, result = self.armed_action("uia-act", dict(hwnd=11, node_id="button", operation=operation,
+                                              value="new", confirm=f"uia:{operation}:11"))
+            self.assertEqual(code, 200, result); self.assertTrue(result["receipt"]["ok"], result)
+        uia.invoke_node.assert_called_once(); uia.set_node_value.assert_called_once()
+        code, result = self.armed_action("com-probe", dict(prog_id="Excel.Application", member="Version", action="get", confirm="com:get:Excel.Application:Version"))
+        self.assertEqual(code, 200, result); self.assertTrue(result["receipt"]["ok"], result)
+        com.invoke.assert_called_once_with("Excel.Application", "get_property", "Version", timeout=15.0)
+        visual.supports.assert_not_called(); visual.execute.assert_not_called()
+
+    def test_arm_expiry_disarm_and_stop_rejects_retained_handler(self):
+        body = dict(hwnd=11, node_id="button", operation="invoke", confirm="uia:invoke:11")
+        with patch("jizaihou.bridges.web_ui_observe.time.monotonic", return_value=100):
+            code, arm = self.request("/api/observe/arm", "POST", dict(scope_key="uia-act"))
+        with patch("jizaihou.bridges.web_ui_observe.time.monotonic", return_value=160):
+            self.assertEqual(self.request("/api/observe/uia-act", "POST", body, {"X-Jizai-Arm": arm["arm_token"]})[0], 409)
+        self.request("/api/observe/arm", "POST", dict(scope_key="disarm"))
+        self.engine.execute.assert_not_called()
+        retained = self.ui._routes[("POST", "/api/observe/arm")][1]
+        self.ui.stop()
+        with self.assertRaisesRegex(ValueError, "observe_stopped"):
+            retained(Mock(token_role="admin", path="/api/observe/arm", command="POST", headers=http.client.HTTPMessage()))
 
     def request(self, path="/api/observe/windows", method="GET", body=None, headers=None, auth=True):
         fields = {"Authorization": "Bearer observe-test"} if auth else {}
@@ -319,6 +403,32 @@ select.value = '5000'; select.onchange(); assert.equal(timers.size, 0);
 deferred = null; location.search = '?hwnd=invalid'; before = calls.length;
 const invalid = new Element('main'), cleanInvalid = popouts.get('window-inspector').mount(ctx, invalid);
 await flush(); assert.equal(calls.length, before); assert(invalid.textContent.includes('无效 HWND')); cleanInvalid();
+
+ctx.manifest = {auth_role: 'admin', read_only: false};
+const reads = ctx.api, actions = [];
+ctx.api = async (path, options) => {
+  if (path.endsWith('/arm')) { actions.push({path, body: JSON.parse(options.body)}); return {arm_token: 'secret', expires_in: 60}; }
+  if (path.endsWith('/uia-act') || path.endsWith('/com-probe')) { actions.push({path, body: JSON.parse(options.body), headers: options.headers}); return {receipt: {ok: true}}; }
+  return reads(path, options);
+};
+fact = {hwnd: 11, ok: true, nodes: [{node_id: 'field', name: malicious}, {node_id: 'password', name: 'private', is_password: true}]};
+const admin = new Element('main'), cleanAdmin = panels.get('observe').mount(ctx, admin); await flush();
+all(admin).find(n => n.className === 'observe-window').onclick(); await flush();
+assert(!admin.textContent.includes('执行 UIA 单步'));
+await find(admin, 'button', 'uia-act 布防 60 秒').onclick(); await flush();
+assert.equal(all(admin).filter(n => n.className === 'observe-actions').length, 1);
+const row = all(admin).find(n => n.className === 'observe-actions');
+const uiaOp = all(row).find(n => n.tagName === 'select'); uiaOp.value = 'set_value'; uiaOp.onchange();
+all(row).find(n => n.tagName === 'label' && n._text === 'Value（Set Value）').children[0].value = '<script>literal</script>';
+find(row, 'button', '填入 UIA 确认内容').onclick(); await find(row, 'button', '执行 UIA 单步').onclick(); await flush();
+assert.deepEqual(actions.at(-1).body, {hwnd: 11, node_id: 'field', operation: 'set_value', value: '<script>literal</script>', confirm: 'uia:set_value:11'});
+assert.equal(actions.at(-1).headers['X-Jizai-Arm'], 'secret'); assert(!admin.textContent.includes('执行 UIA 单步'));
+await find(admin, 'button', 'com-probe 布防 60 秒').onclick(); await flush();
+find(admin, 'button', '填入 COM 确认内容').onclick(); await find(admin, 'button', '执行 COM 探测').onclick(); await flush();
+assert.equal(actions.at(-1).body.confirm, 'com:get:Excel.Application:Version');
+const countActions = actions.length;
+await find(admin, 'button', '执行 COM 探测').onclick(); await flush(); assert.equal(actions.length, countActions);
+assert(admin.textContent.includes('请先布防')); cleanAdmin(); assert.equal(timers.size, 0);
 '''.replace('MODULE', json.dumps(module))
         result = subprocess.run([shutil.which("node"), "--input-type=module", "-"],
                                 input=script, text=True, encoding="utf-8", capture_output=True, timeout=15)

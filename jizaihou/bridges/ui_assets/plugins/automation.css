@@ -4,3 +4,4 @@
 .jz-automation .jz-danger { color: var(--danger); border-color: var(--danger); background: var(--surface); }
 .jz-automation textarea { min-width: 20em; min-height: 6em; }
 .jz-automation pre { max-height: 24em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+.jz-automation .automation-params { border: 1px solid var(--grid); padding: 8px; border-radius: var(--radius); }
