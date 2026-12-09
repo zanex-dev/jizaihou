@@ -200,6 +200,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_slots.add_argument("--app-name", default=None)
     p_tr_slots.add_argument("--probe", action="store_true")
 
+    for name in ("wal", "recover"):
+        p_wal = trainer_sub.add_parser(name, help="Inspect or recover native write-ahead records")
+        p_wal.add_argument("--slot-id", default=None)
+        p_wal.add_argument("--json", action="store_true")
+        if name == "recover":
+            p_wal.add_argument("--wal-id", default=None)
+            p_wal.add_argument("--dry-run", action="store_true")
+        else:
+            p_wal.add_argument("--status", choices=("pending", "committed", "failed", "rolled_back"))
+            p_wal.add_argument("--limit", type=int, default=50)
+
     p_tr_ct = trainer_sub.add_parser("ct", help="Manage persisted SQLite .CT trainer tables")
     ct_sub = p_tr_ct.add_subparsers(dest="ct_cmd")
     ct_sub.add_parser("list", help="List stored .CT trainer tables")
@@ -800,6 +811,15 @@ def main(
                     probe_handshake=bool(args.probe),
                 )
                 print(json.dumps(slots, ensure_ascii=False, indent=2))
+                return 0
+            if args.trainer_cmd in ("wal", "recover"):
+                if args.trainer_cmd == "wal":
+                    result = active_engine.list_native_wal(slot_id=args.slot_id,
+                                                           status=args.status, limit=args.limit)
+                else:
+                    result = active_engine.recover_native_wal(slot_id=args.slot_id,
+                                                              wal_id=args.wal_id, dry_run=args.dry_run)
+                print(json.dumps(result, ensure_ascii=False, indent=2))
                 return 0
             if args.trainer_cmd == "ct":
                 if args.ct_cmd == "list":

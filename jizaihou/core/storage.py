@@ -315,6 +315,25 @@ class JizaiSQLiteHub:
                     result_revision INTEGER NOT NULL,
                     PRIMARY KEY (run_id, stage, result_revision)
                 );
+                CREATE TABLE IF NOT EXISTS write_wal (
+                    wal_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    slot_id TEXT NOT NULL,
+                    pid INTEGER NOT NULL,
+                    resolved_path TEXT NOT NULL,
+                    address TEXT NOT NULL,
+                    module_name TEXT NOT NULL,
+                    module_base TEXT,
+                    value_type TEXT NOT NULL,
+                    before_bytes TEXT NOT NULL,
+                    after_bytes TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    error TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_write_wal_slot_status
+                    ON write_wal (slot_id, status, created_at DESC);
                 """
             )
             conn.execute("BEGIN IMMEDIATE")
@@ -381,6 +400,56 @@ class JizaiSQLiteHub:
                 (key,),
             ).fetchone()
             return default if row is None else str(row["value"])
+
+    def insert_write_wal(self, record: Mapping[str, Any]) -> str:
+        """Commit original bytes durably before a native process write can begin."""
+        columns = ("wal_id", "slot_id", "pid", "resolved_path", "address", "module_name",
+                   "module_base", "value_type", "before_bytes", "after_bytes", "source")
+        if record["source"] not in {"mutate", "freeze", "undo", "redo", "recover"}:
+            raise ValueError("Invalid native WAL source")
+        with self._lock:
+            self._ensure_open()
+            if self._conn.in_transaction:
+                raise RuntimeError("Native WAL requires an independent committed transaction")
+            previous_sync = self._conn.execute("PRAGMA synchronous").fetchone()[0]
+            self._conn.execute("PRAGMA synchronous=FULL")
+            try:
+                with self.transaction(mode="IMMEDIATE") as conn:
+                    now = _utc_now()
+                    conn.execute(
+                        "INSERT INTO write_wal (" + ",".join(columns) + ",created_at,updated_at,status) "
+                        "VALUES (" + ",".join("?" for _ in columns) + ",?,?,'pending')",
+                        (*[record[key] for key in columns], now, now))
+            finally:
+                self._conn.execute(f"PRAGMA synchronous={int(previous_sync)}")
+        return str(record["wal_id"])
+
+    def update_write_wal_status(self, wal_id: str, status: str, *, error: str = "") -> None:
+        if status not in {"pending", "committed", "failed", "rolled_back"}:
+            raise ValueError("Invalid native WAL status")
+        with self.transaction(mode="IMMEDIATE") as conn:
+            cursor = conn.execute("UPDATE write_wal SET status=?,error=?,updated_at=? WHERE wal_id=?",
+                                  (status, error, _utc_now(), wal_id))
+            if cursor.rowcount != 1:
+                raise KeyError(wal_id)
+
+    def list_write_wal(self, *, slot_id: str | None = None, status: str | None = None,
+                       wal_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("WAL limit must be an integer in 1..1000")
+        if status is not None and status not in {"pending", "committed", "failed", "rolled_back"}:
+            raise ValueError("Invalid native WAL status")
+        conditions, values = [], []
+        for key, value in (("slot_id", slot_id), ("status", status), ("wal_id", wal_id)):
+            if value is not None:
+                conditions.append(f"{key}=?")
+                values.append(value)
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute("SELECT * FROM write_wal" + where +
+                                      " ORDER BY rowid DESC LIMIT ?", (*values, limit)).fetchall()
+        return [dict(row) for row in rows]
 
     def set_meta(self, key: str, value: str) -> None:
         with self.transaction() as conn:

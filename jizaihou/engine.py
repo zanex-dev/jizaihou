@@ -687,6 +687,10 @@ class JizaiEngine:
             with self._provider_lock, self._target_lock:
                 if not self._is_slot_owned_locked(slot):
                     return
+            if isinstance(slot, NativeProcessSlot):
+                from jizaihou.state.write_wal import WriteAheadLog
+
+                slot.set_write_wal(WriteAheadLog(self.kernel.storage))
             if getattr(slot, "audit_callback", None) is not None:
                 return
             setter(self._slot_audit_callback)
@@ -1412,6 +1416,21 @@ class JizaiEngine:
             app_name=slot.app_name,
         )
         return slot
+
+    def list_native_wal(self, *, slot_id: str | None = None, status: str | None = None,
+                        limit: int = 50) -> list[dict[str, Any]]:
+        from jizaihou.state.write_wal import WriteAheadLog
+
+        return WriteAheadLog(self.kernel.storage).list(slot_id=slot_id, status=status, limit=limit)
+
+    def recover_native_wal(self, *, slot_id: str | None = None, wal_id: str | None = None,
+                           dry_run: bool = False) -> dict[str, Any]:
+        from jizaihou.state.write_wal import WriteAheadLog
+
+        with self._provider_lock:
+            slots = dict(self.state_slots)
+        return WriteAheadLog(self.kernel.storage).recover(
+            slots, slot_id=slot_id, wal_id=wal_id, dry_run=dry_run)
 
     def detach_native_pid(
         self,
