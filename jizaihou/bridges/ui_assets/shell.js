@@ -1,3 +1,4 @@
+import * as kit from './ui_kit.js';
 const hash = new URLSearchParams(location.hash.slice(1));
 if (hash.has('token')) sessionStorage.setItem('jizai_token', hash.get('token'));
 history.replaceState(null, '', location.pathname + location.search);
@@ -147,7 +148,7 @@ function openPopout(id, params = {}) {
   url.hash = new URLSearchParams({token, theme: themeState.id, preset: themeState.preset, quiet: themeState.quiet});
   return window.open(url.href, `jizai-${id}`, 'popup=yes,width=720,height=820');
 }
-const ctx = {api, subscribeSSE, target, theme, openPopout, registerPanel, registerPopout,
+const ctx = {api, subscribeSSE, target, theme, openPopout, registerPanel, registerPopout, registerCommand, kit,
   registerTheme, registerTopbarWidget, get manifest() { return manifest; }};
 
 channel.onmessage = ({data}) => {
@@ -170,6 +171,7 @@ window.addEventListener('pagehide', () => {
   closed = true;
   if (typeof viewCleanup === 'function') viewCleanup();
   disposers.forEach(dispose => dispose());
+  commands.clear(); hotkeys.clear();
   channel.close();
 });
 
@@ -218,14 +220,17 @@ async function boot() {
   }});
   for (const spec of manifest.themes) registerTheme(spec.id, spec);
   for (const plugin of manifest.plugins.filter(p => p.status === 'active' && p.module_url)) {
-    const slots = [panels, popouts, themes, widgets];
+    const slots = [panels, popouts, themes, widgets, commands];
     const before = slots.map(slot => new Set(slot.keys()));
     try {
       const module = await import(assetURL(plugin.module_url));
-      await module.activate(ctx);
+      const cleanup = await module.activate(ctx);
+      if (typeof cleanup === "function") disposers.add(cleanup);
     } catch (error) {
       slots.forEach((slot, index) => {
-        for (const id of slot.keys()) if (!before[index].has(id)) slot.delete(id);
+        for (const id of slot.keys()) if (!before[index].has(id)) {
+          if (slot === commands) slot.get(id).dispose(); else slot.delete(id);
+        }
       });
       plugin.status = 'failed';
       report(new Error(`${plugin.id}: ${error.message}`));
@@ -235,6 +240,7 @@ async function boot() {
     preset: hash.get('preset') || localStorage.getItem(keys.preset) || manifest.default_preset,
     quiet: hash.get('quiet') ?? localStorage.getItem(keys.quiet) ?? 'false'});
   const targets = await api('/api/targets');
+  registerBuiltinCommands(targets.targets);
   options($('target'), [['', '未选择目标'], ...targets.targets.map(t => [t.target_id, t.app_name || t.target_id])], currentTarget);
   for (const [id, spec] of [...panels].sort((a, b) => (a[1].order ?? 100) - (b[1].order ?? 100))) {
     const button = document.createElement('button');
@@ -261,4 +267,104 @@ async function boot() {
   ready = true;
   channel.postMessage({type: 'sync-request'});
 }
+const commands = new Map(), hotkeys = new Map();
+const paletteDialog = document.createElement('dialog'), paletteInput = document.createElement('input');
+const paletteList = document.createElement('div');
+paletteDialog.className = 'jz-palette'; paletteDialog.setAttribute('aria-label', '命令面板');
+paletteInput.setAttribute('aria-label', '搜索命令'); paletteList.setAttribute('role', 'listbox');
+paletteDialog.append(paletteInput, paletteList); document.body.append(paletteDialog);
+let paletteIndex = 0, previousFocus = null, pendingCommand = '';
+
+export function registerCommand(id, spec) {
+  if (typeof id !== 'string' || !id || typeof spec.title !== 'string' || typeof spec.group !== 'string'
+      || typeof spec.run !== 'function' || (spec.when && typeof spec.when !== 'function')) throw new Error('Invalid command');
+  if (commands.has(id)) throw new Error('Duplicate command: ' + id);
+  const key = spec.hotkey?.toLowerCase().replace(/\s/g, '');
+  if (key && hotkeys.has(key)) console.warn('Hotkey conflict: ' + key);
+  else if (key) hotkeys.set(key, id);
+  const remove = () => {
+    commands.delete(id);
+    if (key && hotkeys.get(key) === id) hotkeys.delete(key);
+    disposers.delete(remove);
+  };
+  register(commands, id, {...spec, dispose: remove});
+  disposers.add(remove); return remove;
+}
+function matchingCommands(query) {
+  query = query.trim().toLowerCase();
+  return [...commands].filter(([, spec]) => !spec.when || spec.when(ctx)).map(([id, spec]) => {
+    const title = (spec.title + ' ' + spec.group + ' ' + id).toLowerCase();
+    let index = 0;
+    for (const char of title) if (char === query[index]) index++;
+    return [id, spec, title.includes(query) ? 0 : 1, index === query.length];
+  }).filter(item => item[3]).sort((a, b) => a[2] - b[2] || a[1].title.localeCompare(b[1].title)).slice(0, 100);
+}
+function renderPalette() {
+  const matches = matchingCommands(paletteInput.value);
+  paletteIndex = Math.max(0, Math.min(paletteIndex, matches.length - 1));
+  paletteList.replaceChildren(...matches.slice(0, 100).map(([id, spec], index) => {
+    const button = document.createElement('button'); button.type = 'button';
+    button.textContent = (pendingCommand === id ? '再次回车确认 · ' : '') + spec.group + ' · ' + spec.title;
+    button.setAttribute('role', 'option'); button.setAttribute('aria-selected', String(index === paletteIndex));
+    button.onclick = () => executeCommand(id); return button;
+  }));
+}
+function openPalette() {
+  previousFocus = document.activeElement; paletteInput.value = ''; paletteIndex = 0; pendingCommand = '';
+  renderPalette(); if (!paletteDialog.open) paletteDialog.showModal(); paletteInput.focus();
+}
+function closePalette() {
+  paletteDialog.close(); pendingCommand = ''; previousFocus?.focus();
+}
+async function executeCommand(id) {
+  const spec = commands.get(id);
+  if (!spec || (spec.when && !spec.when(ctx))) return;
+  if (spec.confirm && pendingCommand !== id) { pendingCommand = id; renderPalette(); return; }
+  closePalette();
+  try { await spec.run(ctx); } catch (error) { report(error); }
+}
+paletteInput.addEventListener('input', () => { paletteIndex = 0; pendingCommand = ''; renderPalette(); });
+paletteInput.addEventListener('keydown', event => {
+  if (event.key === 'Escape') { event.preventDefault(); closePalette(); }
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault(); pendingCommand = ''; paletteIndex += event.key === 'ArrowDown' ? 1 : -1; renderPalette();
+  }
+  if (event.key === 'Enter') {
+    event.preventDefault(); return executeCommand(matchingCommands(paletteInput.value)[paletteIndex]?.[0]);
+  }
+});
+paletteDialog.addEventListener('cancel', event => { event.preventDefault(); closePalette(); });
+window.addEventListener('keydown', event => {
+  if (event.defaultPrevented || event.isComposing || event.target?.isContentEditable
+      || /^(INPUT|TEXTAREA|SELECT)$/.test(event.target?.tagName)) return;
+  const key = [event.ctrlKey ? 'ctrl' : '', event.metaKey ? 'meta' : '', event.altKey ? 'alt' : '', event.shiftKey ? 'shift' : '', event.key.toLowerCase()].filter(Boolean).join('+');
+  if (key === 'ctrl+k' || key === 'ctrl+p') { event.preventDefault(); openPalette(); return; }
+  const id = hotkeys.get(key), spec = commands.get(id);
+  if (spec && (!spec.when || spec.when(ctx))) { event.preventDefault(); executeCommand(id); }
+});
+
+function registerBuiltinCommands(targets) {
+  for (const [id, spec] of panels) registerCommand('panel:' + id, {title: spec.title, group: '面板', run: () => showView(id)});
+  for (const [id, spec] of popouts) registerCommand('popout:' + id, {title: spec.title, group: '弹窗', run: () => openPopout(id)});
+  for (const item of targets) registerCommand('target:' + item.target_id, {title: item.app_name || item.target_id, group: '目标', run: () => target.set(item.target_id)});
+  for (const [id, spec] of themes) for (const preset of spec.presets)
+    registerCommand('preset:' + id + ':' + preset, {title: preset, group: '主题预设', run: () => theme.set({...theme.get(), id, preset})});
+  registerCommand('theme:quiet', {title: '切换安静模式', group: '显示', run: () => theme.set({...theme.get(), quiet: !theme.get().quiet})});
+  const active = id => manifest.plugins.some(p => p.id === id && p.status === 'active');
+  const admin = () => manifest.auth_role === 'admin' && !manifest.read_only && active('trainer_write');
+  registerCommand('trainer:recover', {title: '查看 WAL 恢复预览', group: '运维',
+    when: () => admin() && active('wal') && panels.has('audit'), run: () => showView('audit')});
+  registerCommand('trainer:panic', {title: 'PANIC 停止冻结并撤防', group: '运维', confirm: true, when: admin,
+    run: () => api('/api/trainer/write/panic', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'})});
+  registerCommand('trainer:lock-readonly', {title: '当前槽位切回只读', group: '运维', when: () => admin() && Boolean(target.get()),
+    run: async () => {
+      const selected = target.get(), targets = await api('/api/targets');
+      const sid = targets.targets.find(item => item.target_id === selected)?.slot_id || selected;
+      if (selected !== target.get()) throw new Error('目标已切换');
+      return api('/api/trainer/write/toggle-writable', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({target: selected, writable: false, confirm: sid})});
+    }});
+
+}
+
 boot().catch(report);
