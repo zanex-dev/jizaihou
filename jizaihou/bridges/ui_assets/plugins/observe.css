@@ -1,0 +1,17 @@
+.observe { --observe-warning: oklch(from var(--danger) l c 90); display: grid; gap: 16px; }
+.observe-split { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(0, 2fr); gap: 16px; }
+.observe-windows { max-height: 65vh; overflow: auto; }
+.observe-window { display: flex; align-items: baseline; gap: 8px; width: 100%; margin-bottom: 8px; text-align: left; overflow-wrap: anywhere; }
+.observe-window[aria-pressed="true"] { border-color: var(--accent); }
+.observe-health { white-space: nowrap; font-size: 12px; }
+.observe-hung, .observe-removed { color: var(--danger); }
+.observe-foreground, .observe-changed { color: var(--observe-warning); }
+.observe-normal { color: var(--muted); }
+.observe-added { color: var(--accent); }
+.observe-tree { max-height: 65vh; overflow: auto; margin-top: 12px; font-family: var(--font-mono); }
+.observe-node { color: var(--text); margin-left: 12px; border-left: 1px solid var(--grid); padding-left: 8px; overflow-wrap: anywhere; }
+.observe-node.observe-added { color: var(--accent); }
+.observe-node.observe-changed { color: var(--observe-warning); }
+.observe-node > summary { cursor: pointer; }
+.observe-history { max-height: 35vh; overflow: auto; font-family: var(--font-mono); overflow-wrap: anywhere; }
+@media (max-width: 800px) { .observe-split { grid-template-columns: 1fr; } }
