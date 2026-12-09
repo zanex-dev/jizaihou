@@ -1,0 +1,5 @@
+.jz-runs label { display: inline-flex; flex-direction: column; gap: 4px; margin: 6px; }
+.jz-runs-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.jz-runs-pending { border-inline-start: 3px solid var(--warn); }
+.jz-runs pre { max-height: 24em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+.jz-runs summary { cursor: pointer; color: var(--accent); }
