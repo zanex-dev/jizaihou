@@ -117,6 +117,7 @@ class NativeProcessSlot:
         self._inspect_only, self._closed, self._rev = inspect_only, False, 1
         self._backend = backend if backend is not None else Win32ProcessMemoryBackend()
         self._guard, self._audit_callback, self._policy_callback = guard, None, None
+        self._write_wal = None
         self._undo, self._redo = deque(maxlen=max_undo), []
         self._entries, self._freezer = {}, None
         self._candidates, self._scan_round, self._scan_type, self._truncated = [], 0, "i32", False
@@ -284,7 +285,12 @@ class NativeProcessSlot:
         with self._lock:
             self._policy_callback = cb
 
-    def _write(self, action, path, value, *, dry_run=False, record_undo=True):
+    def set_write_wal(self, wal):
+        with self._lock:
+            self._alive()
+            self._write_wal = wal
+
+    def _write(self, action, path, value, *, dry_run=False, record_undo=True, source=None):
         self._writable()
         effective, address, kind = self._resolve(path, aliases=action == "mutate")
         data = _encode(kind, value)
@@ -304,7 +310,9 @@ class NativeProcessSlot:
         try:
             self._writable()  # Callbacks can close the slot or revoke write permission.
             before = self._read(address, len(data))
-            if not dry_run:
+            history = self._undo[-1] if action == "undo" else self._redo[-1] if action == "redo" else None
+            origin = history[3] if history else source or action
+            if not dry_run and not (source == "freeze" and before == data):
                 if not self._handle.writable:
                     if self._guard is not None:
                         self._guard.check(self._backend, self.pid)
@@ -315,27 +323,41 @@ class NativeProcessSlot:
                         self._backend.close_process(upgraded)
                         raise
                     self._handle = upgraded
-                self._backend.write_bytes(self._handle, address, data)
-                record = (f"{address:#x}:{kind}", before, data)
+                wal = self._write_wal
+                wal_id = wal.prepare(self, effective, address, kind, before, data, source or action) if wal else None
+                try:
+                    written = self._backend.write_bytes(self._handle, address, data)
+                    if written is not None and written != len(data):
+                        raise MemoryAccessError("Incomplete memory write")
+                except Exception as exc:
+                    if wal is not None:
+                        wal.finish(wal_id, "failed", error=str(exc))
+                    raise
+                record = (f"{address:#x}:{kind}", before, data, origin, wal_id)
                 if action == "mutate":
                     if record_undo:
                         self._undo.append(record)
                     self._redo.clear()
                 elif action == "undo":
                     self._redo.append(self._undo.pop())
-                else:
-                    self._undo.append(self._redo.pop())
+                elif action == "redo":
+                    self._redo.pop()
+                    self._undo.append((*history[:4], wal_id))
                 self._rev += 1
+                if wal is not None:
+                    wal.finish(wal_id, "committed")
+                    if action == "undo" and history[4] is not None:
+                        wal.finish(history[4], "rolled_back")
             ok = True
             return dict(slot_id=self.slot_id, rev=self._rev, ok=True, path=effective,
-                        dry_run=dry_run, command=None, result=_decode(kind, data),
+                        dry_run=dry_run, command=None, result=_decode(kind, data), source=origin,
                         diff={"before": _decode(kind, before), "after": _decode(kind, data)})
         finally:
             if audit is not None:
                 audit(action, {**copy.deepcopy(payload), "stage": "after", "rev": self._rev, "ok": ok})
 
     def mutate(self, *, path, value, command=None, args=None, expected_rev=None,
-               dry_run=False, record_undo=True, effect=None):
+               dry_run=False, record_undo=True, effect=None, source="mutate"):
         with self._lock:
             self._writable()
             if expected_rev is not None and type(expected_rev) is not int:
@@ -344,9 +366,11 @@ class NativeProcessSlot:
                 raise RevisionConflictError(expected_rev, self._rev, self.slot_id)
             if type(dry_run) is not bool or type(record_undo) is not bool:
                 raise TypeError("dry_run and record_undo must be booleans")
+            if source not in ("mutate", "freeze"):
+                raise ValueError("Invalid native mutation source")
             if command not in (None, "") or args is not None or effect is not None:
                 raise ValueError("Native slots support only typed value assignments")
-            return self._write("mutate", path, value, dry_run=dry_run, record_undo=record_undo)
+            return self._write("mutate", path, value, dry_run=dry_run, record_undo=record_undo, source=source)
 
     def _history(self, reverse):
         with self._lock:
@@ -355,7 +379,7 @@ class NativeProcessSlot:
             key = "undone" if reverse else "redone"
             if not stack:
                 return dict(slot_id=self.slot_id, rev=self._rev, ok=False, **{key: False}, diff=None)
-            path, before, after = stack[-1]
+            path, before, after = stack[-1][:3]
             kind = path.split(":", 1)[1]
             result = self._write("undo" if reverse else "redo", path, _decode(kind, before if reverse else after))
             return {**result, key: True}

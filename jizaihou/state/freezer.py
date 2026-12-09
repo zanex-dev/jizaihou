@@ -345,7 +345,9 @@ class StateFreezerEngine:
                     if (self._closed or not rule.active
                             or self._freezes.get(rule.rule_id, rule) is not rule):
                         return
-                    self._mutate(rule, "freeze", path=rule.path, value=target, record_undo=False)
+                    native = getattr(self._slot, "slot_type", None) == "native"
+                    self._mutate(rule, "freeze", path=rule.path, value=target, record_undo=native,
+                                 **({"source": "freeze"} if native else {}))
                     rule.applied_count += 1
                     rule.last_applied_at = time.time()
             if target != current:

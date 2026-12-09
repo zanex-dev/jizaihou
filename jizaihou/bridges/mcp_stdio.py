@@ -323,6 +323,12 @@ def build_jizai_tool_specs(
         )
 
     def _trainer_slots(args: Mapping[str, Any]) -> Any:
+        action = args.get("action", "list")
+        if action == "wal_list":
+            return {"records": engine.list_native_wal(slot_id=args.get("slot_id"),
+                                                      status=args.get("status"), limit=args.get("limit", 50))}
+        if action != "list":
+            raise ValueError("Unsupported slots action")
         app_name = str(args["app_name"]) if args.get("app_name") else None
         probe = bool(args.get("probe_handshake", False))
         return {
@@ -331,6 +337,9 @@ def build_jizai_tool_specs(
 
     def _trainer_ct(args: Mapping[str, Any]) -> Any:
         action = str(args["action"]).strip().lower()
+        if action == "wal_recover":
+            return engine.recover_native_wal(slot_id=args.get("slot_id"), wal_id=args.get("wal_id"),
+                                              dry_run=args.get("dry_run", False))
         if action == "list":
             return {"tables": engine.kernel.storage.list_trainer_tables()}
         if action == "show":
@@ -948,6 +957,10 @@ def build_jizai_tool_specs(
             input_schema={
                 "type": "object",
                 "properties": {
+                    "action": {"type": "string", "enum": ["list", "wal_list"]},
+                    "slot_id": {"type": "string"},
+                    "status": {"type": "string", "enum": ["pending", "committed", "failed", "rolled_back"]},
+                    "limit": {"type": "integer"},
                     "app_name": {"type": "string"},
                     "probe_handshake": {"type": "boolean"},
                 },
@@ -963,7 +976,7 @@ def build_jizai_tool_specs(
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "show", "scan_save", "delete", "export_jct", "import_jct"],
+                        "enum": ["list", "show", "scan_save", "delete", "export_jct", "import_jct", "wal_recover"],
                     },
                     "app_name": {"type": "string"},
                     "repo": {"type": "string"},
@@ -976,6 +989,9 @@ def build_jizai_tool_specs(
                     "rebind_repo": {"type": "string"},
                     "min_confidence": {"type": "number"},
                     "save": {"type": "boolean"},
+                    "slot_id": {"type": "string"},
+                    "wal_id": {"type": "string"},
+                    "dry_run": {"type": "boolean"},
                 },
                 "required": ["action"],
             },
