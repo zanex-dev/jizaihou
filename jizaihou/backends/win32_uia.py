@@ -153,6 +153,10 @@ def _load_win32_user32() -> Any:
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
 
+    is_iconic = getattr(user32, "IsIconic", None)
+    if is_iconic is not None:
+        is_iconic.argtypes, is_iconic.restype = [ctypes.c_void_p], ctypes.c_int
+
     user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT)]
     user32.GetWindowRect.restype = ctypes.c_int
 
@@ -217,6 +221,12 @@ class Win32NativeUiaBackend:
             )
         self._user32 = _load_win32_user32()
         return self._user32
+
+    def is_window_minimized(self, hwnd: int) -> bool:
+        from jizaihou.backends.win32_actuation import is_window_minimized
+        if self._closed or (self._user32 is None and sys.platform != "win32"):
+            return False
+        return is_window_minimized(hwnd, self._require_user32("snapshot"))
 
     def get_window_area(self, hwnd: int) -> int:
         rect = self.get_window_rect(hwnd)
@@ -422,6 +432,9 @@ class Win32ComUiaBackend:
 
     def get_window_area(self, hwnd: int) -> int:
         return self._geometry.get_window_area(hwnd)
+
+    def is_window_minimized(self, hwnd: int) -> bool:
+        return not self._closed and self._geometry.is_window_minimized(hwnd)
 
     def _request(self, hwnd: int, node: SemanticNode | None = None, value: str | None = None) -> Any:
         import threading
@@ -640,6 +653,10 @@ class Win32HybridUiaBackend:
 
     def get_window_area(self, hwnd: int) -> int:
         return self._native.get_window_area(hwnd)
+
+    def is_window_minimized(self, hwnd: int) -> bool:
+        check = getattr(self._native, "is_window_minimized", None)
+        return bool(not self._closed and callable(check) and check(hwnd))
 
     def collect_nodes(self, hwnd: int) -> Sequence[SemanticNode]:
         if self._closed:

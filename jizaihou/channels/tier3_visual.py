@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 import zlib
 
 from jizaihou.channels.base import UnsupportedChannelError
-from jizaihou.core.contracts import ActionIntent, ActionReceipt, ChannelTier
+from jizaihou.core.contracts import ActionIntent, ActionReceipt, ChannelTier, execution_outcome_meta
 from jizaihou.core.storage import summarize_binary
 
 if TYPE_CHECKING:
@@ -24,6 +24,8 @@ _TIER3_OPERATIONS: frozenset[str] = frozenset(
         "type_text",
         "key_press",
         "hotkey",
+        "window_restore",
+        "window_focus",
         "visual_rule",
         "anchor_watch",
         "speculative_batch",
@@ -256,6 +258,14 @@ class Tier3VisualFallbackDriver:
             return self._exec_speculative_batch(intent, hwnd, guard, started)
         return self._exec_single_input(intent, hwnd, guard, started)
 
+    def _window_state_failure(self, intent: ActionIntent, exc: Any, started: float, output: Any = None, *, executed_steps: int = 0) -> ActionReceipt:
+        return ActionReceipt(
+            intent_id=intent.intent_id, ok=False, channel_used=self.tier, pre_guard_passed=False,
+            error=str(exc), output=output, elapsed_ms=(time.perf_counter() - started) * 1000.0,
+            post_diff={"window_state": exc.window_state, "host_hint": exc.host_hint,
+                       **execution_outcome_meta("failed" if executed_steps else "not_started", retryable=not executed_steps, fallback_allowed=False,
+                                                reason_code=exc.reason_code)})
+
     def _exec_capture(
         self,
         intent: ActionIntent,
@@ -269,7 +279,11 @@ class Tier3VisualFallbackDriver:
                 operation="capture",
             )
 
-        frame = self._capture_backend.capture_window(hwnd)
+        from jizaihou.backends.win32_actuation import Win32TargetStateError
+        try:
+            frame = self._capture_backend.capture_window(hwnd)
+        except Win32TargetStateError as exc:
+            return self._window_state_failure(intent, exc, started)
         roi = intent.params.get("roi")
         if roi is not None:
             rect = (int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3]))
@@ -385,21 +399,41 @@ class Tier3VisualFallbackDriver:
                 operation=action_name,
             )
 
+        if action_name in ("window_restore", "window_focus"):
+            method = getattr(self._input_backend, {"window_restore": "restore_window", "window_focus": "focus_window"}[action_name], None)
+            if not callable(method):
+                raise UnsupportedChannelError(f"Backend does not support {action_name}", tier=self.tier, operation=action_name)
+            return dict(method(hwnd))
+
+        background = step.get("background_message")
+        if background is not None and not isinstance(background, bool):
+            raise ValueError("background_message must be a boolean")
+        kwargs = {"background_message": True} if background else {}
+        if kwargs:
+            from inspect import signature
+            method = getattr(self._input_backend, action_name, None)
+            if action_name == "hotkey" and not callable(method):
+                method = self._input_backend.key_press
+            try:
+                signature(method).bind_partial(**kwargs)
+            except (TypeError, ValueError) as exc:
+                raise UnsupportedChannelError("Backend does not support background_message", tier=self.tier, operation=action_name) from exc
+
         if action_name == "click":
             x, y = self._resolve_click_coords(hwnd, step, default_query=default_query)
             button = str(step.get("button", "left"))
-            res = dict(self._input_backend.click(hwnd, x, y, button=button))
+            res = dict(self._input_backend.click(hwnd, x, y, button=button, **kwargs))
             res.setdefault("x", x)
             res.setdefault("y", y)
             return res
 
         if action_name == "type_text":
             text = str(step.get("text", ""))
-            return dict(self._input_backend.type_text(hwnd, text))
+            return dict(self._input_backend.type_text(hwnd, text, **kwargs))
 
         if action_name == "key_press":
             key = str(step.get("key", ""))
-            return dict(self._input_backend.key_press(hwnd, key))
+            return dict(self._input_backend.key_press(hwnd, key, **kwargs))
 
         if action_name == "hotkey":
             chord = step.get("hotkey")
@@ -411,13 +445,13 @@ class Tier3VisualFallbackDriver:
                 chord = step.get("key", "")
             hotkey_fn = getattr(self._input_backend, "hotkey", None)
             if callable(hotkey_fn):
-                return dict(hotkey_fn(hwnd, chord))
+                return dict(hotkey_fn(hwnd, chord, **kwargs))
             chord_str = (
                 "+".join(str(part) for part in chord)
                 if isinstance(chord, Sequence) and not isinstance(chord, (str, bytes, bytearray))
                 else str(chord)
             )
-            return dict(self._input_backend.key_press(hwnd, chord_str))
+            return dict(self._input_backend.key_press(hwnd, chord_str, **kwargs))
 
         raise UnsupportedChannelError(
             f"Unsupported Tier 3 step action: {action_name!r}",
@@ -627,7 +661,7 @@ class Tier3VisualFallbackDriver:
         guard: Any,
         started: float,
     ) -> ActionReceipt:
-        action_spec = {"operation": intent.operation, "target": intent.target, **intent.params}
+        action_spec = {**intent.params, "operation": intent.operation, "target": intent.target}
         passed, reason = self._check_guard(guard, hwnd=hwnd, action=action_spec)
         if not passed:
             elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -640,18 +674,20 @@ class Tier3VisualFallbackDriver:
                 elapsed_ms=elapsed_ms,
             )
 
-        result = self._dispatch_action(
-            hwnd,
-            intent.operation,
-            intent.params,
-            default_query=intent.target,
-        )
+        from jizaihou.backends.win32_actuation import Win32TargetStateError
+        try:
+            result = self._dispatch_action(hwnd, intent.operation, intent.params, default_query=intent.target)
+        except Win32TargetStateError as exc:
+            return self._window_state_failure(intent, exc, started)
+        ok = result.get("focused", result.get("restored", True)) is not False
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         return ActionReceipt(
             intent_id=intent.intent_id,
-            ok=True,
+            ok=ok,
             channel_used=self.tier,
             output={"hwnd": hwnd, "operation": intent.operation, "result": summarize_binary(result)},
+            post_diff=result if not ok else None,
+            error=str(result.get("host_hint") or "Window state change failed") if not ok else None,
             elapsed_ms=elapsed_ms,
         )
 
@@ -694,7 +730,8 @@ class Tier3VisualFallbackDriver:
                     elapsed_ms=elapsed_ms,
                 )
 
-            passed, reason = self._check_guard(guard, hwnd=hwnd, action=step)
+            action_name = str(step.get("action") or step.get("operation") or "")
+            passed, reason = self._check_guard(guard, hwnd=hwnd, action={**step, "action": action_name, "operation": action_name})
             if not passed:
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
                 return ActionReceipt(
@@ -732,8 +769,18 @@ class Tier3VisualFallbackDriver:
                     elapsed_ms=elapsed_ms,
                 )
 
-            action_name = str(step.get("action") or step.get("operation") or "")
-            step_result = self._dispatch_action(hwnd, action_name, step)
+            from jizaihou.backends.win32_actuation import Win32TargetStateError
+            try:
+                step_result = self._dispatch_action(hwnd, action_name, step)
+            except Win32TargetStateError as exc:
+                return self._window_state_failure(intent, exc, started, executed_steps=idx, output={
+                    "hwnd": hwnd, "executed_steps": idx, "total_steps": len(steps), "aborted_at_step": idx, "results": results})
+            if step_result.get("focused", step_result.get("restored", True)) is False:
+                return ActionReceipt(intent_id=intent.intent_id, ok=False, channel_used=self.tier,
+                    post_diff={**step_result, "execution_state": "failed", "retryable": False, "fallback_allowed": False},
+                    error=str(step_result.get("host_hint") or "Window state change failed"),
+                    output={"hwnd": hwnd, "executed_steps": idx, "aborted_at_step": idx, "results": results},
+                    elapsed_ms=(time.perf_counter() - started) * 1000.0)
             results.append({"step": idx, "action": action_name, "result": summarize_binary(step_result)})
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0

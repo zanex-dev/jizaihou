@@ -204,6 +204,9 @@ class Win32MessageUiaBackend:
     def get_window_area(self, hwnd: int) -> int:
         return self._native.get_window_area(hwnd)
 
+    def is_window_minimized(self, hwnd: int) -> bool:
+        return self._native.is_window_minimized(hwnd)
+
     def get_window_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
         return self._native.get_window_rect(hwnd)
 
@@ -285,6 +288,15 @@ class Tier2SemanticUiaDriver:
                 elapsed_ms=elapsed_ms,
             )
 
+        minimized = getattr(self._backend, "is_window_minimized", None)
+        if callable(minimized) and minimized(hwnd):
+            from jizaihou.backends.win32_actuation import WINDOW_STATE_HOST_HINT
+            return ActionReceipt(
+                intent_id=intent.intent_id, ok=False, channel_used=self.tier, pre_guard_passed=False,
+                error=f"Window {hwnd} is minimized", elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                post_diff={"window_state": "minimized", "host_hint": WINDOW_STATE_HOST_HINT,
+                           **execution_outcome_meta("not_started", retryable=True, fallback_allowed=False,
+                                                    reason_code="window_minimized")})
         raw_nodes = tuple(self._backend.collect_nodes(hwnd))
         window_area = self._backend.get_window_area(hwnd)
         if self._pruner.is_hollow_tree(raw_nodes, window_area):

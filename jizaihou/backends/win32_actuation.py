@@ -63,6 +63,41 @@ _MK_MBUTTON = 0x0010
 _ULONG_PTR = ctypes.c_size_t
 
 
+WINDOW_STATE_HOST_HINT = (
+    "Windows OS limits rendering and input for minimized, background or occluded windows. "
+    "Restore the target and keep it visible in the foreground, even at a small visible size. "
+    "Explicitly use window_restore/window_focus, or try params.background_message=True "
+    "if the application supports background window messages, or a Tier 0/1 protocol channel."
+)
+
+
+class Win32TargetStateError(RuntimeError):
+    def __init__(self, message: str, *, reason_code: str, window_state: str,
+                 host_hint: str = WINDOW_STATE_HOST_HINT) -> None:
+        super().__init__(message)
+        self._reason_code, self._window_state, self._host_hint = reason_code, window_state, host_hint
+
+    @property
+    def reason_code(self) -> str:
+        return self._reason_code
+
+    @property
+    def window_state(self) -> str:
+        return self._window_state
+
+    @property
+    def host_hint(self) -> str:
+        return self._host_hint
+
+
+def is_window_minimized(hwnd: int, user32: Any = None) -> bool:
+    hwnd = _validate_hwnd(hwnd)
+    if user32 is None:
+        user32, _ = _load_win32_user32_gdi32()
+    is_iconic = getattr(user32, "IsIconic", None)
+    return bool(is_iconic(wintypes.HWND(hwnd))) if callable(is_iconic) else False
+
+
 class _RECT(ctypes.Structure):
     _fields_ = [
         ("left", ctypes.c_long),
@@ -495,6 +530,12 @@ def _load_win32_user32_gdi32() -> tuple[Any, Any]:
     user32.IsWindow.argtypes = [wintypes.HWND]
     user32.IsWindow.restype = wintypes.BOOL
 
+    for name, args in (("IsIconic", [wintypes.HWND]), ("ShowWindow", [wintypes.HWND, ctypes.c_int]),
+                       ("SetForegroundWindow", [wintypes.HWND])):
+        fn = getattr(user32, name, None)
+        if fn is not None:
+            fn.argtypes, fn.restype = args, wintypes.BOOL
+
     user32.GetForegroundWindow.argtypes = []
     user32.GetForegroundWindow.restype = wintypes.HWND
 
@@ -588,6 +629,9 @@ class Win32CaptureBackend:
 
         if not user32.IsWindow(hwnd_arg):
             raise ValueError(f"Window handle does not exist: {hwnd_val}")
+
+        if is_window_minimized(hwnd_val, user32):
+            raise Win32TargetStateError(f"Window {hwnd_val} is minimized", reason_code="window_minimized", window_state="minimized")
 
         rect = _RECT()
         if not user32.GetWindowRect(hwnd_arg, ctypes.byref(rect)):
@@ -688,13 +732,17 @@ class Win32InputBackend:
         if not user32.IsWindow(hwnd_arg):
             raise ValueError(f"Window handle does not exist: {hwnd_val}")
 
+        if is_window_minimized(hwnd_val, user32):
+            raise Win32TargetStateError(f"Window {hwnd_val} is minimized", reason_code="window_minimized", window_state="minimized")
+
         raw_fg = user32.GetForegroundWindow()
         if hasattr(raw_fg, "value"):
             raw_fg = raw_fg.value
         fg = int(raw_fg or 0)
         if fg <= 0:
-            raise RuntimeError(
-                f"Refusing SendInput to hwnd={hwnd_val}: no active foreground window (foreground={fg})"
+            raise Win32TargetStateError(
+                f"Refusing SendInput to hwnd={hwnd_val}: no active foreground window (foreground={fg})",
+                reason_code="window_not_foreground", window_state="background",
             )
 
         if fg == hwnd_val:
@@ -706,9 +754,38 @@ class Win32InputBackend:
             if bool(is_child_fn(fg_arg, hwnd_arg)) or bool(is_child_fn(hwnd_arg, fg_arg)):
                 return
 
-        raise RuntimeError(
-            f"Refusing SendInput to non-foreground hwnd={hwnd_val} (foreground={fg})"
+        raise Win32TargetStateError(
+            f"Refusing SendInput to non-foreground hwnd={hwnd_val} (foreground={fg})",
+            reason_code="window_not_foreground", window_state="background",
         )
+
+    def restore_window(self, hwnd: int) -> dict[str, Any]:
+        hwnd_val = _validate_hwnd(hwnd)
+        user32, _ = _load_win32_user32_gdi32()
+        hwnd_arg = wintypes.HWND(hwnd_val)
+        if not user32.IsWindow(hwnd_arg):
+            raise ValueError(f"Window handle does not exist: {hwnd_val}")
+        show = getattr(user32, "ShowWindow", None)
+        if not callable(show):
+            raise RuntimeError("ShowWindow is unavailable")
+        show(hwnd_arg, 9)  # SW_RESTORE; return value reports prior visibility, not success.
+        return {"hwnd": hwnd_val, "restored": not is_window_minimized(hwnd_val, user32)}
+
+    def focus_window(self, hwnd: int) -> dict[str, Any]:
+        hwnd_val = _validate_hwnd(hwnd)
+        user32, _ = _load_win32_user32_gdi32()
+        hwnd_arg = wintypes.HWND(hwnd_val)
+        if not user32.IsWindow(hwnd_arg):
+            raise ValueError(f"Window handle does not exist: {hwnd_val}")
+        if is_window_minimized(hwnd_val, user32):
+            self.restore_window(hwnd_val)
+        focus = getattr(user32, "SetForegroundWindow", None)
+        if callable(focus):
+            focus(hwnd_arg)
+        foreground = user32.GetForegroundWindow()
+        focused = int(getattr(foreground, "value", foreground) or 0) == hwnd_val
+        return {"hwnd": hwnd_val, "focused": focused, **({} if focused else {
+            "reason_code": "foreground_lock", "host_hint": "Windows OS foreground lock blocked focus; manually bring the target to the foreground."})}
 
     def _dispatch_inputs(self, user32: Any, inputs: list[_INPUT]) -> int:
         if not inputs:
@@ -730,6 +807,7 @@ class Win32InputBackend:
         *,
         button: str = "left",
         double: bool = False,
+        background_message: bool | None = None,
     ) -> dict[str, Any]:
         """Click at physical pixel offset (x, y) relative to hwnd's top-left corner."""
         hwnd_val = _validate_hwnd(hwnd)
@@ -738,12 +816,17 @@ class Win32InputBackend:
         if isinstance(y, bool) or not isinstance(y, int):
             raise TypeError("y must be an integer")
         button_norm = _validate_button(button)
+        if background_message is not None and not isinstance(background_message, bool):
+            raise TypeError("background_message must be a boolean or None")
 
         user32, _ = _load_win32_user32_gdi32()
         hwnd_arg = wintypes.HWND(hwnd_val)
-        if self._background_message:
+        background_message = self._background_message if background_message is None else background_message
+        if background_message:
             if not user32.IsWindow(hwnd_arg):
                 raise ValueError(f"Window handle does not exist: {hwnd_val}")
+            if is_window_minimized(hwnd_val, user32):
+                raise Win32TargetStateError(f"Window {hwnd_val} is minimized", reason_code="window_minimized", window_state="minimized")
         else:
             self._verify_send_input_target(user32, hwnd_val, hwnd_arg)
 
@@ -757,7 +840,7 @@ class Win32InputBackend:
         screen_x = int(rect.left) + x
         screen_y = int(rect.top) + y
 
-        if self._background_message:
+        if background_message:
             pt = _POINT(screen_x, screen_y)
             if user32.ScreenToClient(hwnd_arg, ctypes.byref(pt)):
                 client_x, client_y = int(pt.x), int(pt.y)
@@ -799,7 +882,8 @@ class Win32InputBackend:
             hit = int(hit or 0)
             is_child = getattr(user32, "IsChild", None)
             if hit != hwnd_val and not (hit and callable(is_child) and is_child(hwnd_arg, wintypes.HWND(hit))):
-                raise RuntimeError(f"Refusing SendInput to hwnd={hwnd_val}: click hits hwnd={hit}")
+                raise Win32TargetStateError(f"Refusing SendInput to hwnd={hwnd_val}: click hits hwnd={hit}",
+                                            reason_code="window_occluded", window_state="occluded")
 
         v_left = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
         v_top = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
@@ -846,14 +930,16 @@ class Win32InputBackend:
             "events_sent": sent,
         }
 
-    def hotkey(self, hwnd: int, chord: str | Sequence[str]) -> dict[str, Any]:
+    def hotkey(self, hwnd: int, chord: str | Sequence[str], *, background_message: bool | None = None) -> dict[str, Any]:
         """Dispatch a modifier+key chord (modifiers down -> primary down/up -> modifiers up reversed)."""
         hwnd_val = _validate_hwnd(hwnd)
+        if background_message is not None and not isinstance(background_message, bool):
+            raise TypeError("background_message must be a boolean or None")
         parsed = parse_hotkey_chord(chord)
         user32, _ = _load_win32_user32_gdi32()
         hwnd_arg = wintypes.HWND(hwnd_val)
 
-        if self._background_message:
+        if (self._background_message if background_message is None else background_message):
             if not user32.IsWindow(hwnd_arg):
                 raise ValueError(f"Window handle does not exist: {hwnd_val}")
             for vk, is_up in parsed.sequence:
@@ -883,15 +969,17 @@ class Win32InputBackend:
             "events_sent": sent,
         }
 
-    def key_press(self, hwnd: int, key: str) -> dict[str, Any]:
+    def key_press(self, hwnd: int, key: str, *, background_message: bool | None = None) -> dict[str, Any]:
         """Press a single key (or chord string) via the configured Win32 transport."""
-        return self.hotkey(hwnd, key)
+        return self.hotkey(hwnd, key, background_message=background_message)
 
-    def type_text(self, hwnd: int, text: str) -> dict[str, Any]:
+    def type_text(self, hwnd: int, text: str, *, background_message: bool | None = None) -> dict[str, Any]:
         """Type arbitrary Unicode text via KEYEVENTF_UNICODE (or WM_CHAR in background mode)."""
         hwnd_val = _validate_hwnd(hwnd)
         if not isinstance(text, str):
             raise TypeError("text must be a string")
+        if background_message is not None and not isinstance(background_message, bool):
+            raise TypeError("background_message must be a boolean or None")
 
         encoded = text.encode("utf-16-le")
         unit_count = len(encoded) // 2
@@ -900,7 +988,7 @@ class Win32InputBackend:
         user32, _ = _load_win32_user32_gdi32()
         hwnd_arg = wintypes.HWND(hwnd_val)
 
-        if self._background_message:
+        if (self._background_message if background_message is None else background_message):
             if not user32.IsWindow(hwnd_arg):
                 raise ValueError(f"Window handle does not exist: {hwnd_val}")
             if not code_units:
@@ -955,6 +1043,8 @@ __all__ = [
     "SM_YVIRTUALSCREEN",
     "Win32CaptureBackend",
     "Win32InputBackend",
+    "Win32TargetStateError",
+    "is_window_minimized",
     "bgra_to_rgba",
     "normalize_virtual_desk_coords",
     "parse_hotkey_chord",

@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from dataclasses import fields, is_dataclass, replace
 from enum import Enum
 from typing import Any
 
 from .schema import EpisodeBundle, validate_episode_bundle
+
+
+_SCALAR_TYPES = (int, float, bool, bytes)
+_DATACLASS_FIELD_NAMES: dict[type, tuple[str, ...]] = {}
+# 所有内置规则的必要 ASCII 小写字面片段；C 级子串扫描比多分支 re.I 回溯正则快一个数量级。
+_BASE_AUDIT_HINTS = ("users", "/home", "/root", "~", "bearer", "sk-", "ghp_", "eyj", "private")
 
 
 # CSI、OSC 及常见单字符控制序列；不移除换行、回车与制表符。
@@ -46,8 +52,8 @@ class SignalSanitizer:
         self.strip_ansi = strip_ansi
         self._rules = list(_RULES)
         literals = sorted({secret for secret in secrets if secret}, key=len, reverse=True)
-        # 所有内置规则的必要片段；忽略大小写与正式规则一致，允许多报候选。
-        # 普通日志无需逐条执行完整正则，尤其避免长单词上的仓名回溯。
+        self._extra_literals = tuple(literals)
+        # 保留编译版提示正则以维持私有属性兼容；主审计路径优先使用更快的字面子串预筛。
         self._audit_hint = re.compile(
             r"users|/(?:home|root)|~|bearer|sk-|ghp_|eyJ|private"
             + "".join("|" + re.escape(secret) for secret in literals), re.I,
@@ -147,35 +153,148 @@ class SignalSanitizer:
         if not isinstance(value, (str, EpisodeBundle)):
             raise TypeError("value 须为字符串或 EpisodeBundle")
 
-        def texts(item: Any, path: str, ancestors: frozenset[int] = frozenset()) -> Iterator[tuple[str, str]]:
-            if isinstance(item, Enum):
+        findings: list[str] = []
+        root_label = "bundle" if isinstance(value, EpisodeBundle) else "text"
+        rules = self._rules
+        extra_literals = self._extra_literals
+        seen_clean: set[str] = set()
+        path_stack: list[tuple[str, Any]] = []
+        ancestors: set[int] = set()
+
+        def has_hint(text: str) -> bool:
+            lower = text.lower()
+            for hint in _BASE_AUDIT_HINTS:
+                if hint in lower:
+                    return True
+            if extra_literals:
+                for secret in extra_literals:
+                    if secret in text:
+                        return True
+            return False
+
+        def format_path(extra: tuple[str, Any] | None = None) -> str:
+            parts = [root_label]
+            for kind, arg in path_stack:
+                if kind == "attr":
+                    parts.append(f".{arg}")
+                elif kind == "idx":
+                    parts.append(f"[{arg}]")
+                elif kind == "key":
+                    parts.append(f".key[{arg}]")
+                else:
+                    parts.append(f".value[{arg}]")
+            if extra is not None:
+                kind, arg = extra
+                if kind == "attr":
+                    parts.append(f".{arg}")
+                elif kind == "idx":
+                    parts.append(f"[{arg}]")
+                elif kind == "key":
+                    parts.append(f".key[{arg}]")
+                else:
+                    parts.append(f".value[{arg}]")
+            return "".join(parts)
+
+        def check_text(text: str, extra: tuple[str, Any] | None = None) -> None:
+            cacheable = len(text) <= 512
+            if cacheable and text in seen_clean:
+                return
+            if "\x1b" not in text:
+                if not has_hint(text):
+                    if cacheable:
+                        seen_clean.add(text)
+                    return
+                hit = False
+                location: str | None = None
+                for name, pattern, _ in rules:
+                    if pattern.search(text):
+                        if location is None:
+                            location = format_path(extra)
+                        findings.append(f"{location}: {name}")
+                        hit = True
+                if not hit and cacheable:
+                    seen_clean.add(text)
+                return
+
+            hit = False
+            location = None
+            visible = _ANSI.sub("", text)
+            if has_hint(visible):
+                for name, pattern, _ in rules:
+                    if pattern.search(visible):
+                        if location is None:
+                            location = format_path(extra)
+                        findings.append(f"{location}: {name}")
+                        hit = True
+            for i, match in enumerate(_OSC.finditer(text)):
+                payload = match["payload"]
+                if not has_hint(payload):
+                    continue
+                for name, pattern, _ in rules:
+                    if pattern.search(payload):
+                        if location is None:
+                            location = format_path(extra)
+                        findings.append(f"{location}.ansi_payload[{i}]: {name}")
+                        hit = True
+            if not hit and cacheable:
+                seen_clean.add(text)
+
+        def walk(item: Any) -> None:
+            item_type = type(item)
+            if item_type is str:
+                check_text(item)
+                return
+            if item is None or item_type in _SCALAR_TYPES or isinstance(item, Enum):
                 return
             if isinstance(item, str):
-                yield path, item
-            elif id(item) not in ancestors:
-                parents = ancestors | {id(item)}
-                if is_dataclass(item):
-                    for field in fields(item):
-                        yield from texts(getattr(item, field.name), f"{path}.{field.name}", parents)
-                elif isinstance(item, dict):
-                    for i, (key, entry) in enumerate(item.items()):
-                        yield from texts(key, f"{path}.key[{i}]", parents)
-                        yield from texts(entry, f"{path}.value[{i}]", parents)
-                elif isinstance(item, (tuple, list)):
-                    for i, entry in enumerate(item):
-                        yield from texts(entry, f"{path}[{i}]", parents)
+                check_text(item)
+                return
 
-        findings: list[str] = []
-        for path, text in texts(value, "bundle" if isinstance(value, EpisodeBundle) else "text"):
-            candidates = [(path, _ANSI.sub("", text))]
-            candidates.extend(
-                (f"{path}.ansi_payload[{i}]", match["payload"])
-                for i, match in enumerate(_OSC.finditer(text))
-            )
-            for location, visible in candidates:
-                if not self._audit_hint.search(visible):
-                    continue
-                for name, pattern, _ in self._rules:
-                    if pattern.search(visible):
-                        findings.append(f"{location}: {name}")
+            item_id = id(item)
+            if item_id in ancestors:
+                return
+            ancestors.add(item_id)
+            try:
+                if item_type is list or item_type is tuple or isinstance(item, (tuple, list)):
+                    for i, entry in enumerate(item):
+                        entry_type = type(entry)
+                        if entry_type is str:
+                            check_text(entry, ("idx", i))
+                        elif entry is not None and entry_type not in _SCALAR_TYPES:
+                            path_stack.append(("idx", i))
+                            walk(entry)
+                            path_stack.pop()
+                elif item_type is dict or isinstance(item, dict):
+                    for i, (key, entry) in enumerate(item.items()):
+                        if type(key) is str:
+                            check_text(key, ("key", i))
+                        elif key is not None and type(key) not in _SCALAR_TYPES:
+                            path_stack.append(("key", i))
+                            walk(key)
+                            path_stack.pop()
+                        entry_type = type(entry)
+                        if entry_type is str:
+                            check_text(entry, ("val", i))
+                        elif entry is not None and entry_type not in _SCALAR_TYPES:
+                            path_stack.append(("val", i))
+                            walk(entry)
+                            path_stack.pop()
+                elif hasattr(item_type, "__dataclass_fields__"):
+                    fnames = _DATACLASS_FIELD_NAMES.get(item_type)
+                    if fnames is None:
+                        fnames = tuple(f.name for f in fields(item_type))
+                        _DATACLASS_FIELD_NAMES[item_type] = fnames
+                    for fname in fnames:
+                        fval = getattr(item, fname)
+                        fval_type = type(fval)
+                        if fval_type is str:
+                            check_text(fval, ("attr", fname))
+                        elif fval is not None and fval_type not in _SCALAR_TYPES:
+                            path_stack.append(("attr", fname))
+                            walk(fval)
+                            path_stack.pop()
+            finally:
+                ancestors.remove(item_id)
+
+        walk(value)
         return findings
