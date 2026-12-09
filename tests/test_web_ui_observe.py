@@ -138,6 +138,7 @@ class ObserveUiTests(unittest.TestCase):
         with patch.dict(os.environ, {"JIZAIHOU_DISABLED_PLUGINS": "ObSeRvE"}):
             other = JizaiWebWorkbench(self.engine)
             self.addCleanup(other.stop)
+            other.unregister_plugin("observe")
             register_observe_plugin(other)
             self.assertEqual(next(p for p in other.manifest()["plugins"] if p["id"] == "observe")["status"], "skipped")
             self.assertFalse(any(r["path"].startswith("/api/observe/") for r in other.manifest()["api_routes"]))
