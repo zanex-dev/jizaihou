@@ -33,7 +33,8 @@
 - `jizaihou/backends/win32_uia.py` (`711L`): `GUID` L27, `Win32NativeUiaBackend` L190, `Win32ComUiaBackend` L407, `Win32HybridUiaBackend` L643.
 - `jizaihou/bridges/mcp_stdio.py` (`1441L`): `build_jizai_tool_specs` L28, `JizaiMcpServer` L1264.
 - `jizaihou/bridges/rasen.py` (`830L`): `JizaiRasenPlugin` L737.
-- `jizaihou/bridges/web_ui.py` (`650L`): `HttpJsonError` L70, `JizaiWebWorkbench` L152.
+- `jizaihou/bridges/web_ui.py` (`708L`): `HttpJsonError` L70, `JizaiWebWorkbench` L165.
+- `jizaihou/bridges/web_ui_trainer.py` (`556L`): `_jrp_endpoint` L18, `register_trainer_plugin` L53.
 - `jizaihou/channels/tier3_visual.py` (`798L`): `RgbaFrame` L79, `CaptureBackend` L130, `InputBackend` L139, `VisualGrounder` L153, `Tier3VisualFallbackDriver` L193.
 - `jizaihou/cli.py` (`1333L`): `build_parser` L36, `main` L562.
 - `jizaihou/compiler/ooda_loop.py` (`547L`): `OodaStepOutcome` L18, `OodaController` L124.
@@ -58,7 +59,7 @@
 
 ## Verification Entry Points
 
-- Dual-mode full suite (911 tests discovered at Wave 4 assembly; both modes must pass with zero `ResourceWarning`):
+- Dual-mode full suite (959 tests discovered at Wave 5 assembly; both modes must pass with zero `ResourceWarning`):
   - `JIZAIHOU_DISABLE_PLUGINS=1 python -B -W error::ResourceWarning -m unittest discover -s tests -v`
   - `JIZAIHOU_DISABLE_PLUGINS=0 python -B -W error::ResourceWarning -m unittest discover -s tests -v`
 - Signal corpus clean-room audit & benchmark:
@@ -75,5 +76,12 @@
 - Navigation groups: observation `overview(0)`, `signal(20)`, `signal_lab(22)`, `observe(25)`; modification/analysis `trainer(30)`, `ct_table(32)`, `scan_lab(35)`, `trainer_trace(37)`, `analyzer(38)`; vision/runs `runs(15)`, `vision(27)`, `launcher(28)`; audit/automation `audit(40)`, `approval(45)`, `automation(47)`.
 - Optional topbar plugins: `daemon(5)`, `evidence(80)`; capability-only plugins: `trainer_write`, `wal`. These and the 14 optional navigation panels form `_BUILTIN_UI_PLUGINS` (18 records), plus always-registered overview and two themes. The CT owner/ID is `ct_table`, with `/api/ct/` routes. Global disable retains only overview/themes and does not import optional plugins.
 - Popouts: `live-pulse`, `signal-stream`, `window-inspector`, `memory-watch`, `audit-tail`. Plugin guide: `docs/WEB_UI_PLUGINS.md`; complete HTTP/arming/SSE contracts: `PROTOCOL.md` / `PROTOCOL_ZH.md` sections 6-10.
-- Keep the exact `_CSP`, the shipped `phantom-crimson` preset ID, `shinobu_studio_preset`, all 11 T01 write contracts and conservative overlapping-WAL recovery refusal. Vision uses memory RGBA plus canvas `putImageData`; whole frames never enter disk, audit or evidence, and no CSP image-source expansion is allowed. Only explicit bounded anchor crops persist. Complete Wave 4 routes and arming contracts: protocol §8.7.
+- Keep the exact `_CSP`, the shipped `phantom-crimson` preset ID, `shinobu_studio_preset`, all 11 T01 write contracts and conservative overlapping-WAL recovery refusal. Vision uses memory RGBA plus canvas `putImageData`; whole frames never enter disk, audit or evidence, and no CSP image-source expansion is allowed. Only explicit bounded anchor crops persist. Complete Wave 4 routes: protocol §8.7; Wave 5 routes, scoped arming and memory-only WinRT OCR: §8.8.
 - UI/shared-engine gates: `tests/test_web_ui*.py`, especially `test_web_ui_trainer_write_contract.py`, `test_web_ui_wal.py`, `test_web_ui_sse_reconnect.py`, `test_web_ui_daemon_ui.py`, `test_web_ui_evidence.py`, `test_web_ui_approval.py`, `test_web_ui_trainer_trace.py`; native/policy gates: `test_native_wal_recovery.py`, `test_native_advanced_scan.py`, `test_token_scoping.py`, `test_engine_daemon.py`.
+
+## Wave 5 Assembly
+
+- Full UI registry: 132 method/path pairs (21 added), 15 panels, 18 optional plugins.
+- Coverage: memory-only WinRT OCR; visual rules/watch/offset; JRP attach/watch/watch_diff and explicit read_write; native unknown/text scans and heap discovery; full JCT/CT controls; skill/macro/candidate staging; seven-domain act; UIA/COM controls; signal extract/collect; target lifecycle; profile runs and remote watch.
+- Browser verification: headless Chrome with `PersistentCdpSession`, four shipped presets × all 15 panels, controlled mock backends, reader 403 gates, no console/page/CSP errors.
+- Existing T01 Arm/Audit/WAL, clean-room, signal kernel and native overlapping-WAL refusal gates remain authoritative. Fast targets retain `-S` startup and the 25-target `<8s` test.

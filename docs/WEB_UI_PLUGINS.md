@@ -102,7 +102,7 @@ eval、新建动态函数、外域资源与 data URL。令牌不得写入日志�
 
 ## 版本与集成
 
-Wave 4 内置导航按以下分组，组内遵循 `order`：
+Wave 5 沿用以下内置导航分组，组内遵循 `order`：
 
 | 组 | 面板 ID（order） |
 | --- | --- |
@@ -118,11 +118,11 @@ Wave 4 内置导航按以下分组，组内遵循 `order`：
 | 新插件 owner / 注册函数 | HTTP 前缀 | 接入重点 |
 | --- | --- | --- |
 | `ct_table` / `register_ct_plugin` | `/api/ct/` | SQLite 表编辑；只读绑定；apply 委派原 trainer 布防/WAL/冻结所有权 |
-| `launcher` / `register_launcher_plugin` | `/api/launcher/` | 回环 CDP；home 内 inspect-only Python；本端进程回收 |
+| `launcher` / `register_launcher_plugin` | `/api/launcher/` | 回环 CDP；home 内默认 inspect-only / 显式 read_write Python；本端进程回收 |
 | `vision` / `register_vision_plugin` | `/api/vision/` | 内存 RGBA + canvas；只有显式锚点裁剪可持久化 |
 | `analyzer` / `register_analyzer_plugin` | `/api/analyzer/` | 只读扫描/深挖；管理员保存 CT 和生成不覆盖适配器 |
 | `signal_lab` / `register_signal_lab_plugin` | `/api/signal-lab/` | 只读 audit/bench；管理员 ingest/record/cancel；2 个有界 worker |
-| `runs` / `register_runs_plugin` | `/api/runs/` | 只读卡片；版本 CAS 响应；只回收本端 demo |
+| `runs` / `register_runs_plugin` | `/api/runs/` | 只读卡片/远程 watch；版本 CAS 响应；本端 demo/profile 回收 |
 | `automation` / `register_automation_plugin` | `/api/automation/` | 单次作用域布防；候选隔离；永久 unknown 阻断；受控 OODA/单步动作 |
 
 以上函数位于 `jizaihou.bridges.web_ui_<name>`；CT 模块名为 `web_ui_ct`。
@@ -132,12 +132,32 @@ CT apply、Launcher 求值/蒸馏返回 503 `trainer_write_unavailable`，不提
 
 Vision 的 `rgba_base64` 仅为 JSON 编码，前端解码为 `ImageData` 并 `putImageData`，
 禁止图片 URL、完整帧落盘或将帧写入审计/证据包。帧审计只含尺寸、HWND、短哈希；
-切换目标或离开面板清空内存。显式锚点 ROI 最多 512×512；OCR 禁用会写临时图像的
-WinRT 后端，须注入内存 OCR。只读角色隐藏写控件；后端鉴权仍为最终授权依据。
-全部 41 条新增路由及字段/限制/布防契约见双语协议 §8.7，前端分组见 §9。
+切换目标或离开面板清空内存。显式锚点 ROI 最多 512×512；Wave 5 的 WinRT OCR
+经 stdin + WinRT 内存流识别，`supports_in_memory=True`、`requires_temp_file=False`，
+不写临时 PNG；其他磁盘后端仍返回 503。只读角色隐藏写控件；后端鉴权仍为最终授权依据。
+Wave 4 的 41 条新增路由见双语协议 §8.7；Wave 5 再增 21 条、全启用共 132 个 method/path 对，字段/限制/布防契约见 §8.8，前端分组见 §9。
 
 `/manifest.json` 的 `schema_version=1` 是外部前端描述符；
 `/api/ui/manifest` 的 `version` 是包版本。插件应探测 `api_routes`、active 插件与 popouts，
 不可把包版本当作路由版本。
 Mystes JP-9 管理整个外置前端，本插件机制扩展自在法工作台内部插槽。
 独立集成通过回环 Bearer API，详见根目录 `PROTOCOL.md` 与 `PROTOCOL_ZH.md`。
+
+## Wave 5 能力扩展
+
+沿用原插件 owner 与前端模块，不增加面板、主题或 ctx API。Trainer 增加 JRP 直连、
+Watch/Unwatch/rules、watch_diff、commit、JCT 全参及显式 read_write；Scan Lab 补齐
+unknown/utf8/utf16le 与 heap-find，挂载须 admin + `confirm=mount_heap`。CT 全参仍转交
+trainer 原写路由，不能绕过 Arm/Audit/WAL。Launcher 读写启动需 launch 和
+enable_read_write 两次确认，凭据服务端生成。
+
+Vision 令牌绑定 HWND，60 秒单次使用；连招/盯防须 confirm，停机只回收本端作业身份。
+Automation 的 skill/macro/candidate 操作使用 skills 作用域，默认隔离至 Approval；
+七域 act 保留单步、目标绑定、宏拒绝和策略门控。Observe 使用独立 uia-act/com-probe
+单次作用域。Signal collect-a/b/c 共用双作业上限及语料目录互斥，B 下载必须再次确认。
+Runs 的 profile 命令来自 home 内既有配置，远程 watch 只做有界回环拉取。
+
+核心目标管理在裸模式仍可用；`POST /api/targets/register|close` 需要 admin，close
+还需目标确认。新增 `targets` SSE 主题，载荷为 `target_id, kind=registered|closed`；
+收到事件后刷新快照，不能从事件推断完整注册表。现有主题、存储键及插件禁用语义不变。
+全部受限写接口对 read_only_token 返回 403；条件式只读接口在写分支单独核验 admin。

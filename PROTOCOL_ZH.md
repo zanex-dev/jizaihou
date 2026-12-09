@@ -604,11 +604,49 @@ Scan Lab 要求原生槽（否则 400 `unsupported_slot`），真实请求参数
 
 CT 条目为 `entry_id, path, alias?, group?, value_type?`，拒绝重复 ID/分组及非法路径/类型。apply 委派原 trainer 路由，保留授权、WAL 与所有权检查。Launcher 仅接受回环 `ws://`，脚本/cwd 限于引擎 home，不覆盖已有目标；求值前核查会话/槽身份。停机钩子仅终止本端托管进程。
 
-Vision 的 base64 只是 JSON 传输编码，不构造 data URL。前端解码有界 RGBA 为 `ImageData`，使用 `putImageData`，不需要图片 URL、CSP 扩展或内联样式。完整帧只驻内存，切换目标/卸载即清空；帧及 RGBA 内容不入磁盘、审计或证据包。帧审计只含尺寸、HWND 和 12 字符哈希。仅显式登记的 <=512×512 锚点裁剪持久化。OCR 必须走内存后端；使用临时图片的 WinRT 后端返回 503 `ocr_requires_memory_backend`。`JIZAIHOU_DISABLE_VISION=1` 令全部视觉 handler 返回 404，只读角色也适用。
+Vision 的 base64 只是 JSON 传输编码，不构造 data URL。前端解码有界 RGBA 为 `ImageData`，使用 `putImageData`，不需要图片 URL、CSP 扩展或内联样式。完整帧只驻内存，切换目标/卸载即清空；帧及 RGBA 内容不入磁盘、审计或证据包。帧审计只含尺寸、HWND 和 12 字符哈希。仅显式登记的 <=512×512 锚点裁剪持久化。OCR 必须走内存后端；Wave 5 已提供纯内存 WinRT 后端。磁盘后端返回 503 `ocr_requires_memory_backend`，详见 §8.8。`JIZAIHOU_DISABLE_VISION=1` 令全部视觉 handler 返回 404，只读角色也适用。
 
 Analyzer 拒绝系统/隐私目录、穿越及符号链接/junction 树。适配器写入 `home/exports/adapters`，不覆盖文件，保持既有许可边界。Signal Lab 路径限定在引擎 home 内且禁止链接/穿越；样本元数据为 `episode_id, tier=A|B|C, track, software, log_format, expected_phase?`，输出限于 `signal_lab_corpus`。作业有界且可取消，停机等待本端线程和进程回收。bench 使用 `BaselineStubDetector`，结果描述该检测器。
 
 Runs 读取不恢复其他 owner 的快照；demo cwd 必须是引擎 home 的空子目录。响应走版本 CAS，取消/停机仅影响本端 runner。Automation 与 trainer 令牌互不替代：作用域错误 403，缺失/过期 409。act 令牌绑定目标身份及 HWND/PID/slot/endpoint/ws_url，拒绝参数越权和宏匹配。OODA 为 Tier 0 只读、单飞、最多 50 步/60 秒并受 advisor 预算约束，永不持久化 patch。未知结果在运行态和持久历史中均永久阻断。所有动作仍经过引擎策略和 live guard。
+
+### 8.8 Wave 5：全量控件、作用域写入与纯内存 OCR
+
+Wave 5 保持 15 个导航面板、18 个可选插件及 §7 的精确 CSP。全部内置插件启用时，standalone 工作台注册 **132 个 method/path 对**，其中下表为 **21 条新增路由**。§8.1/§8.7 既有路由继续有效，本节补充其当前扩展契约。**R**、**A**、**T**、**S** 沿用 §8.7 定义；所有受限路由在分发前以 403 拒绝 `read_only_token`，条件式路由在挂载或写入前再次核验 admin。
+
+| 精确方法 / 路径 | 请求 | 响应 / 权限 |
+| --- | --- | --- |
+| `POST /api/targets/register` | `target_id?, kind?, app_name?, slot_id?, pid?, hwnd?, endpoint?, ws_url?, signal_session_id?, metadata?` | `target`；A；端点仅回环，禁止凭据/query/fragment；响应不含 metadata/端点 |
+| `POST /api/targets/close` | `target_id, confirm=true 或 target_id` | 关闭结果；A；保留共享资源所有权判断；审计/事件只含目标 ID |
+| `POST /api/trainer/watch-diff` | `target 或 endpoint, paths[1..64], baseline?:object, sample_delay_sec=0..10?, auth_token?` | `current, changes, changed_count`；R；端点校验回环、凭据脱敏 |
+| `POST /api/trainer/write/watch` | `target, watch_path, op=eq\|ne\|lt\|le\|gt\|ge, threshold, action_path?, action_value?, action_command?, action_args?:object, interval_ms=1..60000?, cooldown_sec=0..86400?, max_triggers?, rule_id?` | 原始 `state_watch` 结果；A+T；每目标 32 / 全局 128，与改值/历史写共用 20/s 桶 |
+| `POST /api/trainer/write/unwatch` | `target, rule_id` | 原始 `state_unwatch` 结果；A+T |
+| `POST /api/scan/heap-find` | `target 或 endpoint, class_name, module_prefix?, attr_names<=64?, constructor_expr?, mount_prefix?, max_results=1..200?, auth_token?, confirm?` | 堆实例发现；空 mount_prefix 为 R；非空须 A 和 `confirm=mount_heap`，仍经过引擎策略 |
+| `GET /api/vision/watch` | — | 有界作业摘要，不含规则文本/执行结果；R |
+| `POST /api/vision/arm` | `hwnd` | `hwnd, arm_token, expires_in=60`；A；绑定窗口 |
+| `POST /api/vision/act` | 视觉规则字段 + `hwnd, confirm=true, wait_timeout_sec=0..15?` | `ok, intent_id, channel_used, pre_guard_passed, error`；A；视觉单次布防，`visual_rule` 作用域 |
+| `POST /api/vision/watch/start` | 视觉规则字段 + `hwnd, job_id, interval_sec=0.1..3600?, max_runs?, confirm=true` | 动作回执摘要；A；视觉单次布防，`anchor_watch` 作用域 |
+| `POST /api/vision/watch/cancel` | `hwnd, job_id, confirm=true` | 动作回执摘要；A；单次布防且作业 HWND 必须匹配 |
+| `POST /api/automation/skill/compile` | `name, domain, trigger_pattern, receipts<=100, input_schema?, steps_override?, stage_candidate=true?, confirm=skill/compile` | `skill_id, candidate_id, status, next_panel`；A+S(skills)；receipts 或 override 至少一项非空 |
+| `POST /api/automation/macro/compile` | `name, domain, trigger_pattern, intents[1..100], input_schema?, stage_candidate=true?, confirm=macro/compile` | 同上编译摘要；A+S(skills) |
+| `POST /api/automation/candidates/stage` | `kind=policy_patch\|skill, payload, target_id?, source_kind?, source_id?, confirm=candidates/stage` | `candidate_id, status=pending_review, next_panel=approval`；A+S(skills) |
+| `POST /api/observe/arm` | `scope_key=uia-act\|com-probe\|disarm` | `arm_token, scope_key, expires_in=60` 或 `armed=false`；A；独立单次令牌 |
+| `POST /api/observe/uia-act` | `hwnd, node_id 或 query, operation=invoke\|set_value, value<=4096?, confirm=uia:operation:hwnd` | `receipt`；A + 对应 observe 布防；UIA 层级上限、拒绝匹配宏 |
+| `POST /api/observe/com-probe` | `prog_id, member, action=get\|describe\|inspect\|invoke\|set, args<=16?, value?, confirm=com:action:prog_id:member` | `receipt`；A + 对应 observe 布防；COM 标识符校验及既有驱动白名单 |
+| `POST /api/signal-lab/extract` | `text<=8192, template<=4096` | 模板槽位提取结果；R |
+| `POST /api/signal-lab/collect` | `tier=a\|b\|c, corpus_dir?, fast?:bool, source_dir?, datasets?, ingest_specs<=20?, download=false?, confirm_download=false?, timeout_sec=1..20?, confirm=collect-<tier>` | 202 `job_id, status`；A；活跃作业 2 / 保留 32，语料目录重叠互斥、支持取消 |
+| `POST /api/runs/start-profile` | `cwd, profile_file, frozen_root, run_id?, confirm=start_profile` | 201 `run_id, state`；A；路径限 home，禁穿越/ADS/链接/junction；既有合法 profile，活跃托管运行最多 2 项 |
+| `POST /api/runs/watch` | `endpoint, run_id, auth_token?, after_epoch?, after_seq>=0?, max_events=1..200?` | `events, epoch, seq`；R；仅回环 JRP，禁止 query string；有界拉取、epoch 重同步、凭据/路径脱敏 |
+
+`trainer/attach` 新增 `mode=jrp`，使用 `endpoint, target_id, auth_token?`。Native/Python/JRP 默认 inspect-only；读写附着须 admin、`inspect_only=false` 或 `access_mode=mutable|read_write`、`allow_read_write=true`、`confirm=enable_read_write`。JRP 握手和目标身份绑定服务端凭据，浏览器不接收 auth_token。`launcher/python/start` 采用同样的显式读写选择，在 `confirm=launch` 之外另需 `read_write_confirm=enable_read_write`，凭据在服务端生成。停止/卸载核验托管进程和绑定身份。`trainer/write/commit` 后端原已存在，Wave 5 补齐前端控件，保留 A+T 授权。
+
+Trainer 扫描与 Scan Lab session 暴露 `unknown`、`utf8`、`utf16le`、`case_sensitive`、`alignment`、`writable_only`、数值类型及有界精确/范围复扫；原生专用模式在不支持的槽位上拒绝。JCT 导出增加 `author, notes`；导入增加互斥的 `rebind_repo` / 本地 `rebind_slot`、`min_confidence=0..1`、`save:bool`。导出限 `home/exports`，禁止覆盖/链接；重绑定仓库限 home。`trainer/write/rules` 保留 `rules` 作为冻结列表别名，另返回 `freezes, watches`；detach/panic/stop 回收本端 Watch，保留其他规则。CT 控件开放既有完整 `apply-entry` 参数，包括 `value_type, interval_ms, rule_id, dry_run, expected_rev`；仍委派原 trainer 授权/WAL/审计链。
+
+视觉规则字段为 `require_anchors, forbid_anchors`（各最多 64 项）、`target_anchor?, button, double:bool, hotkey, type_text<=4096, max_drift_px=0..4096, require_foreground:bool, min_idle_sec=0..60, scales[1..16]`（各 0.1..4）。等待上限 15 秒。锚点 offset 为有符号整数对，登记/重载/定位/连招全链保留。视觉布防头必须恰好一个；停机只 join 本工作台拥有的 runtime 身份。审计仅记 HWND/operation 与有界元数据，不含规则文本、OCR 文本或像素。
+
+`WinRtOcrBackend.supports_in_memory=True`、`requires_temp_file=False`：PNG 字节经 JSON/base64 stdin 进入隐藏非交互 PowerShell（`shell=False`）；WinRT 采用 `InMemoryRandomAccessStream`、`DataWriter` 和 `BitmapDecoder`，writer/bitmap/stream 在 `finally` 释放。没有 PNG 路径、临时图片或文件回退。`roi-text` 要求明确的内存能力声明，磁盘后端返回 503 `ocr_requires_memory_backend`。完整帧及 OCR 图像只驻内存，只有显式登记的有界锚点裁剪持久化。子进程失败只暴露返回码，不回传 stderr 或图片载荷；canvas/CSP、审计、证据边界保持不变。
+
+编译默认隔离至 Approval（`pending_review`）；`stage_candidate=false` 显式直接保存技能，仍须 skills 布防及确认。七域单步 act 经既有引擎策略、层级上限与 live guard，拒绝 `expect` 重试、匹配宏及目标绑定覆盖。Observe 使用独立布防与有界 COM 成员/参数校验。Signal A 使用固定命令或显式授权日志，B 默认本地官方数据集文件，下载另需两项明确布尔确认，C 使用内置受控目标；worker 错误仅暴露异常类型。目标管理发布 `targets` 事件（`target_id, kind=registered|closed`），不含凭据，客户端刷新目标快照。Profile 路由不接受 HTTP argv，命令来自 home 内已校验 profile。
 
 ## 9. 前端上下文、主题与 SSE
 
@@ -639,4 +677,4 @@ API token 由 URL fragment 进入 sessionStorage，立即通过 history.replaceS
 
 ## 10. 验证基线
 
-Wave 4 装配分别设置 `JIZAIHOU_DISABLE_PLUGINS=0`、`=1` 运行 `python -B -W error::ResourceWarning -m unittest discover -s tests -v`，另执行 `python -B -m jizaihou.cli signal audit`（ok/schema_valid/clean_room_valid 全 true）。当前测试总数记录在 `AGENTS.md`。单测注入模拟后端，绝不发送真实主机鼠键或截取主机窗口。T01 的 11 条布防写入黑盒契约保持有效。浏览器验证覆盖 15 面板 × 四套既有预设 × 1440/390px 共 120 组，以及 quiet/减少动效、挂载卸载计时器、严格 CSP、只读角色、favicon 和同页 SSE 停服恢复。
+Wave 5 装配分别设置 `JIZAIHOU_DISABLE_PLUGINS=0`、`=1` 运行 `python -B -W error::ResourceWarning -m unittest discover -s tests -v`，另执行 `python -B -m jizaihou.cli signal audit`（ok/schema_valid/clean_room_valid 全 true）。两种模式各发现 959 项测试，当前总数记录在 `AGENTS.md`。单测注入模拟后端，绝不发送真实主机鼠键或截取主机窗口。T01 的 11 条布防写入黑盒契约保持有效。Wave 5 无头 Chrome 验证覆盖 15 面板 × 四套既有预设共 60 组、全部 Wave 5 能力的前端控件与鉴权接口、只读 403、严格 CSP 和资源回收。Wave 4 另已覆盖 1440/390px、quiet/减少动效、计时器、favicon 及 SSE 停服恢复。
