@@ -11,8 +11,8 @@
 | Subpackage | Responsibility |
 | --- | --- |
 | `jizaihou/` (root) | Top-level exports (`__init__.py`), facade lifecycle & cross-modal target registry (`engine.py`), cost-gated actuation waterfall & macro preflight router (`router.py`), unified CLI (`cli.py`). |
-| `jizaihou/core/` | Immutable contracts (`ActionIntent`, `ActionReceipt`, `ChannelTier`, `TargetHandle`, `ExecutionOutcome` meta, `EscalationPacket`/`PolicyPatch`/`EscalationDecision`), SQLite WAL hub (`JizaiSQLiteHub` with `.CT` vault, `signal_trigger_rules`, `automation_candidates` CAS staging, `cli_runs`/`cli_handoffs`), 6-slot microkernel (`JizaiKernel`, `HookBus`, `CommandRegistry`, `ProviderRegistry`). |
-| `jizaihou/state/` | In-place live state slot (`LiveStateSlot` + static `describe_path` + leaf-level `undo`/`redo`), 0-token freezer/watch daemon (`StateFreezerEngine`), heap instance radar & differential value scanner (`HeapScannerEngine`), PEP 669 `sys.monitoring` reverse what-writes tracer (`WhatWritesTracer`). |
+| `jizaihou/core/` | Immutable contracts (`ActionIntent`, `ActionReceipt`, `ChannelTier`, `TargetHandle`, `ExecutionOutcome` meta, `EscalationPacket`/`PolicyPatch`/`EscalationDecision`), SQLite WAL hub (`JizaiSQLiteHub` with `.CT` vault, `signal_trigger_rules`, `automation_candidates` CAS staging, `cli_runs`/`cli_handoffs`, native `write_wal`), 6-slot microkernel (`JizaiKernel`, `HookBus`, `CommandRegistry`, `ProviderRegistry`). |
+| `jizaihou/state/` | In-place live state slot (`LiveStateSlot` + static `describe_path` + leaf-level `undo`/`redo`), 0-token freezer/watch daemon (`StateFreezerEngine`), heap instance radar & differential value scanner (`HeapScannerEngine`), PEP 669 `sys.monitoring` reverse what-writes tracer (`WhatWritesTracer` in `tracer.py`), guarded `NativeProcessSlot` numeric/text/unknown/pointer scans and explicit native WAL recovery (`native_slot.py`, `write_wal.py`). |
 | `jizaihou/protocol/` | `JRP/1.1` 23-method loopback NDJSON JSON-RPC 2.0 server/client & `Tier0RealityProtocolDriver` (`jrp.py`), bounded run event bridge (`RunEventBridge`), loopback slot discovery (`SlotDiscoveryRegistry`), persistent RFC 6455 CDP session & JS virtual state slot (`CdpVirtualStateSlot`). |
 | `jizaihou/analyzer/` | `.CT` trainer table schema & AST builder (`QuickTableBuilder`), multi-language lexical scanner (`PolyglotScanner` across Python/JS/TS/Rust/Go/C#/GDScript/C++), bounded async deep miner (`AsyncDeepMiner`), portable `.jct.json` export/import & structural Jaccard rebinding (`jct_bundle.py`). |
 | `jizaihou/launcher/` | Zero-patch Python launcher & Tk/Qt main-thread dispatch (`PythonZeroPatchLauncher`), live PID `sys.remote_exec` hot-attacher (`PythonLivePidAttacher`), single-file `JRP/1.1` adapter emitter (`JrpAdapterEmitter` for Node/Blender/Godot/Python), controlled CLI runner & Git snapshot handoff (`cli_runner.py`, `cli_demo_target.py`). |
@@ -21,29 +21,44 @@
 | `jizaihou/compiler/` | HMAC-signed parameterized macro compiler & trace distiller (`JizaishikiCompiler`), click demonstration recorder (`DemonstrationRecorder`), staging/quarantine CAS promotion gate (`CandidateStagingGate` in `staging.py`), per-target isolated declarative rule trigger & `outcome_unknown` permanent breaker (`SignalRuleTrigger`), multi-flight OODA controller with advisor budgets & exponential backoff (`OodaController`). |
 | `jizaihou/security/` | CaMeL taint & least-privilege policy gate (`TaintPolicyGate`), anti-truncation SHA-256 audit chain (`AuditChainLedger`), 1ms pre-dispatch drift lock & 0ms human-yield guard (`live_guard.py`). |
 | `jizaihou/signal/` | Frozen 4-slot streaming signal microkernel (`kernel.py` < 200L, `contracts.py`, `schema.py`, `sanitizer.py`, `detector.py`), v2 default plugins (`adapters.py` + optional `MultilineStackAdapter`, `templates.py` cardinality-entropy delayed union-find, `phases.py` joint phase state machine, `sketch.py` ≤512B EWMA-CUSUM surprisal sketch), read-only PID/log sources & `LiveSignalSession` (`sources.py`), flight recorder & offline benchmark (`recorder.py`, `collector.py`, `benchmark.py`, `targets.py`). |
-| `jizaihou/bridges/` | Dual-framing 26-tool Stdio MCP server (`JizaiMcpServer`, 13 read-only), loopback Web workbench (`web_ui.py`) with signal/trainer/observe/audit plugins, prospective probe bridge (`rasen.py`), cross-session playbook bridge (`reiji.py`), companion tail-context bridge (`shinobu.py`), and lazy-Tkinter Star Panel modifier console (`star_panel.py`). |
-| `jizaihou/backends/` | Pure-`ctypes` Win32 window/capture/input backends (`win32_actuation.py`), non-blocking `SendMessageTimeoutW` + pure-`ctypes` COM STA `IUIAutomation` & hybrid UIA backends (`win32_uia.py`), zero-syscall mock canvas (`mock_actuation.py`). |
+| `jizaihou/bridges/` | Dual-framing 26-tool Stdio MCP server (`JizaiMcpServer`, 13 read-only), loopback dual-token Web workbench (`web_ui.py`) with 8 panels / 11 optional plugins, authenticated shared engine (`engine_daemon.py`), prospective probe bridge (`rasen.py`), cross-session playbook bridge (`reiji.py`), companion tail-context bridge (`shinobu.py`), and lazy-Tkinter Star Panel modifier console (`star_panel.py`). |
+| `jizaihou/backends/` | Pure-`ctypes` Win32 window/capture/input backends (`win32_actuation.py`), non-blocking `SendMessageTimeoutW` + pure-`ctypes` COM STA `IUIAutomation` & hybrid UIA backends (`win32_uia.py`), guarded native process memory (`win32_memory.py`), zero-syscall mock canvas (`mock_actuation.py`). |
 
 ## Large-File Symbol Map (>500 Lines)
 
-- `jizaihou/engine.py`: `JizaiEngine` facade — provider hot-refresh (`refresh_providers`), cross-modal target registry (`register_target`/`close_target`), JRP/CDP slot mount & transactional `promote_scanned_address`, signal sessions (`signal_snapshot`/`open_signal_session`), signal rules & OODA lifecycle, candidate staging/promotion, `execute`, `compile_skill`.
-- `jizaihou/state/live_slot.py`: `LiveStateSlot` (`RLock`-serialized `inspect`/`inspect_many`/`describe_path`/`mutate`/`undo`/`redo`/`commit`, `ReadOnlyAddressError`, heap radar/scan/freezer/tracer hooks).
-- `jizaihou/protocol/jrp.py`: 23-method `JRP/1.1` `JrpSlotServer` (`inspect_only` `-32004`, `auth_token` mandatory on write/event listeners), `JrpLoopbackClient` (`run_snapshot`/`run_respond`/`iter_run_events`), `Tier0RealityProtocolDriver`, `mount_reality_slot`.
-- `jizaihou/protocol/cdp_bridge.py`: RFC 6455 `PersistentCdpSession`, `CdpPortScanner`, `CdpVirtualStateSlot` (inspect/mutate/undo/redo/heap radar/scan/lossless JS trace).
-- `jizaihou/analyzer/trainer_table.py` & `polyglot.py` & `jct_bundle.py`: `QuickTableBuilder`, bounded `AsyncDeepMiner`, `PolyglotScanner` lexical comment/string stripping & reports, `.jct.json` SHA-256 bundles & static `describe_path` rebinding.
-- `jizaihou/bridges/mcp_stdio.py`: `build_jizai_tool_specs` (26 tools / 13 read-only) & `JizaiMcpServer` dual-framing stdio loop.
-- `jizaihou/bridges/web_ui.py`: `JizaiWebWorkbench` plugin registration, exact API routes, bounded SSE, external static bundles, loopback Bearer/Host/Origin gates and strict CSP. Plugin guide: `docs/WEB_UI_PLUGINS.md`.
-- `jizaihou/cli.py`: Unified `jizai` CLI parser (`status`, `windows`, `act`, `run`, `trainer`, `cdp`, `uia`, `anchor`, `signal`, `skills`, `audit`, `mcp`).
-- `jizaihou/core/storage.py`: `JizaiSQLiteHub` WAL hub, `IMMEDIATE` transactions, `.CT` vault, `action_receipts`, `audit_chain`, `signal_trigger_rules`, `automation_candidates` CAS, `cli_runs`/`cli_handoffs`.
-- `jizaihou/core/kernel.py`: `JizaiKernel`, `HookBus`, `CommandRegistry`, 6-slot `ProviderRegistry` with hot-listener callbacks & atomic rollback.
-- `jizaihou/backends/win32_uia.py` & `win32_actuation.py`: Non-blocking `Win32NativeUiaBackend`, dedicated STA `Win32ComUiaBackend` (TypeLib-verified vtable slots), `Win32HybridUiaBackend`, DPI-aware `PrintWindow`/`SendInput`.
-- `jizaihou/vision/patch_matcher.py` & `workflow_runner.py`: Pure-Python PNG codec, 2× pyramid ZNCC `PatchTemplateMatcher`, `AnchorCatalog`, `VisualAnchorRunner`.
-- `jizaihou/launcher/adapter_emitter.py` & `bootstrap_python.py` & `cli_runner.py`: Unified `JRP/1.1` single-file adapters, Tk/Qt queued state-machine dispatch, `ControlledRunProfile` & Git snapshot handoff.
-- `jizaihou/security/taint_gate.py`: `CapabilityScope`, `TaintPolicyGate`, `AuditChainLedger`.
+- `jizaihou/analyzer/jct_bundle.py` (`1180L`): `export_jct_bundle` L366, `rebind_bundle_to_slot` L854.
+- `jizaihou/analyzer/polyglot.py` (`1219L`): `PolyglotSymbolBlock` L145, `PolyglotScanner` L338.
+- `jizaihou/analyzer/trainer_table.py` (`1332L`): `QuickTableBuilder` L761, `AsyncDeepMiner` L1096.
+- `jizaihou/backends/win32_actuation.py` (`1052L`): `Win32TargetStateError` L74, `HotkeyChord` L305, `Win32CaptureBackend` L619, `Win32InputBackend` L715.
+- `jizaihou/backends/win32_uia.py` (`711L`): `GUID` L27, `Win32NativeUiaBackend` L190, `Win32ComUiaBackend` L407, `Win32HybridUiaBackend` L643.
+- `jizaihou/bridges/mcp_stdio.py` (`1441L`): `build_jizai_tool_specs` L28, `JizaiMcpServer` L1264.
+- `jizaihou/bridges/rasen.py` (`830L`): `JizaiRasenPlugin` L737.
+- `jizaihou/bridges/web_ui.py` (`643L`): `HttpJsonError` L63, `JizaiWebWorkbench` L145.
+- `jizaihou/channels/tier3_visual.py` (`798L`): `RgbaFrame` L79, `CaptureBackend` L130, `InputBackend` L139, `VisualGrounder` L153, `Tier3VisualFallbackDriver` L193.
+- `jizaihou/cli.py` (`1333L`): `build_parser` L36, `main` L562.
+- `jizaihou/compiler/ooda_loop.py` (`547L`): `OodaStepOutcome` L18, `OodaController` L124.
+- `jizaihou/core/contracts.py` (`645L`): `ActionIntent` L328, `ActionReceipt` L505, `EscalationPacket` L392.
+- `jizaihou/core/kernel.py` (`660L`): `ProviderRegistry` L173, `JizaiKernel` L427.
+- `jizaihou/core/storage.py` (`1197L`): `JizaiSQLiteHub` L131.
+- `jizaihou/engine.py` (`2055L`): `JizaiEngine` L133, `list_native_wal` L1420, `recover_native_wal` L1426, `execute` L1995.
+- `jizaihou/launcher/adapter_emitter.py` (`966L`): `JrpAdapterEmitter` L932.
+- `jizaihou/launcher/bootstrap_python.py` (`638L`): `RuntimeRootSniffer` L150, `ManagedTargetProcess` L327, `PythonZeroPatchLauncher` L434.
+- `jizaihou/protocol/cdp_bridge.py` (`1480L`): `PersistentCdpSession` L61, `CdpVirtualStateSlot` L288.
+- `jizaihou/protocol/jrp.py` (`1570L`): `JrpSlotServer` L425, `JrpLoopbackClient` L880, `Tier0RealityProtocolDriver` L1293.
+- `jizaihou/router.py` (`590L`): `PostConditionVerifier` L49, `ChannelWaterfallRouter` L152.
+- `jizaihou/security/taint_gate.py` (`726L`): `CapabilityScope` L304, `TaintPolicyGate` L342, `AuditChainLedger` L595.
+- `jizaihou/signal/recorder.py` (`502L`): `ProcessVitalProbe` L25, `NativeProcessVitalProbe` L29, `ScopeFlightRecorder` L240.
+- `jizaihou/signal/sources.py` (`660L`): `SourceCapabilityTier` L25, `SignalSourceProtocol` L31, `PidAttachSource` L295, `FileTailSource` L383, `SignalFactPacket` L480, `LiveSignalSession` L497.
+- `jizaihou/state/live_slot.py` (`2167L`): `LiveStateSlot` L755.
+- `jizaihou/state/native_slot.py` (`609L`): `NativeProcessSlot` L102.
+- `jizaihou/state/scanner.py` (`587L`): `HeapInstanceMatch` L174, `ScanCandidate` L198, `HeapScannerEngine` L217.
+- `jizaihou/state/tracer.py` (`794L`): `TracedCallEvent` L278, `DistilledCommandCandidate` L310, `WhatWritesTracer` L339.
+- `jizaihou/vision/patch_matcher.py` (`1104L`): `AnchorCatalog` L126, `PatchTemplateMatcher` L844.
+- `jizaihou/vision/workflow_runner.py` (`864L`): `VisualStepRule` L79, `ScheduledWatchJob` L191, `VisualAnchorRunner` L231.
 
 ## Verification Entry Points
 
-- Dual-mode full suite (740 tests at T04, zero `ResourceWarning` required):
+- Dual-mode full suite (845 tests at v5 polish/T05, zero `ResourceWarning` required):
   - `JIZAIHOU_DISABLE_PLUGINS=1 python -B -W error::ResourceWarning -m unittest discover -s tests -v`
   - `JIZAIHOU_DISABLE_PLUGINS=0 python -B -W error::ResourceWarning -m unittest discover -s tests -v`
 - Signal corpus clean-room audit & benchmark:
@@ -54,3 +69,11 @@
   - `tests/test_bridges_and_gate.py` (26-tool MCP, bridges, clean-room path/private-name gate, E2E)
   - `tests/test_signal_architecture.py` (frozen signal microkernel & AST stdlib/unidirectional dependency gates)
   - `tests/test_wave8_r1_adapters_and_outcome.py` through `tests/test_wave8_r4_compiler_staging.py` (JRP/1.1 adapters, static analysis, non-blocking/COM UIA, staging quarantine & OODA/trigger/recorder/weaver convergence)
+
+## Workbench Plugin Map
+
+- Navigation: `overview(0)`, `signal(20)`, `observe(25)`, `trainer(30)`, `scan_lab(35)`, `trainer_trace(37)`, `audit(40)`, `approval(45)`.
+- Optional topbar plugins: `daemon(5)`, `evidence(80)`; capability-only plugins: `trainer_write`, `wal`. These and the seven optional navigation panels form `_BUILTIN_UI_PLUGINS` (11 records), plus always-registered overview and two themes.
+- Popouts: `live-pulse`, `signal-stream`, `window-inspector`, `memory-watch`, `audit-tail`. Plugin guide: `docs/WEB_UI_PLUGINS.md`; complete HTTP/arming/SSE contracts: `PROTOCOL.md` / `PROTOCOL_ZH.md` sections 6-10.
+- Keep the exact `_CSP`, the shipped `phantom-crimson` preset ID, `shinobu_studio_preset`, all 11 T01 write contracts and conservative overlapping-WAL recovery refusal. No visual image panel or CSP image-source expansion.
+- UI/shared-engine gates: `tests/test_web_ui*.py`, especially `test_web_ui_trainer_write_contract.py`, `test_web_ui_wal.py`, `test_web_ui_sse_reconnect.py`, `test_web_ui_daemon_ui.py`, `test_web_ui_evidence.py`, `test_web_ui_approval.py`, `test_web_ui_trainer_trace.py`; native/policy gates: `test_native_wal_recovery.py`, `test_native_advanced_scan.py`, `test_token_scoping.py`, `test_engine_daemon.py`.
