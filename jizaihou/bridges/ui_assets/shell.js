@@ -56,7 +56,7 @@ function subscribeSSE(topic, onEvent) {
   };
   disposers.add(dispose);
   (async () => {
-    const response = await fetch('/api/events?' + new URLSearchParams({topic}), {
+    const response = await fetch('/api/events' + (topic ? '?' + new URLSearchParams({topic}) : ''), {
       headers: {Authorization: `Bearer ${token}`}, signal: controller.signal
     });
     if (!response.ok) throw new Error(`Stream ${response.status}`);
@@ -246,7 +246,7 @@ async function boot() {
     }
   }
   if (popoutId) await showView(popoutId, true);
-  else if (panels.size) await showView(panels.keys().next().value);
+  else if (panels.size) await showView([...panels].sort((a, b) => (a[1].order ?? 100) - (b[1].order ?? 100))[0][0]);
   else $('main').textContent = '当前没有启用的面板。';
   ready = true;
   channel.postMessage({type: 'sync-request'});

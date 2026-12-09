@@ -30,6 +30,9 @@ pre, code { font-family: var(--font-mono); white-space: pre-wrap; overflow-wrap:
 .jz-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
 .jz-stack { display: grid; gap: 12px; }
 .jz-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.jz-card label { display: grid; gap: 6px; }
+.jz-card input, .jz-card textarea, .jz-controls input { font: inherit; background: var(--elevated); color: var(--text); border: 1px solid var(--control-border); border-radius: var(--radius); padding: 6px 10px; }
+.jz-card textarea { width: 100%; resize: vertical; }
 .jz-table { width: 100%; border-collapse: collapse; text-align: left; }
 .jz-table td, .jz-table th { padding: 10px 8px; border-bottom: 1px solid var(--grid); }
 .jz-table th { color: var(--muted); font-weight: 400; }
@@ -37,6 +40,7 @@ pre, code { font-family: var(--font-mono); white-space: pre-wrap; overflow-wrap:
 .jz-badge { display: inline-block; padding: 3px 8px; color: var(--accent); background: var(--elevated); border: 1px solid var(--control-border); border-radius: var(--radius); font: 11px/1.6 var(--font-mono); }
 .jz-danger { color: var(--danger); }
 .jz-log-stream { min-height: 260px; max-height: 65vh; overflow: auto; background: var(--ink); color: var(--on-ink); padding: 18px; border: 1px solid var(--grid); border-radius: var(--radius); font: 12px/1.8 var(--font-mono); }
+.jz-log-stream > div { white-space: pre-wrap; overflow-wrap: anywhere; }
 .jz-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
 .jz-metrics strong { display: block; font: 30px/1.4 var(--font-mono); }
 #notice { position: fixed; bottom: 16px; right: 20px; max-width: 85vw; color: var(--danger); background: var(--surface); border-radius: var(--radius); }

@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import suppress
 import hmac
 import http.client
+import importlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
@@ -19,6 +20,7 @@ import re
 import secrets
 import socket
 import threading
+import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from jizaihou import __version__
@@ -32,6 +34,44 @@ _MIME = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf
 _CORE = {"/api/ui/manifest", "/api/status", "/api/targets", "/api/events", "/api/mystes/pulse"}
 _RESERVED = {"api", "v1", "health", "state", "events", "chat", "sleep", "mcp", "ui"}
 _SLUG = re.compile(r"[a-z0-9][a-z0-9_-]*\Z")
+_BUILTIN_UI_PLUGINS = (("signal", "jizaihou.bridges.web_ui_signal", "register_signal_plugin"),)
+
+
+class HttpJsonError(ValueError):
+    def __init__(self, status: int, error: str):
+        super().__init__(error)
+        self.status, self.error = status, error
+
+
+def read_json_body(handler, *, max_bytes: int = 65536) -> dict:
+    lengths = handler.headers.get_all("Content-Length", [])
+    if len(lengths) > 1 or handler.headers.get("Transfer-Encoding") is not None:
+        raise HttpJsonError(400, "invalid_content_length")
+    raw = lengths[0] if lengths else "0"
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise HttpJsonError(400, "invalid_content_length")
+    raw = raw.lstrip("0") or "0"
+    if len(raw) > len(str(max_bytes)) or int(raw) > max_bytes:
+        raise HttpJsonError(413, "payload_too_large")
+    length = int(raw)
+    if not length:
+        return {}
+    def invalid_constant(value):
+        raise ValueError(value)
+    try:
+        body = handler.rfile.read(length)
+        if len(body) != length:
+            raise ValueError("incomplete body")
+        data = json.loads(body.decode("utf-8"), parse_constant=invalid_constant)
+        if not isinstance(data, dict):
+            raise ValueError("object required")
+        return data
+    except (ValueError, RecursionError):
+        raise HttpJsonError(400, "invalid_json") from None
+
+
+def send_json(handler, status: int, payload: dict):
+    handler._send(status, payload)
 
 
 def _safe_file(root, relative):
@@ -97,6 +137,7 @@ class JizaiWebWorkbench:
         self._stopped = threading.Event()
         self._server = self._thread = None
         self._subscribers = set()
+        self._stop_hooks = []
         self._plugins, self._roots = [], {}
         self._routes = {("GET", "/api/ui/manifest"): (None, lambda request: self.manifest()),
                         ("GET", "/api/status"): (None, lambda request: self.snapshot()),
@@ -109,6 +150,16 @@ class JizaiWebWorkbench:
         self.register_theme("bare-default", title="工程裸皮", css_url="/themes/bare-default.css", presets=["bare"])
         self.register_theme("mystes-pack", title="密斯提斯", css_url="/themes/mystes-pack.css",
                             presets=["moss-tactical", "endfield-paper", "monet-linen", "phantom-crimson"])
+        if not self.plugins_disabled:
+            for plugin_id, module, entry in _BUILTIN_UI_PLUGINS:
+                if plugin_id in self._disabled:
+                    self._plugins.append(dict(id=plugin_id, plugin_name=plugin_id, status="skipped"))
+                    continue
+                try:
+                    getattr(importlib.import_module(module), entry)(self)
+                except Exception:
+                    self.unregister_plugin(plugin_id)
+                    self._plugins.append(dict(id=plugin_id, plugin_name=plugin_id, status="failed", error="builtin registration failed"))
         for directory in plugin_dirs or ():
             self._load_external(Path(directory))
         if not self.plugins_disabled:
@@ -181,17 +232,34 @@ class JizaiWebWorkbench:
             self._routes = {k: v for k, v in self._routes.items() if v[0] != owner}
             self._plugins[:] = [p for p in self._plugins if p.get("plugin_name") != owner]
             self._roots = {k: v for k, v in self._roots.items() if v[0] != owner}
+            self._stop_hooks[:] = [(p, cb) for p, cb in self._stop_hooks if p != owner]
+
+    def register_stop_hook(self, callback, *, plugin_name="builtin"):
+        if not callable(callback) or not isinstance(plugin_name, str) or not plugin_name.strip():
+            raise ValueError("invalid stop hook")
+        with self._condition:
+            if self._stopped.is_set():
+                raise RuntimeError("workbench is closed")
+            if not self._skipped(plugin_name, plugin_name):
+                self._stop_hooks.append((plugin_name.strip().lower(), callback))
+
+    def has_subscribers(self, topic=None) -> bool:
+        with self._condition:
+            return not self._stopped.is_set() and any(not topic or not t or t == topic for _, t in self._subscribers)
 
     def _load_external(self, root):
         plugin_id = root.name
         if self.plugins_disabled:
-            self._plugins.append(dict(id=plugin_id, plugin_name=plugin_id.lower(), status="skipped"))
+            if not any(p["id"] == plugin_id for p in self._plugins):
+                self._plugins.append(dict(id=plugin_id, plugin_name=plugin_id.lower(), status="skipped"))
             return
         try:
             data = json.loads(_safe_file(root, "jizai-ui-plugin.json").read_text(encoding="utf-8"))
             if not isinstance(data, dict) or not isinstance(data.get("id"), str) or not _SLUG.fullmatch(data["id"]):
                 raise ValueError("invalid manifest")
             plugin_id = data["id"]
+            if any(p["id"] == plugin_id for p in self._plugins):
+                return
             if self._skipped(plugin_id, plugin_id):
                 self._plugins.append(dict(id=plugin_id, plugin_name=plugin_id, status="skipped"))
                 return
@@ -209,7 +277,8 @@ class JizaiWebWorkbench:
                     raise ValueError("invalid plugin kind/entry")
                 self._roots[plugin_id] = (plugin_id, root.resolve())
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
-            self._plugins.append(dict(id=plugin_id, plugin_name=plugin_id.lower(), status="failed", error="invalid external manifest"))
+            if not any(p["id"] == plugin_id for p in self._plugins):
+                self._plugins.append(dict(id=plugin_id, plugin_name=plugin_id.lower(), status="failed", error="invalid external manifest"))
 
     def manifest(self):
         with self._condition:
@@ -312,13 +381,26 @@ class JizaiWebWorkbench:
 
     def stop(self):
         with self._condition:
+            if self._stopped.is_set():
+                return
             self._stopped.set()
+            hooks, self._stop_hooks = self._stop_hooks, []
             for subscriber, _ in self._subscribers:
                 if subscriber.full():
                     with suppress(queue.Empty):
                         subscriber.get_nowait()
                 subscriber.put_nowait(None)
             server, self._server = self._server, None
+        for _, callback in reversed(hooks):
+            try:
+                callback()
+            except Exception:
+                logging.getLogger(__name__).error("Workbench stop hook failed")
+        if not self.plugins_disabled:
+            try:
+                self.engine.kernel.hooks.emit("workbench.stop", workbench=self)
+            except Exception:
+                logging.getLogger(__name__).error("Workbench stop event failed")
         if server:
             server.shutdown()
             server.server_close()
@@ -347,6 +429,19 @@ class _Server(ThreadingHTTPServer):
 class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         """Do not log request URLs or credentials."""
+
+    def finish(self):
+        super().finish()
+        # Bounded drain prevents Windows resetting responses with unread request bodies.
+        remaining, deadline = 1024 * 1024, time.monotonic() + 0.05
+        with suppress(OSError):
+            self.connection.shutdown(socket.SHUT_WR)
+            while remaining and (timeout := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(timeout)
+                chunk = self.connection.recv(min(8192, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
 
     def _send(self, status, body, mime="application/json; charset=utf-8", headers=None):
         if not isinstance(body, bytes):
@@ -393,11 +488,14 @@ class _Handler(BaseHTTPRequestHandler):
                 else:
                     try:
                         result = route[1](self)
+                    except HttpJsonError as exc:
+                        send_json(self, exc.status, {"error": exc.error})
                     except Exception:
                         logging.getLogger(__name__).error("Workbench API handler failed: %s %s", self.command, path)
                         self._send(500, {"error": "api_handler_failed"})
                     else:
-                        self._send(200, result)
+                        if result is not None:
+                            send_json(self, 200, result)
                 return
             if self.command not in {"GET", "HEAD"}:
                 self._send(405, {"error": "method_not_allowed"})

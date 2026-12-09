@@ -1,6 +1,7 @@
 """Offline workbench contracts; no host input or external services."""
 
 import http.client
+import io
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -11,6 +12,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from jizaihou.bridges import JizaiWebWorkbench
 from jizaihou.cli import build_parser, main
@@ -305,6 +307,114 @@ class WebUiTests(unittest.TestCase):
             cls.return_value.wait.side_effect = KeyboardInterrupt
             self.assertEqual(main(["ui", "--no-browser", "--token", "cli-secret"], engine=self.engine), 0)
             self.assertIn("#token=cli-secret&theme=mystes-pack&preset=moss-tactical", output.call_args.args[0])
+
+    def test_stop_hooks_reverse_isolation_unload_and_terminal(self):
+        ui = self.start()
+        calls = []
+        ui.register_stop_hook(lambda: calls.append("first"))
+        def broken():
+            self.assertTrue(ui._stopped.is_set())
+            calls.append("broken")
+            raise RuntimeError("stop failure")
+        ui.register_stop_hook(broken)
+        ui.register_stop_hook(lambda: calls.append("removed"), plugin_name=" Extra ")
+        ui.unregister_plugin("EXTRA")
+        self.engine.kernel.hooks.register("workbench.stop", lambda **kw: calls.append("emit"))
+        with self.assertLogs("jizaihou.bridges.web_ui", level="ERROR"):
+            ui.stop()
+        ui.stop()
+        self.assertEqual(calls, ["broken", "first", "emit"])
+        with self.assertRaises(RuntimeError):
+            ui.register_stop_hook(lambda: None)
+        for callback, owner in ((None, "x"), (lambda: None, ""), (lambda: None, None)):
+            with self.assertRaises(ValueError):
+                ui.register_stop_hook(callback, plugin_name=owner)
+        with patch.dict(os.environ, {"JIZAIHOU_DISABLE_PLUGINS": "1"}):
+            bare = self.start()
+        with patch.object(self.engine.kernel.hooks, "emit") as emit:
+            bare.stop()
+            emit.assert_not_called()
+
+    def test_subscriber_probe_exact_and_all_topics(self):
+        ui = self.start()
+        self.assertFalse(ui.has_subscribers())
+        entry = (queue.Queue(), "signal")
+        with ui._condition:
+            ui._subscribers.add(entry)
+        self.assertTrue(ui.has_subscribers("signal"))
+        self.assertTrue(ui.has_subscribers(""))
+        self.assertFalse(ui.has_subscribers("Signal"))
+        with ui._condition:
+            ui._subscribers.remove(entry)
+            ui._subscribers.add((entry[0], ""))
+        self.assertTrue(ui.has_subscribers("other"))
+        with ui._condition:
+            ui._subscribers.clear()
+
+    def test_bounded_json_reader_and_http_error_mapping(self):
+        from jizaihou.bridges.web_ui import HttpJsonError, read_json_body, send_json
+        from email.message import Message
+        for length, body, expected in ((None, b"", {}), ("0", b"", {}), ("7", b'{"a":1}', {"a": 1})):
+            headers = Message()
+            if length is not None:
+                headers["Content-Length"] = length
+            self.assertEqual(read_json_body(SimpleNamespace(headers=headers, rfile=io.BytesIO(body))), expected)
+        for length, body, code in (("3", b"bad", 400), ("2", b"[]", 400), ("2", b"\xff\xff", 400),
+                                   ("-1", b"", 400), ("+1", b"", 400), ("1.0", b"", 400),
+                                   ("9", b"", 413), ("7", b"{}", 400)):
+            headers = Message()
+            headers["Content-Length"] = length
+            with self.subTest(length=length, body=body), self.assertRaises(HttpJsonError) as raised:
+                read_json_body(SimpleNamespace(headers=headers, rfile=io.BytesIO(body)), max_bytes=8)
+            self.assertEqual(raised.exception.status, code)
+        for values in (("Content-Length", "2", "2"), ("Transfer-Encoding", "chunked", None)):
+            headers = Message()
+            headers[values[0]] = values[1]
+            if values[2] is not None:
+                headers[values[0]] = values[2]
+            with self.assertRaises(HttpJsonError):
+                read_json_body(SimpleNamespace(headers=headers, rfile=io.BytesIO(b"{}")))
+        ui = self.start()
+        ui.register_api_route("POST", "/api/json", lambda h: send_json(h, 201, read_json_body(h)))
+        conn = http.client.HTTPConnection(ui.host, ui.port, timeout=2)
+        self.addCleanup(conn.close)
+        conn.request("POST", "/api/json", body=b"[]", headers={"Authorization": "Bearer test-secret"})
+        with conn.getresponse() as response:
+            self.assertEqual((response.status, json.loads(response.read())), (400, {"error": "invalid_json"}))
+        conn.request("POST", "/api/json", body=b"{}", headers={"Authorization": "Bearer test-secret"})
+        with conn.getresponse() as response:
+            self.assertEqual(response.status, 201)
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            self.assertEqual(response.getheader("Content-Type"), "application/json; charset=utf-8")
+            self.assertEqual(response.read(), b"{}")
+        conn.request("POST", "/api/json", body=b"x" * 65537, headers={"Authorization": "Bearer test-secret"})
+        with conn.getresponse() as response:
+            self.assertEqual((response.status, json.loads(response.read())), (413, {"error": "payload_too_large"}))
+
+    def test_builtin_disable_lazy_import_rollback_and_external_id_collision(self):
+        root = self.plugin("collision", id="overview", title="Duplicate", kind="panel", entry="entry.js")
+        for env in ({}, {"JIZAIHOU_DISABLE_PLUGINS": "1"}, {"JIZAIHOU_DISABLED_PLUGINS": " SiGnAl "}):
+            with patch.dict(os.environ, env):
+                with patch("importlib.import_module", wraps=__import__("importlib").import_module) as load:
+                    ui = self.start(plugin_dirs=[root])
+            records = ui.manifest()["plugins"]
+            self.assertEqual(len(records), len({p["id"] for p in records}))
+            if env:
+                self.assertEqual(self.request(ui, "/api/signal/sessions")[0], 404)
+                self.assertFalse(any(c.args[0] == "jizaihou.bridges.web_ui_signal" for c in load.call_args_list))
+                if "JIZAIHOU_DISABLED_PLUGINS" in env:
+                    self.assertEqual(next(p["status"] for p in records if p["id"] == "signal"), "skipped")
+        def fail(workbench):
+            workbench.register_api_route("GET", "/api/partial", lambda h: {}, plugin_name="signal")
+            workbench.register_stop_hook(lambda: self.fail("orphan hook"), plugin_name="signal")
+            raise RuntimeError("failed signal registration")
+        with patch("importlib.import_module", return_value=SimpleNamespace(register_signal_plugin=fail)):
+            failed = self.start()
+        self.assertEqual(self.request(failed, "/api/partial")[0], 404)
+        self.assertEqual(next(p["status"] for p in failed.manifest()["plugins"] if p["id"] == "signal"), "failed")
+        failed.stop()
+        distinct = self.plugin("overview", id="distinct", title="Distinct", kind="panel", entry="entry.js")
+        self.assertIn("distinct", [p["id"] for p in self.start(plugin_dirs=[distinct]).manifest()["plugins"]])
 
 
 if __name__ == "__main__":

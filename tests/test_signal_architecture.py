@@ -11,7 +11,7 @@ from jizaihou.signal import (
     JointSignalDetector, SignalComponentRegistry, SignalPhase, SignalStreamKernel,
     UniversalLogAdapter, OnlineTemplateMiner, JointPhaseRule, ColdStartSketchBuilder,
 )
-from test_signal_collector_benchmark import episode
+from tests.test_signal_collector_benchmark import episode
 
 
 class SignalPluginTests(unittest.TestCase):
