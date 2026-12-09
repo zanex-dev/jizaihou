@@ -217,11 +217,13 @@ class AuditUiTests(unittest.TestCase):
             with patch.dict(os.environ, env):
                 ui = JizaiWebWorkbench(self.engine)
                 self.addCleanup(ui.stop)
+                ui.unregister_plugin("audit")
                 register_audit_plugin(ui)
                 self.assertEqual(next(p for p in ui.manifest()["plugins"] if p["id"] == "audit")["status"], "skipped")
                 self.assertFalse(any(r["path"].startswith("/api/audit/") for r in ui.manifest()["api_routes"]))
         bare = JizaiWebWorkbench(SimpleNamespace(kernel=self.engine.kernel, compiler=None))
         self.addCleanup(bare.stop)
+        bare.unregister_plugin("audit")
         register_audit_plugin(bare)
         bare.start()
         self.ui = bare
