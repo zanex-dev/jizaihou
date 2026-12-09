@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 from jizaihou.analyzer.jct_bundle import load_jct_bundle, rebind_bundle_to_slot
 from jizaihou.backends.win32_memory import AntiCheatBlockedError, MemoryBackendError
 from jizaihou.bridges.web_ui import HttpJsonError, _redact, read_json_body
+from jizaihou.bridges.web_ui_trainer import _jrp_endpoint, _jrp_params
+from jizaihou.protocol.jrp import _redact_auth
 from jizaihou.core.contracts import ActionIntent
 from jizaihou.security.taint_gate import CapabilityScope
 from jizaihou.signal.sanitizer import SignalSanitizer
@@ -21,7 +23,8 @@ def register_scan_plugin(workbench):
                     "case_sensitive", "alignment", "writable_only", "max_results"},
         "filter": {"target", "action", "mode", "value", "min_value", "max_value", "tolerance", "max_results"},
         "pointer-chains": {"target", "target_address", "max_depth", "max_offset", "max_results"},
-        "jct/rebind-preview": {"target", "filename"}}
+        "jct/rebind-preview": {"target", "filename"},
+        "heap-find": {"target", "endpoint", "auth_token", "class_name", "module_prefix", "attr_names", "constructor_expr", "mount_prefix", "max_results", "confirm"}}
 
     def integer(value, low, high):
         if type(value) is not int or not low <= value <= high:
@@ -49,12 +52,52 @@ def register_scan_plugin(workbench):
             raise HttpJsonError(403, "path_forbidden")
         return path
 
-    def dispatch(action, body):
+    def dispatch(request, action, body):
         if body.keys() - fields[action]:
             raise HttpJsonError(400, "unknown_field")
-        target = body.get("target")
+        target = body.get("target", body.get("endpoint"))
         if not isinstance(target, str) or not target.strip() or len(target) > 2048:
             raise HttpJsonError(400, "invalid_target")
+        if action == "heap-find":
+            prefix = body.get("mount_prefix", "")
+            for key in ("class_name", "module_prefix", "constructor_expr", "mount_prefix"):
+                value = body.get(key, "")
+                if not isinstance(value, str) or len(value) > 2048 or "\x00" in value:
+                    raise HttpJsonError(400, "invalid_" + key)
+            if not body.get("class_name", "").strip():
+                raise HttpJsonError(400, "class_name_required")
+            attrs = body.get("attr_names", [])
+            if not isinstance(attrs, list) or len(attrs) > 64 or any(not isinstance(v, str) or not v or len(v) > 128 for v in attrs):
+                raise HttpJsonError(400, "invalid_attr_names")
+            if prefix:
+                if getattr(request, "token_role", None) != "admin":
+                    raise HttpJsonError(403, "readonly_token")
+                if body.get("confirm") != "mount_heap":
+                    raise HttpJsonError(400, "confirmation_required")
+            params = _jrp_params(workbench, target)
+            if "endpoint" in body:
+                params = {"endpoint": _jrp_endpoint(body["endpoint"])}
+            if "auth_token" in body:
+                if not isinstance(body["auth_token"], str) or len(body["auth_token"]) > 2048:
+                    raise HttpJsonError(400, "invalid_auth_token")
+                params["auth_token"] = body["auth_token"]
+            params.update({k: v for k, v in body.items() if k not in {"target", "endpoint", "auth_token", "confirm", "module_prefix"}})
+            params.update(module_filter=body.get("module_prefix", ""), max_results=integer(body.get("max_results", 20), 1, 200))
+            handle = engine.get_target(target)
+            sid = handle.slot_id if handle and handle.slot_id else target
+            with engine._provider_lock:
+                slot = engine.state_slots.get(sid)
+                if slot is not None and not callable(getattr(slot, "find_heap_instances", None)):
+                    raise HttpJsonError(400, "heap_find_unavailable")
+            # The policy classifies heap_find as a write even without mounting. The prefix gate
+            # above grants only this operation after validating the complete request.
+            receipt = engine.execute(ActionIntent("heap-ui-" + secrets.token_hex(8), "reality", "state_heap_find", sid, params),
+                                     scope=CapabilityScope(allowed_operations=("state_heap_find",)))
+            if not receipt.ok:
+                raise HttpJsonError(403 if not receipt.pre_guard_passed else 400, "heap_find_failed")
+            if prefix:
+                engine.audit_ledger.append("scan_heap_mounted", dict(target=target, max_results=params["max_results"]))
+            return _redact_auth(receipt.output, params.get("auth_token"), text_scope=False)
         handle = engine.get_target(target)
         sid = handle.slot_id if handle else target
         with engine._provider_lock:
@@ -115,6 +158,8 @@ def register_scan_plugin(workbench):
                     if type(case) is not bool:
                         raise HttpJsonError(400, "invalid_case_sensitive")
                     if "alignment" in args: integer(args["alignment"], 1, 65536)
+                    if "writable_only" in args and type(args["writable_only"]) is not bool:
+                        raise HttpJsonError(400, "invalid_writable_only")
                     result = slot.scan_first(mode=mode, max_results=limit, ignore_case=not case, **args)
                 else:
                     operation = body.get("action", "next")
@@ -134,7 +179,7 @@ def register_scan_plugin(workbench):
                     raise HttpJsonError(403, "path_forbidden")
                 return dict(files=[p.name for p in sorted(root.glob("*.jct.json"))[:200]
                                    if not p.is_symlink() and not p.is_junction()])
-            return clean(_redact(dispatch(action, read_json_body(request))))
+            return clean(_redact(dispatch(request, action, read_json_body(request))))
         except AntiCheatBlockedError:
             raise HttpJsonError(403, "anticheat_blocked") from None
         except HttpJsonError:

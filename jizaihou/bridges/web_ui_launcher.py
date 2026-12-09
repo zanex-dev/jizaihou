@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from jizaihou.bridges.web_ui import HttpJsonError, _redact, read_json_body
 from jizaihou.bridges.web_ui_audit import _redact as redact_audit
+from jizaihou.bridges.web_ui_trainer import _jrp_endpoint
 from jizaihou.core.contracts import ActionIntent
 from jizaihou.protocol.cdp_bridge import CdpVirtualStateSlot
 from jizaihou.security.taint_gate import CapabilityScope
@@ -58,8 +59,17 @@ def register_launcher_plugin(workbench):
         record = processes.get(launch_id)
         if record is None: raise HttpJsonError(404, "launch_not_found")
         proc = record["process"]
+        connections = getattr(workbench, "_trainer_jrp_connections", {})
+        binding = connections.get(proc.slot_id)
+        if (binding is not None and engine.managed_processes.get(proc.slot_id) is proc
+                and engine.get_target(proc.slot_id) is binding[0] and binding[0].endpoint == binding[1]):
+            release = getattr(workbench, "_trainer_write_release", None)
+            if release:
+                release(proc.slot_id)
         # A retained process identity never grants permission to close a replacement slot/target.
         proc.terminate()
+        if binding is not None and connections.get(proc.slot_id) is binding:
+            connections.pop(proc.slot_id)
         with engine._provider_lock, engine._target_lock:
             owned = engine.managed_processes.get(proc.slot_id) is proc
             if owned: del engine.managed_processes[proc.slot_id]
@@ -110,9 +120,19 @@ def register_launcher_plugin(workbench):
             return dict(slot_id=sid, target=sid)
         if action == "python/processes":
             return dict(processes=[dict(launch_id=lid, pid=r["process"].pid, slot_id=r["process"].slot_id,
-                        app_name=r["process"].app_name, alive=r["process"].is_alive(), access_mode="inspect_only", started_at=r["started_at"])
+                        app_name=r["process"].app_name, alive=r["process"].is_alive(), access_mode=r["access_mode"], started_at=r["started_at"])
                         for lid, r in processes.items()])
         if action == "python/start":
+            if "inspect_only" in body and type(body["inspect_only"]) is not bool:
+                raise HttpJsonError(400, "invalid_inspect_only")
+            if body.get("access_mode", "inspect_only") not in ("inspect_only", "mutable", "read_write"):
+                raise HttpJsonError(400, "invalid_access_mode")
+            mutable = body.get("inspect_only", True) is False or body.get("access_mode", "inspect_only") in ("mutable", "read_write")
+            if mutable and (getattr(request, "token_role", None) != "admin" or body.get("allow_read_write") is not True
+                            or body.get("read_write_confirm") != "enable_read_write"):
+                raise HttpJsonError(403, "readonly_enforced")
+            access_mode = "mutable" if mutable else "inspect_only"
+            token = secrets.token_hex(32) if mutable else None
             if body.get("confirm") != "launch": raise HttpJsonError(400, "confirmation_required")
             if len(processes) >= 4: raise HttpJsonError(429, "launch_limit")
             script, module = body.get("script"), body.get("module")
@@ -129,11 +149,18 @@ def register_launcher_plugin(workbench):
             proc = engine.launch_python_target(script=script, module=module, args=args,
                     app_name=text(body["app_name"]) if "app_name" in body else None,
                     cwd=path(body.get("cwd", str(root)), directory=True), root_expr=text(body.get("root_expr", ""), empty=True),
-                    wait_timeout=timeout, access_mode="inspect_only", detached=False)
+                    wait_timeout=timeout, access_mode=access_mode, detached=False,
+                    **({"auth_token": token} if token else {}))
+            target = engine.get_target(proc.slot_id)
+            if target is not None:
+                target.metadata["inspect_only"] = not mutable
+                if not hasattr(workbench, "_trainer_jrp_connections"):
+                    workbench._trainer_jrp_connections = {}
+                workbench._trainer_jrp_connections[proc.slot_id] = (target, _jrp_endpoint(proc.endpoint), token)
             lid = secrets.token_hex(12)
-            processes[lid] = dict(process=proc, started_at=time.time())
-            engine.audit_ledger.append("launcher_started", dict(launch_id=lid, pid=proc.pid, slot_id=proc.slot_id))
-            return dict(launch_id=lid, pid=proc.pid, slot_id=proc.slot_id, access_mode="inspect_only")
+            processes[lid] = dict(process=proc, started_at=time.time(), access_mode=access_mode)
+            engine.audit_ledger.append("launcher_started", dict(launch_id=lid, pid=proc.pid, slot_id=proc.slot_id, access_mode=access_mode))
+            return dict(launch_id=lid, pid=proc.pid, slot_id=proc.slot_id, access_mode=access_mode)
         if action == "python/stop":
             return terminate(text(body.get("launch_id")))
         if not hasattr(workbench, "_trainer_write_lock"):
@@ -162,7 +189,7 @@ def register_launcher_plugin(workbench):
 
     allowed = {"cdp/targets": set(), "cdp/mount": {"slot_id", "ws_url", "app_name", "root_expr"},
                "cdp/eval": {"target", "expression", "confirm"}, "python/processes": set(),
-               "python/start": {"script", "module", "args", "app_name", "cwd", "root_expr", "wait_timeout", "confirm"},
+               "python/start": {"script", "module", "args", "app_name", "cwd", "root_expr", "wait_timeout", "confirm", "inspect_only", "access_mode", "allow_read_write", "read_write_confirm"},
                "python/stop": {"launch_id"}, "trace/distill": {"target", "call_path", "name", "app_name", "category", "effect", "summary"}}
 
     def handle(request):

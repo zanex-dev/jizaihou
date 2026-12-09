@@ -63,6 +63,107 @@ class TrainerUiTests(unittest.TestCase):
         self.assertEqual(code, 201, data)
         return data["watch_id"]
 
+    def test_wave5_jrp_attach_and_readonly_watch_diff(self):
+        self.ui.read_only_token = 'reader'
+        body = dict(mode='jrp', endpoint='jrp://127.0.0.1:32100', auth_token='private-jrp',
+                    target_id='external', app_name='demo')
+        with patch.object(self.engine.jrp_client, 'handshake', return_value={'slot_id': 'remote', 'inspect_only': True}) as handshake:
+            code, data = self.request('attach', 'POST', body)
+            self.assertEqual(code, 201, data)
+            self.assertEqual(data['slot_id'], 'external')
+            handshake.assert_called_once_with('127.0.0.1:32100', auth_token='private-jrp')
+        self.assertNotIn('private-jrp', json.dumps(self.engine.list_targets()))
+        diff = dict(current={'hp': 2}, changes=[dict(path='hp', status='increased', before=1, after=2, delta=1)])
+        with patch.object(self.engine, 'watch_diff', return_value=diff) as sample:
+            code, data = self.request('watch-diff', 'POST', dict(target='external', paths=['hp'], baseline={'hp': 1}),
+                                      headers={'Authorization': 'Bearer reader'})
+            self.assertEqual((code, data), (200, diff))
+            self.assertEqual(sample.call_args.kwargs['auth_token'], 'private-jrp')
+            for extra in ({'paths': []}, {'paths': [1]}, {'sample_delay_sec': True}, {'sample_delay_sec': 11},
+                          {'endpoint': 'tcp://example.com:80'}, {'endpoint': 'tcp://localhost:80/?token=private-jrp'}):
+                self.assertIn(self.request('watch-diff', 'POST', {'target': 'external', 'paths': ['hp'], **extra})[0], (400, 403))
+        with patch.object(self.engine.jrp_client, 'handshake') as handshake:
+            self.assertEqual(self.request('attach', 'POST', {**body, 'endpoint': 'tcp://example.com:80'})[0], 400)
+            handshake.assert_not_called()
+        self.assertEqual(self.request('detach', 'POST', {'slot_id': 'external'})[0], 200)
+        self.assertIsNone(self.engine.get_target('external'))
+
+    def test_wave5_jrp_watch_credential_privacy_and_detach_cleanup(self):
+        self.engine.router.set_drivers([Tier0RealityProtocolDriver(self.engine.state_slots, client=self.engine.jrp_client)])
+        active, calls = {}, []
+        def rpc(endpoint, method, params=None, *, auth_token=None):
+            self.assertEqual((endpoint, auth_token), ('127.0.0.1:32100', 'private-jrp'))
+            calls.append(method)
+            if method == 'jrp.handshake': return dict(slot_id='remote', inspect_only=False)
+            if method == 'jrp.rules': return dict(freezes=[], watches=list(active.values()))
+            if method == 'jrp.watch':
+                active[params['rule_id']] = {'rule_id': params['rule_id']}
+                return dict(rule=active[params['rule_id']])
+            if method == 'jrp.unwatch':
+                active.pop(params['rule_id'])
+                return dict(removed=True)
+            self.fail('unexpected RPC ' + method)
+        with patch.object(self.engine.jrp_client, 'call', side_effect=rpc), patch.object(self.ui, 'publish_event') as publish:
+            body = dict(mode='jrp', endpoint='127.0.0.1:32100', target_id='external', auth_token='private-jrp',
+                        access_mode='mutable', allow_read_write=True, confirm='enable_read_write')
+            code, data = self.request('attach', 'POST', body)
+            self.assertEqual(code, 201, data)
+            arm = self.request('write/arm', 'POST', {'target': 'external'})[1]['arm_token']
+            code, data = self.request('write/watch', 'POST', dict(target='external', watch_path='hp', op='lt', threshold=0,
+                                      action_value=1, rule_id='owned'), headers={'X-Jizai-Arm': arm})
+            self.assertEqual(code, 200, data)
+            self.assertTrue(active)
+            self.assertNotIn('private-jrp', json.dumps(self.request('write/rules')[1]))
+            self.assertEqual(self.request('detach', 'POST', {'slot_id': 'external'})[0], 200)
+            self.assertEqual(active, {})
+            self.assertNotIn('private-jrp', repr(publish.call_args_list))
+            self.assertNotIn('private-jrp', json.dumps(self.engine.kernel.storage.list_audit_events(limit=100)))
+
+    def test_wave5_python_mutable_attach_retains_only_private_credentials(self):
+        def attach(pid, **kwargs):
+            self.engine.register_target(target_id='python', kind='python', slot_id='python', pid=pid, endpoint='127.0.0.1:32100')
+            return SimpleNamespace(slot_id='python', app_name='demo', endpoint='127.0.0.1:32100')
+        body = dict(pid=123, mode='python', inspect_only=False, allow_read_write=True, confirm='enable_read_write')
+        with patch.object(self.engine, 'attach_python_pid', side_effect=attach) as start, \
+                patch.object(self.engine.jrp_client, 'handshake', return_value={'inspect_only': False}) as handshake:
+            code, data = self.request('attach', 'POST', body)
+            self.assertEqual(code, 201, data)
+            token = start.call_args.kwargs['auth_token']
+            self.assertIsInstance(token, str)
+            self.assertGreaterEqual(len(token), 32)
+            handshake.assert_called_once_with('127.0.0.1:32100', auth_token=token)
+            self.assertNotIn(token, json.dumps(self.engine.list_targets()))
+            self.assertEqual(self.request('write/arm', 'POST', {'target': 'python'})[0], 200)
+            with patch.object(self.engine, 'detach_python_pid', return_value={'detached': True}):
+                self.assertEqual(self.request('detach', 'POST', {'slot_id': 'python'})[0], 200)
+            self.assertNotIn('python', self.ui._trainer_jrp_connections)
+
+    def test_wave5_mutable_attach_is_explicit_and_audited(self):
+        body = dict(pid=123, inspect_only=False)
+        self.assertEqual(self.request('attach', 'POST', body)[0], 403)
+        self.assertEqual(self.backend.open_calls, [])
+        self.ui.read_only_token = 'reader'
+        enabled = {**body, 'allow_read_write': True, 'confirm': 'enable_read_write'}
+        self.assertEqual(self.request('attach', 'POST', enabled, headers={'Authorization': 'Bearer reader'})[0], 403)
+        code, data = self.request('attach', 'POST', enabled)
+        self.assertEqual(code, 201, data)
+        self.assertFalse(data['inspect_only'])
+        self.engine.state_slots[data['slot_id']].mutate(path='0x1000:i32', value=11)
+        self.assertEqual(self.backend.open_calls, [(123, False), (123, True)])
+        self.assertTrue(self.engine.verify_audit()['ok'])
+
+    def test_wave5_native_unknown_and_text(self):
+        sid = self.attach()
+        self.assertEqual(self.request('scan', 'POST', dict(target=sid, mode='unknown'))[0], 200)
+        self.memory[:] = b'Hello!!!'
+        for mode in ('utf8', 'utf16le'):
+            value = 'hello' if mode == 'utf8' else 'hi'
+            raw = ('Hello' if mode == 'utf8' else 'Hi').encode('utf-8' if mode == 'utf8' else 'utf-16le')
+            self.memory[:len(raw)] = raw
+            code, data = self.request('scan', 'POST', dict(target=sid, mode=mode, value=value, case_sensitive=False))
+            self.assertEqual(code, 200, data)
+            self.assertTrue(data['candidates'])
+
     def test_gates_readonly_and_invalid_types(self):
         self.assertEqual(self.request(auth=False)[0], 401)
         for headers in ({"Host": "evil.invalid"}, {"Origin": "https://evil.invalid"}):
@@ -72,7 +173,7 @@ class TrainerUiTests(unittest.TestCase):
                          {"inspect_only": 0}, {"pid": True}, {"pid": 1.2}, {"mode": []}, {"slot_id": []},
                          {"backend": {}}, {"guard": None}, {"params": {"inspect_only": False}}):
                 code, data = self.request("attach", "POST", {"pid": 123, **body})
-                self.assertEqual(code, 400, body)
+                self.assertEqual(code, 403 if body.get('inspect_only') is False or body.get('access_mode') == 'mutable' else 400, body)
                 if "inspect_only" in body or "access_mode" in body:
                     self.assertEqual(data["error"], "readonly_enforced")
             attach.assert_not_called()
