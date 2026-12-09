@@ -30,10 +30,10 @@ def register_daemon_plugin(workbench):
                     hub = engine.kernel.storage
                     with hub._lock:
                         rows = hub._conn.execute("SELECT payload_json FROM audit_events WHERE "
-                            "event_type='state_freezer_mutate' ORDER BY seq DESC LIMIT 128").fetchall()
+                            "event_type='state_freezer_revision' ORDER BY seq DESC LIMIT 128").fetchall()
                     for row in rows:
                         event = json.loads(row[0])
-                        if event.get("slot_id") == sid and event.get("rule_instance_id") in rules and event.get("ok"):
+                        if event.get("slot_id") == sid and event.get("rule_instance_id") in rules:
                             own.add(event.get("rev"))
                 current[sid] = dict(rev=vars(slot).get("_rev"), local_revs=own)
         return current
