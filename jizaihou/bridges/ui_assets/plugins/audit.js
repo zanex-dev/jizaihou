@@ -59,18 +59,25 @@ export function activate(ctx) {
     let disposed = false, brokenAt = null, recordsRequest = 0, receiptsRequest = 0;
     const tabs = node('div', '', 'jz-controls'), error = node('p', '', 'jz-danger');
     error.setAttribute('role', 'alert'); host.append(tabs, error);
-    const sections = ['审计链', '技能', '候选与规则'].map(title => {
+    const walEnabled = ctx.manifest?.plugins?.some(p => p.id === 'wal' && p.status === 'active');
+    const titles = ['审计链', '技能', '候选与规则', ...(walEnabled ? ['WAL 记录'] : [])];
+    const sections = titles.map(title => {
       const section = node('section', '', 'jz-card jz-stack jz-audit-section'); section.setAttribute('aria-label', title);
       host.append(section); return section;
     });
-    const tabButtons = sections.map((section, i) => button(tabs, ['审计链', '技能', '候选与规则'][i], () => {
+    const tabButtons = sections.map((section, i) => button(tabs, titles[i], () => {
       sections.forEach((s, j) => { s.hidden = i !== j; tabButtons[j].setAttribute('aria-pressed', String(i === j)); });
     }));
     tabButtons[0].onclick();
     const run = async task => {
       if (disposed) return;
       error.textContent = '';
-      try { await task(); } catch (e) { if (!disposed && e.name !== 'AbortError') error.textContent = e.message; }
+      try { await task(); } catch (e) {
+        if (!disposed && e.name !== 'AbortError') {
+          error.textContent = e.code === 'readonly_token' ? '当前为只读令牌，恢复操作已锁定' : e.message;
+          if (e.code === 'readonly_token') host.querySelectorAll('[data-wal-write]').forEach(el => { el.hidden = true; });
+        }
+      }
     };
     const chain = sections[0], controls = node('div', '', 'jz-controls'), badge = node('strong', '等待校验', 'jz-badge');
     const verification = node('div'), filters = node('div', '', 'jz-controls');
@@ -181,8 +188,63 @@ export function activate(ctx) {
       }
     };
     button(sections[2], '刷新候选与规则', () => run(loadOverview));
+    let offWalTarget;
+    if (walEnabled) {
+      const wal = sections[3], controls = node('div', '', 'jz-controls'), note = node('p'); wal.append(controls, note);
+      const walTarget = field(controls, '槽位（留空查询全部）'); walTarget.value = ctx.target.get();
+      const status = field(controls, '状态', [['all', '全部'], ['pending', 'pending'], ['applied', 'applied'], ['rolled_back', 'rolled_back'], ['rejected', 'rejected']]);
+      const records = table(wal, ['路径 / 地址', '原值', '写入值', '来源', '状态', '拒绝原因']);
+      const previewRows = table(wal, ['WAL', '路径', '可恢复', '状态', '拒绝原因']);
+      let armToken = '', armedTarget = '', expires = 0, previewTarget = '', previewIds = [];
+      const loadWal = async () => {
+        const selected = walTarget.value, query = new URLSearchParams({status: status.value, limit: '200'});
+        if (selected) query.set('target', selected);
+        const result = await ctx.api('/api/trainer/wal?' + query, options);
+        if (disposed || walTarget.value !== selected) return;
+        note.textContent = `未恢复写入 ${result.pending_count} · 查询最近 ${result.window_limit} 条${result.window_full ? '（窗口已满）' : ''}`;
+        records.replaceChildren();
+        for (const item of result.records) row(records, [item.path, JSON.stringify(item.before), JSON.stringify(item.after), item.source, item.status, item.rejected_reason]);
+      };
+      button(controls, '查询 WAL', () => run(loadWal));
+      if (ctx.manifest.auth_role !== 'read_only' && !ctx.manifest.read_only
+          && ctx.manifest.plugins.some(p => p.id === 'trainer_write' && p.status === 'active')) {
+        const recovery = node('div', '', 'jz-controls'); recovery.dataset.walWrite = 'true'; wal.append(recovery);
+        const postRecovery = body => ctx.api('/api/trainer/write/recover', {method: 'POST',
+          headers: {'Content-Type': 'application/json', 'X-Jizai-Arm': armToken}, body: JSON.stringify(body)});
+        const renderPreview = result => {
+          previewRows.replaceChildren();
+          for (const item of result.results) row(previewRows, [item.wal_id, item.path, item.eligible, item.status, item.reason]);
+        };
+        button(recovery, '预览恢复', () => run(async () => {
+          const selected = walTarget.value;
+          const result = await postRecovery({target: selected, dry_run: true});
+          if (disposed || walTarget.value !== selected) return;
+          previewTarget = selected; previewIds = result.results.map(item => item.wal_id); renderPreview(result);
+        }));
+        button(recovery, '布防恢复 60s', () => run(async () => {
+          const selected = walTarget.value;
+          const result = await ctx.api('/api/trainer/write/arm', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({target: selected})});
+          if (disposed || walTarget.value !== selected) return;
+          armToken = result.arm_token; armedTarget = selected; expires = Date.now() + result.expires_in * 1000;
+          note.textContent = '当前槽位已布防恢复 60s；请先预览再执行';
+        }));
+        button(recovery, '执行恢复', () => run(async () => {
+          const selected = walTarget.value;
+          if (!armToken || armedTarget !== selected || Date.now() >= expires || previewTarget !== selected || !previewIds.length) throw new Error('请先对当前槽位预览并布防');
+          if (!window.confirm('确认按预览恢复当前槽位原值？')) return;
+          const result = await postRecovery({target: selected, wal_ids: previewIds, dry_run: false});
+          if (disposed || walTarget.value !== selected) return;
+          renderPreview(result); previewTarget = ''; await loadWal();
+        }));
+      }
+      offWalTarget = ctx.target.onChange(selected => {
+        armToken = ''; previewTarget = ''; walTarget.value = selected; run(loadWal);
+      });
+      walTarget.onchange = () => { armToken = ''; previewTarget = ''; run(loadWal); };
+      run(loadWal);
+    }
     run(check); run(loadRecords); run(loadReceipts); run(loadSkills); run(loadOverview);
-    return () => { disposed = true; controller.abort(); host.replaceChildren(); };
+    return () => { disposed = true; offWalTarget?.(); controller.abort(); host.replaceChildren(); };
   }});
 
   ctx.registerPopout('audit-tail', {title: 'Audit Tail', mount(ctx, host) {

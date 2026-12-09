@@ -52,6 +52,7 @@ export function activate(ctx) {
   const readOnly = ctx.manifest?.auth_role === 'read_only' || ctx.manifest?.read_only;
   const writeEnabled = ctx.manifest?.plugins?.some(p => p.id === 'trainer_write' && p.status === 'active')
     && !readOnly;
+  const walEnabled = ctx.manifest?.plugins?.some(p => p.id === 'wal' && p.status === 'active');
   if (writeEnabled) ctx.registerTopbarWidget('trainer-panic', {mount(ctx, host) {
     const panic = button(host, 'PANIC', async () => {
       try { await post(ctx, 'write/panic', {}); }
@@ -65,6 +66,7 @@ export function activate(ctx) {
     const error = node('p', '', 'jz-danger'); error.setAttribute('role', 'alert'); host.append(error);
     let disposed = false, paused = false, writesEnabled = writeEnabled, armToken = '', armTarget = '', armUntil = 0;
     let activeRules = [];
+    let walPreviewTarget = '', walPreviewIds = [];
     const run = async task => {
       if (disposed) return;
       error.textContent = '';
@@ -116,7 +118,9 @@ export function activate(ctx) {
       const seconds = Math.max(0, Math.ceil((armUntil - Date.now()) / 1000));
       const armed = writesEnabled && armToken && seconds && armTarget === slot.value;
       armStatus.textContent = armed ? `已布防 ${seconds}s · ${armTarget}` : '未布防';
-      host.querySelectorAll('[data-armed]').forEach(el => { el.disabled = !armed; });
+      host.querySelectorAll('[data-armed]').forEach(el => {
+        el.disabled = !armed || (el.dataset.walPreview === 'true' && walPreviewTarget !== slot.value);
+      });
     };
     const writeCall = (action, body) => ctx.api('/api/trainer/write/' + action, {
       method: 'POST', headers: {'Content-Type': 'application/json', 'X-Jizai-Arm': armToken}, body: JSON.stringify(body)
@@ -124,6 +128,7 @@ export function activate(ctx) {
     const historyAction = async (action, sid) => {
       await writeCall(action, {target: sid});
       if (watchSelect.value) renderTick(await post(ctx, 'watches/poll', {watch_id: watchId()}));
+      await refreshWal(sid);
     };
     const addWriteControls = (row, change, sid) => {
       if (!writesEnabled || sid !== slot.value) return row;
@@ -151,6 +156,7 @@ export function activate(ctx) {
               } else {
                 const result = await writeCall('mutate', {...body, expected_rev: preview.rev});
                 valueCell.textContent = display(result.after);
+                await refreshWal(sid);
               }
             } finally { input.disabled = false; }
           });
@@ -198,6 +204,51 @@ export function activate(ctx) {
         updateArm();
       }
     };
+    const walInfo = node('section', '', 'jz-card jz-stack'), walNotice = node('p'), walResult = node('div'), historyRows = node('div');
+    const recoveryRows = walEnabled ? table(walResult, ['路径', '原值', '写入值', '来源', '状态', '可恢复', '拒绝原因']) : null;
+    const renderRecovery = result => {
+      recoveryRows.replaceChildren(...result.results.map(item => {
+        const line = node('tr');
+        for (const value of [item.path, display(item.before), display(item.after), item.source, item.status, item.eligible ? '是' : '否', item.reason]) line.append(node('td', value));
+        return line;
+      }));
+    };
+    if (walEnabled) {
+      walInfo.append(node('h2', 'WAL · 未恢复写入'), walNotice, walResult, node('h3', '撤销栈来源'), historyRows);
+      host.append(walInfo);
+      button(walInfo, '查看 WAL 记录 / 刷新来源', () => run(() => refreshWal(slot.value)));
+      if (writeEnabled) {
+        const preview = button(walInfo, '恢复预览', () => run(async () => {
+          const sid = target(), result = await writeCall('recover', {target: sid, dry_run: true});
+          if (disposed || slot.value !== sid) return;
+          walPreviewTarget = sid; walPreviewIds = result.results.map(item => item.wal_id); renderRecovery(result); updateArm();
+        }));
+        preview.dataset.write = 'true';
+        const recover = button(walInfo, '执行恢复', () => run(async () => {
+          if (walPreviewTarget !== target() || !walPreviewIds.length) throw new Error('请先预览当前槽位的待恢复记录');
+          if (!window.confirm('确认恢复当前槽位可安全回滚的原值？')) return;
+          const sid = target(), result = await writeCall('recover', {target: sid, wal_ids: walPreviewIds, dry_run: false});
+          if (disposed || slot.value !== sid) return;
+          renderRecovery(result); walPreviewTarget = ''; updateArm(); await refreshWal(sid);
+        }));
+        recover.dataset.write = 'true'; recover.dataset.armed = 'true'; recover.dataset.walPreview = 'true'; recover.disabled = true;
+      }
+    }
+    const refreshWal = async selected => {
+      if (!walEnabled) return;
+      const query = new URLSearchParams({pending_only: '1', limit: '20'});
+      if (selected) query.set('target', selected);
+      const result = await ctx.api('/api/trainer/wal?' + query);
+      if (disposed || selected !== slot.value) return;
+      walNotice.textContent = `发现 ${result.pending_count} 条未恢复写入${result.window_full ? '（最近 1000 条窗口）' : ''}`;
+      if (selected && ctx.manifest.plugins.some(p => p.id === 'trainer_write' && p.status === 'active')) {
+        const history = await ctx.api('/api/trainer/write/history?' + new URLSearchParams({target: selected}));
+        if (disposed || selected !== slot.value) return;
+        historyRows.replaceChildren(...history.undo.map(item => {
+          const line = node('p', item.path + ' '); line.append(node('span', item.source === 'freeze' ? 'freeze' : 'mutate', 'jz-badge')); return line;
+        }));
+      }
+    };
     const refreshWatches = async (selected = watchSelect.value) => {
       const data = await ctx.api('/api/trainer/watches');
       if (!disposed) fillWatches(watchSelect, data.watches, selected);
@@ -212,6 +263,7 @@ export function activate(ctx) {
         const result = await ctx.api('/api/trainer/write/rules?' + new URLSearchParams({target: selected}));
         if (!disposed && slot.value === selected) activeRules = result.rules;
       }
+      await refreshWal(selected);
     };
     const refreshProcesses = async () => {
       const data = await ctx.api('/api/trainer/processes?' + new URLSearchParams({q: query.value, limit: '50'}));
@@ -307,14 +359,15 @@ export function activate(ctx) {
       if (!disposed) raw.textContent = JSON.stringify(data, null, 2);
     }));
     const offTarget = ctx.target.onChange(value => {
-      armToken = ''; activeRules = []; updateArm();
+      armToken = ''; activeRules = []; walPreviewTarget = ''; updateArm();
       if (!disposed) run(() => refreshSlots(value));
     });
     const offStream = ctx.subscribeSSE('trainer', (event, type) => {
       if (disposed) return;
       if (type === 'error' || event.kind === 'watch_error') error.textContent = event.error;
       if (event.kind === 'watch_tick') renderTick(event);
-      if (event.kind === 'panic') { armToken = ''; activeRules = []; updateArm(); }
+      if (event.kind === 'panic') { armToken = ''; activeRules = []; walPreviewTarget = ''; updateArm(); }
+      if (event.kind === 'wal_recovered') run(() => refreshWal(slot.value));
       if (event.kind === 'watch_closed') {
         if (event.watch_id === watchSelect.value) { watchSelect.value = ''; watchRows.replaceChildren(); }
         run(() => refreshWatches());
