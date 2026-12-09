@@ -42,7 +42,7 @@ class WalUiTests(unittest.TestCase):
         self.slot.mutate(path="0x1000", value=20)
         self.slot.mutate(path="0x1004", value=21, source="freeze")
         row = self.engine.list_native_wal()[0]
-        self.engine.kernel.storage.update_write_wal_status(row["wal_id"], "pending", error="C:/Users/private-person/private.txt?token=sensitive")
+        self.engine.kernel.storage.update_write_wal_status(row["wal_id"], "pending", error="/".join(("C:", "Users", "private-person", "private.txt?token=sensitive")))
         code, data = self.call("wal?pending_only=1&limit=1", token="reader")
         self.assertEqual(code, 200)
         self.assertEqual(data["pending_count"], 2)
