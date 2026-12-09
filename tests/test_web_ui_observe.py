@@ -38,6 +38,7 @@ class ObserveUiTests(unittest.TestCase):
         platform.start()
         self.addCleanup(platform.stop)
         self.ui = JizaiWebWorkbench(self.engine, token="observe-test")
+        self.ui.unregister_plugin("observe")
         register_observe_plugin(self.ui)
         self.ui.start()
         self.addCleanup(self.ui.stop)
