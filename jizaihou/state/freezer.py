@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from collections import deque
 from dataclasses import dataclass, field
 import threading
 import time
@@ -59,6 +60,7 @@ class FreezeRule:
     last_error: str | None = None
     _next_run_mono: float = field(default=0.0, repr=False)
     _instance_id: str = field(default_factory=lambda: uuid.uuid4().hex, repr=False)
+    _revisions: deque = field(default_factory=lambda: deque(maxlen=128), repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         is_fixed = self.value is not _UNSET
@@ -148,6 +150,8 @@ class StateFreezerEngine:
             ok = not isinstance(result, Mapping) or bool(result.get("ok", True))
             if not ok:
                 error = "mutation_failed"
+            if ok and rule_type == "freeze" and isinstance(result, Mapping):
+                rule._revisions.append(result.get("rev"))
             return result
         except Exception as exc:
             error = type(exc).__name__
@@ -161,11 +165,6 @@ class StateFreezerEngine:
                         "rule_id": rule.rule_id, "rule_type": rule_type,
                         "path": kwargs.get("path", ""), "ok": ok, "error": error,
                     })
-                    if ok and rule_type == "freeze" and isinstance(result, Mapping):
-                        cb("state_freezer_revision", {
-                            "slot_id": getattr(self._slot, "slot_id", ""), "rev": result.get("rev"),
-                            "rule_instance_id": rule._instance_id,
-                        })
                 except Exception:
                     pass  # 审计接收端故障不得终止守护线程。
 
