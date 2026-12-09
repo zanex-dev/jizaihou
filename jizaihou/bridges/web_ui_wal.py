@@ -92,7 +92,9 @@ def register_wal_plugin(workbench):
                 with engine._provider_lock, slot._lock:
                     if engine.state_slots.get(sid) is not slot:
                         raise HttpJsonError(409, "not_armed")
+                    before = slot.rev
                     result = apply(sid, ids, False)
+                    workbench._trainer_local_revisions.extend((sid, slot, rev) for rev in range(before + 1, slot.rev + 1))
             engine.audit_ledger.append("native_wal_recovered", dict(target=sid,
                 recovered_count=result["recovered_count"], rejected_count=result["rejected_count"]))
             workbench.publish_event("trainer", dict(kind="wal_recovered",

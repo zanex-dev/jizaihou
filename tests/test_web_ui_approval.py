@@ -54,6 +54,24 @@ class ApprovalTests(unittest.TestCase):
         self.assertIsNotNone(self.engine.get_signal_rule("r"))
         self.assertEqual(self.call(route + "reject", {"candidate_id": cid, "reason": ""}, arm=self.arm())[0], 400)
 
+    def test_promoted_reason_is_sanitized_in_the_original_audit_event(self):
+        cid = self.stage()
+        route = "/api/approval/candidates/"
+        self.assertEqual(self.call(route + "validate", {"candidate_id": cid})[0], 200)
+        reason = "approved admin reader /private/example/file " + "x" * 400
+        code, result = self.call(route + "promote", {"candidate_id": cid, "reason": reason}, arm=self.arm())
+        self.assertEqual(code, 200, result)
+        hub = self.engine.kernel.storage
+        with hub._lock:
+            rows = hub._conn.execute("SELECT payload_json FROM audit_events WHERE event_type='candidate_promoted'").fetchall()
+        self.assertEqual(len(rows), 1)
+        payload = json.loads(rows[0][0])
+        self.assertEqual(payload["reason"], result["reason"])
+        self.assertLessEqual(len(payload["reason"]), 500)
+        for secret in ("admin", "reader", "/private/example/file"):
+            self.assertNotIn(secret, payload["reason"])
+        self.assertTrue(self.engine.verify_audit()["ok"])
+
     def test_rules_readonly_binding_and_unknown_breaker(self):
         rule = self.rule.to_dict()
         self.assertEqual(self.call("/api/approval/rules", {"rule": rule}, reader=True), (403, {"error": "readonly_token"}))

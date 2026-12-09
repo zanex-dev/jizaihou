@@ -58,11 +58,13 @@ class FreezeRule:
     last_applied_at: float | None = None
     last_error: str | None = None
     _next_run_mono: float = field(default=0.0, repr=False)
+    _instance_id: str = field(default_factory=lambda: uuid.uuid4().hex, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         is_fixed = self.value is not _UNSET
         return {
             "rule_id": self.rule_id,
+            "instance_id": self._instance_id,
             "path": self.path,
             "mode": "fixed" if is_fixed else "clamp",
             "has_value": is_fixed,
@@ -141,6 +143,7 @@ class StateFreezerEngine:
 
     def _mutate(self, rule: Any, rule_type: str, **kwargs: Any) -> Any:
         ok, error = False, None
+        result = None
         try:
             result = self._slot.mutate(**kwargs)
             ok = not isinstance(result, Mapping) or bool(result.get("ok", True))
@@ -157,6 +160,8 @@ class StateFreezerEngine:
                     cb("state_freezer_mutate", {
                         "slot_id": getattr(self._slot, "slot_id", ""),
                         "rule_id": rule.rule_id, "rule_type": rule_type,
+                        "rule_instance_id": rule._instance_id if rule_type == "freeze" else None,
+                        "rev": result.get("rev") if isinstance(result, Mapping) else None,
                         "path": kwargs.get("path", ""), "ok": ok, "error": error,
                     })
                 except Exception:

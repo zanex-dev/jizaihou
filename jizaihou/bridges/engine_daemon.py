@@ -424,7 +424,16 @@ class DaemonEngineClient:
 
     def web_request(self, request):
         from jizaihou.bridges.web_ui import read_json_body, send_json
-        body = json.dumps(read_json_body(request)) if request.command not in {"GET", "HEAD"} else ""
+        body = ""
+        if request.command not in {"GET", "HEAD"}:
+            payload = read_json_body(request)
+            if (urlsplit(request.path).path in {"/api/approval/candidates/promote", "/api/approval/candidates/reject"}
+                    and isinstance(payload.get("reason"), str)):
+                from jizaihou.signal.sanitizer import SignalSanitizer
+                ui = request.server.workbench
+                sanitizer = SignalSanitizer(extra_secrets=tuple(t for t in (ui.token, ui.read_only_token, self.token) if t))
+                payload["reason"] = sanitizer.sanitize_text(payload["reason"])
+            body = json.dumps(payload)
         result = self._call("web_request", client_id=self._web_id, command=request.command,
                             path=request.path, body=body, role=request.token_role,
                             arm=request.headers.get("X-Jizai-Arm", ""))

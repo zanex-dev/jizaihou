@@ -521,6 +521,9 @@ class _Handler(BaseHTTPRequestHandler):
         ui = self.server.workbench
         try:
             path = urlsplit(self.path).path
+            if path == "/favicon.ico" and self.command in {"GET", "HEAD"}:
+                self._send(204, b"")
+                return
             if path == "/health" and self.command in {"GET", "HEAD"}:
                 self._send(200, dict(ok=True, service="jizai-workbench", version=__version__))
                 return

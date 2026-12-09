@@ -170,7 +170,7 @@ class CandidateStagingGate:
                 raise ValueError("candidate CAS conflict")
             return self._audit("candidate_validated", updated)
 
-    def promote_candidate(self, candidate_id, *, expected_revision=None, validation_id=None):
+    def promote_candidate(self, candidate_id, *, expected_revision=None, validation_id=None, reason=""):
         with self._hub.transaction(mode="IMMEDIATE") as conn:
             candidate = self._hub.get_candidate(candidate_id)
             if candidate is None or candidate["status"] != "validated":
@@ -209,7 +209,8 @@ class CandidateStagingGate:
                 self._hub.save_signal_rule(rule)
             conn.execute("UPDATE automation_candidates SET activated_object_id=? WHERE candidate_id=?",
                          (object_id, candidate_id))
-            return self._audit("candidate_promoted", self._hub.get_candidate(candidate_id), activated_object_id=object_id)
+            return self._audit("candidate_promoted", self._hub.get_candidate(candidate_id),
+                               activated_object_id=object_id, reason=reason)
 
     def reject_candidate(self, candidate_id, *, reason="", expected_revision=None):
         with self._hub.transaction(mode="IMMEDIATE"):
