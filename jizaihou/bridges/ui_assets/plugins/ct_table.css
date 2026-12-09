@@ -1,0 +1,6 @@
+.jz-ct table { width: 100%; border-collapse: collapse; background: var(--surface); }
+.jz-ct td, .jz-ct th { padding: 8px; border-bottom: 1px solid var(--grid); text-align: left; overflow-wrap: anywhere; }
+.jz-ct summary { padding: 8px; color: var(--accent); cursor: pointer; }
+.jz-ct td input:not([type="checkbox"]) { max-width: 12em; }
+.jz-ct details { margin-bottom: 12px; overflow-x: auto; }
+.jz-ct label { display: inline-flex; flex-direction: column; gap: 4px; margin: 4px; }
