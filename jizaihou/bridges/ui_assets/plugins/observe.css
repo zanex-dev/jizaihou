@@ -14,4 +14,7 @@
 .observe-node.observe-changed { color: var(--observe-warning); }
 .observe-node > summary { cursor: pointer; }
 .observe-history { max-height: 35vh; overflow: auto; font-family: var(--font-mono); overflow-wrap: anywhere; }
+.observe-actions { padding: 8px; border: 1px solid var(--grid); }
+.observe-actions label, .observe > .jz-card label { display: inline-flex; flex-direction: column; gap: 4px; margin: 6px; }
+.observe pre { max-height: 24em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 800px) { .observe-split { grid-template-columns: 1fr; } }

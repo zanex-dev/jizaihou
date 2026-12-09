@@ -56,6 +56,41 @@ export function activate(ctx) {
       }
     };
     button(skills, '刷新技能状态', refresh);
+    for (const kind of ['macro', 'skill', 'candidates']) {
+      const compile = section({macro: '从 Intent 编宏', skill: '从 Receipt 编技能', candidates: '直接暂存候选项'}[kind], true);
+      const result = node('pre');
+      let collect;
+      if (kind === 'candidates') {
+        const type = field(compile, '候选类型', '', 'select');
+        type.append(...['policy_patch', 'skill'].map(v => new Option(v, v))); type.value = 'policy_patch';
+        const payload = field(compile, '候选 payload（JSON）', '{"patch_id":"patch","rule_id":"rule","action":"disable"}', 'textarea');
+        const candidateTarget = field(compile, '目标 ID（可空）', ctx.target.get());
+        collect = () => ({kind: type.value, payload: JSON.parse(payload.value), target_id: candidateTarget.value});
+      } else {
+        const compileName = field(compile, '名称'), compileDomain = field(compile, '域', 'uia'), trigger = field(compile, '触发模式');
+        const entries = field(compile, kind === 'macro' ? 'Intents（JSON 数组）' : 'Receipts（JSON 数组，使用已存回执 ID）', '[]', 'textarea');
+        const schema = field(compile, 'input_schema（JSON 对象）', '{}', 'textarea');
+        const override = kind === 'skill' ? field(compile, 'steps_override（JSON 数组或 null）', 'null', 'textarea') : null;
+        const staged = field(compile, 'stage_candidate：隔离至审批台'); staged.type = 'checkbox'; staged.checked = true;
+        compile.append(node('p', '默认隔离暂存。取消 stage_candidate 将直接保存技能；执行仍受策略与权限约束。'));
+        collect = () => ({name: compileName.value, domain: compileDomain.value, trigger_pattern: trigger.value,
+          [kind === 'macro' ? 'intents' : 'receipts']: JSON.parse(entries.value), input_schema: JSON.parse(schema.value),
+          stage_candidate: staged.checked, ...(override ? {steps_override: JSON.parse(override.value)} : {})});
+      }
+      const action = kind === 'candidates' ? 'candidates/stage' : kind + '/compile';
+      const compileConfirm = field(compile, '手输 ' + action + ' 确认');
+      confirmed(compile, '确认提交（skills 布防）', async () => {
+        const fact = await api('automation/' + action, {...collect(), confirm: compileConfirm.value}, 'skills');
+        if (disposed) return;
+        result.textContent = JSON.stringify(fact, null, 2); approval.disabled = !fact.candidate_id;
+      });
+      const approval = button(compile, '跳转 Approval 审批台', () => {
+        const entry = document.querySelector('button[data-panel="approval"]');
+        if (!entry) throw new Error('Approval 插件未启用');
+        entry.click();
+      }); approval.disabled = true;
+      compile.append(result);
+    }
     const ooda = section('受控 OODA 观察循环（展开操作）', true), signalSession = field(ooda, '信号会话 ID'), loop = field(ooda, '循环 ID', 'ui-loop');
     const interval = field(ooda, '间隔秒数 1–300', '1'), max = field(ooda, '最多步数 1–50', '10'), oodaResult = node('pre'); ooda.append(oodaResult);
     confirmed(ooda, '确认启动受控观察循环', async () => {
@@ -65,16 +100,55 @@ export function activate(ctx) {
     confirmed(ooda, '确认执行观察单步', async () => {
       const result = await api('automation/ooda/step', {session_id: signalSession.value}, 'ooda'); if (!disposed) oodaResult.textContent = JSON.stringify(result, null, 2);
     });
-    const act = section('单步受控试探（展开操作）', true), domain = field(act, '域 desktop / uia / visual / cdp', 'uia'), operation = field(act, '操作', 'invoke');
+    const act = section('单步受控试探（展开操作）', true), domain = field(act, '域', '', 'select'), operation = field(act, '操作', '', 'select');
+    const operations = {
+      desktop: ['click', 'type_text', 'key_press', 'hotkey', 'window_restore', 'window_focus'],
+      uia: ['invoke', 'set_value', 'snapshot'], visual: ['click', 'type_text', 'key_press', 'hotkey'],
+      cdp: ['evaluate_js', 'dispatch_click', 'insert_text', 'get_compact_ax_tree'],
+      trainer: ['state_table', 'state_inspect', 'state_mutate', 'state_undo', 'state_redo', 'state_commit'],
+      jrp: ['state_table', 'state_inspect', 'state_mutate', 'state_undo', 'state_redo', 'state_commit'],
+      com: ['com_get_property', 'com_invoke', 'com_set_property']
+    };
+    domain.append(...Object.keys(operations).map(v => new Option(v, v))); domain.value = 'uia';
     const target = field(act, '已登记目标', ctx.target.get()), params = field(act, '参数（JSON 对象）', '{}', 'textarea'), tier = field(act, '最高层级 0–3', '3');
     const actReason = field(act, '执行原因（1–500 字）'), confirm = field(act, '手输 域:操作:目标 确认'), receipt = node('div'); actReason.maxLength = 500; act.append(receipt);
+    const assisted = node('div'), expectedLabel = node('p'); assisted.className = 'automation-params'; act.append(assisted, expectedLabel);
+    let paramFields = [];
+    const updateExpected = () => { confirm.value = ''; expectedLabel.textContent = `确认内容：${domain.value}:${operation.value}:${target.value}`; };
+    const updateParams = () => {
+      assisted.replaceChildren();
+      const spec = {
+        click: ['x:number', 'y:number', 'anchor_id'], dispatch_click: ['x:number', 'y:number'],
+        type_text: ['text'], insert_text: ['text'], key_press: ['key'], hotkey: ['keys:json'],
+        invoke: ['node_id', 'query'], set_value: ['node_id', 'query', 'value'], snapshot: ['query'],
+        evaluate_js: ['expression'], state_table: [], state_inspect: ['path'], state_mutate: ['path', 'value:json'],
+        com_get_property: ['prog_id', 'property'], com_set_property: ['prog_id', 'property', 'value:json'], com_invoke: ['prog_id', 'method', 'args:json']
+      }[operation.value] || [];
+      paramFields = spec.map(item => { const [key, type = 'text'] = item.split(':'); return {key, type, input: field(assisted, key + (type === 'json' ? '（JSON）' : ''))}; });
+      updateExpected();
+    };
+    const updateOperations = () => { operation.replaceChildren(...operations[domain.value].map(v => new Option(v, v))); operation.value = operations[domain.value][0]; updateParams(); };
+    domain.onchange = updateOperations; operation.onchange = updateParams; target.oninput = () => { clear(); updateExpected(); };
+    button(act, '应用常用参数至高级 JSON', () => {
+      const value = JSON.parse(params.value);
+      if (!value || Array.isArray(value) || typeof value !== 'object') throw new Error('参数必须是 JSON 对象');
+      for (const item of paramFields) if (item.input.value !== '') {
+        const parsed = item.type === 'json' ? JSON.parse(item.input.value) : item.type === 'number' ? Number(item.input.value) : item.input.value;
+        if (item.type === 'number' && !Number.isFinite(parsed)) throw new Error('坐标必须是有限数值');
+        value[item.key] = parsed;
+      }
+      params.value = JSON.stringify(value, null, 2);
+    });
+    button(act, '填入当前确认内容', () => { confirm.value = `${domain.value}:${operation.value}:${target.value}`; });
+    button(act, '选择当前目标布防作用域', () => { clear(); scope.value = 'act:' + target.value; });
+    updateOperations();
     confirmed(act, '确认执行一次动作试探', async () => {
       const expected = `${domain.value}:${operation.value}:${target.value}`;
       if (confirm.value !== expected) throw new Error('确认字符串必须精确匹配：' + expected);
       const result = await api('automation/act', {domain: domain.value, operation: operation.value, target: target.value, params: JSON.parse(params.value), max_tier: Number(tier.value), reason: actReason.value, confirm: confirm.value}, 'act:' + target.value);
       if (!disposed) receipt.replaceChildren(ctx.kit.tree('ActionReceipt', result.receipt));
     });
-    const offTarget = ctx.target.onChange(() => { clear(); target.value = ctx.target.get(); });
+    const offTarget = ctx.target.onChange(() => { clear(); target.value = ctx.target.get(); updateExpected(); });
     run(refresh);
     return () => { disposed = true; clear(); clearInterval(timer); offTarget(); controller.abort(); host.classList.remove('jz-automation'); host.replaceChildren(); };
   }});

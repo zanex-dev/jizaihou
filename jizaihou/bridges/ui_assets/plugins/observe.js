@@ -36,7 +36,7 @@ const keyFor = (item, path) => `${path.split('/').slice(0, -1).join('/')}/${item
 const labelFor = item => [item.role ?? item.ControlType ?? '—', item.name ?? item.Name ?? '',
   item.automation_id ?? item.AutomationId ?? '—', JSON.stringify(item.rect ?? item.BoundingRectangle ?? [])].join(' · ');
 
-function renderTree(host, fact, {query = '', hitsOnly = false, changes = new Map(), onlyChanges = false} = {}) {
+function renderTree(host, fact, {query = '', hitsOnly = false, changes = new Map(), onlyChanges = false, actions = null} = {}) {
   host.replaceChildren();
   if (!fact.ok) { host.append(node('p', fact.error || '暂无快照', 'jz-danger')); return; }
   if (fact.truncated) host.append(node('p', '结构已截断：节点数量或上游采集达到上限。', 'jz-muted'));
@@ -49,6 +49,7 @@ function renderTree(host, fact, {query = '', hitsOnly = false, changes = new Map
     const changed = changes.has(key) || children.some(child => child.changed);
     const details = node('details', '', 'observe-node ' + (changes.get(key) || ''));
     details.append(node('summary', label));
+    if (actions) { const row = actions(item); if (row) details.append(row); }
     for (const child of children) if (child.el) details.append(child.el);
     details.open = hitsOnly ? Boolean(q && hit) : true;
     return {el: (q && !hit) || (onlyChanges && !changed) ? null : details, hit, changed};
@@ -97,7 +98,62 @@ export function activate(ctx) {
     split.append(list, inspector);
     host.append(controls, error, focus, split, extra);
     let closed = false, busy = false, cdpBusy = false, selected = null, current = null, version = 0;
-    const draw = () => { if (current) renderTree(tree, current, {query: query.value, hitsOnly: hitsOnly.checked}); };
+    const admin = ctx.manifest?.auth_role === 'admin' && !ctx.manifest.read_only;
+    let armToken = '', armScope = '', expires = 0;
+    const actionResult = node('pre'), armStatus = node('p', '未布防');
+    const armed = scope => admin && armToken && armScope === scope && Date.now() < expires;
+    const draw = () => { if (current) renderTree(tree, current, {query: query.value, hitsOnly: hitsOnly.checked, actions: nodeActions}); };
+    const clearArm = () => { armToken = ''; armScope = ''; expires = 0; armStatus.textContent = '未布防'; draw(); };
+    const run = async fn => { try { error.textContent = ''; await fn(); } catch (err) { if (!closed) error.textContent = err.message; } };
+    const write = async (action, body) => {
+      if (!armed(action)) throw new Error('请先布防对应操作（60 秒内单次有效）');
+      const token = armToken; clearArm();
+      const result = await ctx.api('/api/observe/' + action, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Jizai-Arm': token}, body: JSON.stringify(body)});
+      if (!closed) actionResult.textContent = JSON.stringify(result, null, 2);
+    };
+    function nodeActions(item) {
+      if (!armed('uia-act') || item.is_password || !(item.node_id || item.name)) return null;
+      const row = node('details', '', 'observe-actions'); row.append(node('summary', 'Invoke / Set Value'));
+      const operation = node('select'); operation.setAttribute('aria-label', 'UIA 操作');
+      for (const value of ['invoke', 'set_value']) { const option = node('option', value); option.value = value; operation.append(option); }
+      operation.value = 'invoke'; row.append(operation);
+      const value = field(row, 'Value（Set Value）'), confirm = field(row, '手输 uia:操作:HWND 确认');
+      button(row, '填入 UIA 确认内容', () => { confirm.value = `uia:${operation.value}:${selected}`; });
+      operation.onchange = () => { confirm.value = ''; };
+      button(row, '执行 UIA 单步', () => run(() => {
+        const expected = `uia:${operation.value}:${selected}`;
+        if (confirm.value !== expected) throw new Error('确认内容必须为：' + expected);
+        return write('uia-act', {hwnd: selected, operation: operation.value, ...(item.node_id ? {node_id: item.node_id} : {query: item.name}),
+          ...(operation.value === 'set_value' ? {value: value.value} : {}), confirm: confirm.value});
+      }));
+      return row;
+    }
+    if (admin) {
+      const arming = node('section', '', 'jz-card'); arming.append(node('h2', '观察面板操作布防'), armStatus);
+      for (const scope of ['uia-act', 'com-probe']) button(arming, scope + ' 布防 60 秒', () => run(async () => {
+        clearArm();
+        const result = await ctx.api('/api/observe/arm', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({scope_key: scope})});
+        if (closed) return;
+        armToken = result.arm_token; armScope = scope; expires = Date.now() + result.expires_in * 1000;
+        armStatus.textContent = scope + ' 已布防（单次）'; auto.checked = false; draw();
+      }));
+      button(arming, '撤防', () => run(async () => { clearArm(); await ctx.api('/api/observe/arm', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({scope_key: 'disarm'})}); }));
+      const com = node('section', '', 'jz-card'); com.append(node('h2', 'COM 对象探测（COM Probe）'), node('p', 'get / describe / inspect 读取指定属性；invoke / set 执行动作。对象仍受 COM 白名单约束。'));
+      const prog = field(com, 'ProgID', 'text', 'Excel.Application'), member = field(com, 'Member', 'text', 'Version'), action = node('select');
+      action.setAttribute('aria-label', 'COM 动作');
+      for (const verb of ['get', 'describe', 'inspect', 'invoke', 'set']) { const option = node('option', verb); option.value = verb; action.append(option); }
+      action.value = 'get'; com.append(action);
+      const args = field(com, 'Args（JSON 数组）', 'text', '[]'), value = field(com, 'Value（JSON）', 'text', 'null');
+      const confirm = field(com, '手输 com:动作:ProgID:Member 确认');
+      const reset = () => { confirm.value = ''; }; action.onchange = reset; prog.oninput = reset; member.oninput = reset;
+      button(com, '填入 COM 确认内容', () => { confirm.value = `com:${action.value}:${prog.value}:${member.value}`; });
+      button(com, '执行 COM 探测', () => run(() => {
+        const expected = `com:${action.value}:${prog.value}:${member.value}`;
+        if (confirm.value !== expected) throw new Error('确认内容必须为：' + expected);
+        return write('com-probe', {prog_id: prog.value, member: member.value, action: action.value, args: JSON.parse(args.value), value: JSON.parse(value.value), confirm: confirm.value});
+      }));
+      host.append(arming, com, actionResult);
+    }
     async function inspect() {
       if (closed || document.hidden || selected === null) return;
       const request = ++version, hwnd = selected, q = query.value;
@@ -126,6 +182,7 @@ export function activate(ctx) {
           const hung = item.hung || item.is_hung || item.responsive === false || item.is_responsive === false || item.advisory?.hung;
           const state = hung ? 'hung' : item.is_foreground ? 'foreground' : 'normal';
           const entry = button(list, '', () => {
+            clearArm();
             selected = item.hwnd;
             current = null;
             title.textContent = `${item.title} · HWND ${selected}`;
@@ -169,9 +226,9 @@ export function activate(ctx) {
     search.oninput = refresh; visible.onchange = refresh;
     query.maxLength = search.maxLength = 200;
     query.oninput = draw; hitsOnly.onchange = draw;
-    const timer = setInterval(() => { if (auto.checked) refresh(); }, 3000);
+    const timer = setInterval(() => { if (armToken && Date.now() >= expires) clearArm(); if (auto.checked) refresh(); }, 3000);
     refresh();
-    return () => { closed = true; version++; clearInterval(timer); };
+    return () => { closed = true; version++; clearInterval(timer); armToken = ''; armScope = ''; expires = 0; };
   }});
 
   ctx.registerPopout('window-inspector', {title: 'Window Inspector', mount(ctx, host) {

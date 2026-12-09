@@ -3,6 +3,7 @@ import hmac
 from contextlib import nullcontext
 import math
 from pathlib import Path
+import re
 import secrets
 import threading
 import time
@@ -11,7 +12,8 @@ from urllib.parse import urlsplit
 from jizaihou.bridges.web_ui import HttpJsonError, _redact, read_json_body, send_json
 from jizaihou.bridges.web_ui_audit import _redact as redact_audit
 from jizaihou.compiler.ooda_loop import OodaController
-from jizaihou.core.contracts import ActionIntent, CHANNEL_TIER_ORDER
+from jizaihou.compiler.weaver import validate_trigger_pattern
+from jizaihou.core.contracts import ActionIntent, ActionReceipt, CompiledJizaishiki, PolicyPatch, CHANNEL_TIER_ORDER
 from jizaihou.security.taint_gate import CapabilityScope
 
 
@@ -37,6 +39,18 @@ def register_automation_plugin(workbench, *, ooda_factory=None):
     def integer(value, low, high):
         if type(value) is not int or not low <= value <= high: raise HttpJsonError(400, "invalid_integer")
         return value
+
+    def validate_steps(value, domain):
+        if not isinstance(value, list) or not 1 <= len(value) <= 100: raise HttpJsonError(400, "invalid_steps")
+        result = []
+        for item in value:
+            if not isinstance(item, dict) or item.keys() - ActionIntent.__dataclass_fields__.keys():
+                raise HttpJsonError(400, "invalid_step")
+            for key in ("domain", "operation", "target", "intent_id"):
+                if key in item: text(item[key], 500, empty=key == "target")
+            intent = ActionIntent.from_dict(dict(intent_id="compile", domain=domain) | item)
+            result.append(dict(domain=intent.domain, operation=intent.operation, target=intent.target, params=intent.params))
+        return result
 
     def bindings(target):
         return tuple(getattr(target, key) for key in ("hwnd", "pid", "slot_id", "endpoint", "ws_url"))
@@ -98,8 +112,60 @@ def register_automation_plugin(workbench, *, ooda_factory=None):
                 with storage.transaction() as conn: blocked = blocked or stored_blocked(skill.skill_id, conn)
                 result.append(dict(skill_id=skill.skill_id, blocked_unknown=blocked))
             return dict(skills=result)
-        group = "act:" + text(body.get("target")) if action == "act" else action.split("/")[0]
+        group = "act:" + text(body.get("target")) if action == "act" else (
+            "skills" if action in ("skill/compile", "macro/compile", "candidates/stage") else action.split("/")[0])
         authorize(request, group)
+        if action in ("skill/compile", "macro/compile", "candidates/stage"):
+            if body.get("confirm") != action: raise HttpJsonError(400, "confirmation_required")
+            if action == "candidates/stage":
+                kind, payload = body.get("kind"), body.get("payload")
+                if not isinstance(kind, str) or kind not in ("policy_patch", "skill") or not isinstance(payload, dict):
+                    raise HttpJsonError(400, "invalid_candidate")
+                contract = PolicyPatch if kind == "policy_patch" else CompiledJizaishiki
+                if payload.keys() - contract.__dataclass_fields__.keys(): raise HttpJsonError(400, "invalid_payload")
+                candidate_payload = contract.from_dict(payload)
+                if kind == "skill":
+                    validate_steps(payload.get("steps"), text(candidate_payload.domain))
+                    validate_trigger_pattern(text(candidate_payload.trigger_pattern, 500))
+                options = {key: text(body[key], 128, empty=True) for key in ("target_id", "source_kind", "source_id") if key in body}
+                candidate = engine.stage_candidate(kind, candidate_payload, **options)
+                result = dict(candidate_id=candidate["candidate_id"], status=candidate["status"], next_panel="approval")
+            else:
+                if engine.compiler is None: raise HttpJsonError(503, "compiler_unavailable")
+                name, domain, pattern = (text(body.get(key), 500 if key == "trigger_pattern" else 128)
+                                         for key in ("name", "domain", "trigger_pattern"))
+                validate_trigger_pattern(pattern)
+                schema, staged = body.get("input_schema"), body.get("stage_candidate", True)
+                if schema is not None and not isinstance(schema, dict): raise HttpJsonError(400, "invalid_schema")
+                if type(staged) is not bool: raise HttpJsonError(400, "invalid_boolean")
+                if action == "macro/compile":
+                    skill = engine.compile_action_macro(name, domain, pattern, validate_steps(body.get("intents"), domain),
+                                                        schema, stage_candidate=staged)
+                else:
+                    raw, receipts = body.get("receipts"), []
+                    if not isinstance(raw, list) or len(raw) > 100: raise HttpJsonError(400, "invalid_receipts")
+                    for item in raw:
+                        if not isinstance(item, dict) or item.keys() - ActionReceipt.__dataclass_fields__.keys():
+                            raise HttpJsonError(400, "invalid_receipt")
+                        text(item.get("intent_id"))
+                        elapsed = item.get("elapsed_ms", 0)
+                        if type(elapsed) not in (int, float) or not 0 <= elapsed <= 3_600_000 or not math.isfinite(elapsed):
+                            raise HttpJsonError(400, "invalid_elapsed_ms")
+                        receipts.append(ActionReceipt.from_dict(item))
+                    override = body.get("steps_override")
+                    if override is not None: override = validate_steps(override, domain)
+                    if not receipts and not override: raise HttpJsonError(400, "empty_trace")
+                    skill = engine.compile_skill(name, domain, pattern, receipts, schema, steps_override=override, stage_candidate=staged)
+                cid = None
+                if staged:
+                    with storage.transaction() as conn:
+                        row = conn.execute("SELECT candidate_id FROM automation_candidates WHERE kind='skill' AND json_extract(payload_json, '$.skill_id')=? ORDER BY created_at DESC LIMIT 1", (skill.skill_id,)).fetchone()
+                    if row is None: raise HttpJsonError(503, "candidate_not_staged")
+                    cid = row["candidate_id"]
+                result = dict(skill_id=skill.skill_id, candidate_id=cid, status="pending_review" if staged else "compiled",
+                              next_panel="approval" if staged else "automation")
+            engine.audit_ledger.append("automation_" + action.replace("/", "_"), result)
+            return result
         if action == "demo/record-click":
             button = body.get("button", "left")
             if not isinstance(button, str) or button not in ("left", "right", "middle"): raise HttpJsonError(400, "invalid_button")
@@ -153,11 +219,23 @@ def register_automation_plugin(workbench, *, ooda_factory=None):
         if body.get("confirm") != f"{domain}:{operation}:{target}": raise HttpJsonError(400, "confirmation_required")
         if domain not in ("desktop", "uia", "visual", "cdp", "trainer", "jrp", "com"): raise HttpJsonError(400, "invalid_domain")
         if operation not in ("click", "type_text", "key_press", "hotkey", "window_restore", "window_focus", "invoke", "set_value",
-                             "evaluate_js", "dispatch_click", "insert_text", "get", "set", "describe", "snapshot", "get_compact_ax_tree"):
+                             "evaluate_js", "dispatch_click", "insert_text", "get", "set", "describe", "snapshot", "get_compact_ax_tree",
+                             "state_table", "state_inspect", "state_mutate", "state_undo", "state_redo", "state_commit",
+                             "com_invoke", "com_get_property", "com_set_property"):
             raise HttpJsonError(400, "single_step_required")
         params = body.get("params", {})
         if not isinstance(params, dict): raise HttpJsonError(400, "invalid_params")
         params = dict(params)
+        if "expect" in params: raise HttpJsonError(400, "single_step_required")
+        if operation.startswith("com_"):
+            prog_id = text(params.get("prog_id", target))
+            member = text(params.get("method" if operation == "com_invoke" else "property"))
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+", prog_id) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", member):
+                raise HttpJsonError(400, "invalid_com_identifier")
+            args, timeout = params.get("args", []), params.get("timeout", 15)
+            if not isinstance(args, list) or len(args) > 16: raise HttpJsonError(400, "invalid_args")
+            if type(timeout) not in (int, float) or not 0.1 <= timeout <= 15: raise HttpJsonError(400, "invalid_timeout")
+            if operation == "com_set_property" and "value" not in params: raise HttpJsonError(400, "value_required")
         handle = engine.get_target(target)
         if handle is None: raise HttpJsonError(404, "target_not_found")
         for key in ("hwnd", "pid", "slot_id", "endpoint", "ws_url"):
@@ -178,6 +256,9 @@ def register_automation_plugin(workbench, *, ooda_factory=None):
         return dict(receipt=result)
 
     allowed = {"arm": {"scope_key"}, "skills/status": set(),
+               "skill/compile": {"name", "domain", "trigger_pattern", "receipts", "input_schema", "steps_override", "stage_candidate", "confirm"},
+               "macro/compile": {"name", "domain", "trigger_pattern", "intents", "input_schema", "stage_candidate", "confirm"},
+               "candidates/stage": {"kind", "payload", "target_id", "source_kind", "source_id", "confirm"},
                "demo/record-click": {"session_id", "hwnd", "x", "y", "button", "label"},
                "demo/compile": {"session_id", "name", "domain", "trigger_pattern", "prefer_uia_invoke", "stage_candidate"},
                "skills/toggle": {"skill_id", "enabled", "reason"}, "ooda/start": {"loop_id", "session_id", "interval_sec", "max_steps", "allow_patch_persist"},

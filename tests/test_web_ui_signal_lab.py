@@ -178,3 +178,94 @@ class SignalLabTests(unittest.TestCase):
         self.assertIn("var(--", css)
         for word in ("read_only", "signal-lab/audit", "signal-lab/bench", "signal-lab/record", "jobs/cancel", "AbortController"):
             self.assertIn(word, js)
+
+    def test_extract_is_stateless_readonly_and_bounded(self):
+        code, result = self.call("extract", dict(text="task=42 finished", template="task=<*> finished"), reader=True)
+        self.assertEqual(code, 200, result); self.assertTrue(result["matched"])
+        self.assertEqual(result["named"], {"task": "42"})
+        self.assertEqual(result["positional"], ["42"])
+        for fields in ({"text": None}, {"text": "x" * 8193}, {"template": "x" * 4097}, {"template": []}):
+            self.assertEqual(self.call("extract", dict(text="x", template="<*>") | fields)[0], 400)
+
+    def test_collect_validation_precedes_worker_and_reader_forbidden(self):
+        base = dict(tier="b", confirm="collect-b", datasets=["Windows"])
+        self.assertEqual(self.call("collect", base, reader=True)[0], 403)
+        for fields in ({"confirm": ""}, {"tier": []}, {"download": "false"}, {"fast": 1}, {"download": True},
+                       {"corpus_dir": "../escape"}, {"source_dir": "../escape"}, {"corpus_dir": "safe:stream"},
+                       {"corpus_dir": "%2e%2e/escape"}, {"timeout_sec": 10**400},
+                       {"datasets": ["../bad"]}, {"datasets": ["Windows", "Windows"]}, {"ingest_specs": [{"out_dir": "../escape"}]}):
+            self.assertEqual(self.call("collect", base | fields)[0], 400, fields)
+        self.collector.collect_tier_b.assert_not_called()
+
+    def test_collect_all_tiers_jobs_dispatch_and_audit(self):
+        from jizaihou.signal.collector import SignalCorpusCollector
+        with patch.object(SignalCorpusCollector, "collect_tier_c", return_value=[]) as c, \
+             patch.object(SignalCorpusCollector, "collect_tier_b", return_value=[]) as b, \
+             patch.object(SignalCorpusCollector, "collect_tier_a_commands", return_value={"collected": [], "skipped": []}) as a:
+            for tier in ("a", "b", "c"):
+                body = dict(tier=tier, corpus_dir="collected", fast=True, confirm="collect-" + tier)
+                if tier == "b": body.update(datasets=["Windows"], download=True, confirm_download=True)
+                code, result = self.call("collect", body)
+                self.assertEqual(code, 202, result)
+                job = self.wait_job(result["job_id"])
+                self.assertEqual(job["status"], "completed", job)
+                self.assertEqual(job["kind"], "collect-" + tier)
+            self.assertEqual(a.call_count, 1); self.assertEqual(b.call_count, 1); self.assertEqual(c.call_count, 1)
+            self.assertTrue(b.call_args.kwargs["download"])
+        self.assertTrue(self.engine.verify_audit()["ok"])
+
+    def test_collect_cancel_and_nested_source_link_rejected(self):
+        from jizaihou.signal.collector import SignalCorpusCollector
+        entered = threading.Event()
+        def collect(instance, *args, **kwargs):
+            entered.set()
+            # Per-job recorder factory receives the same cancellation Event.
+            instance.recorder.cancel.wait(2)
+            raise CancelledError()
+        self.factory.side_effect = lambda cancel: Mock(cancel=cancel)
+        with patch.object(SignalCorpusCollector, "collect_tier_c", collect):
+            code, result = self.call("collect", dict(tier="c", confirm="collect-c"))
+            self.assertEqual(code, 202); self.assertTrue(entered.wait(1))
+            self.assertEqual(self.call("collect", dict(tier="c", confirm="collect-c"))[0], 409)
+            self.assertEqual(self.call("collect", dict(tier="c", confirm="collect-c", corpus_dir="signal_lab_corpus/nested"))[0], 409)
+            self.assertEqual(self.call("jobs/cancel", dict(job_id=result["job_id"]))[0], 200)
+            self.assertEqual(self.wait_job(result["job_id"])["status"], "cancelled")
+        with patch.object(Path, "is_junction", lambda p: p == self.home / "source/Windows"):
+            self.assertEqual(self.call("collect", dict(tier="b", source_dir="source", datasets=["Windows"], confirm="collect-b"))[0], 400)
+
+    def test_collect_actual_local_loghub_and_explicit_ingest_with_mock_recorder(self):
+        source = self.home / "source"; source.mkdir()
+        (source / "Windows_2k.log").write_text("task 42 done\n", encoding="utf-8")
+        (source / "Windows_2k.log_structured.csv").write_text("LineId,EventId,EventTemplate\n1,E1,task <*> done\n", encoding="utf-8")
+        with patch("jizaihou.signal.collector.urlopen", side_effect=AssertionError("network forbidden")):
+            code, result = self.call("collect", dict(tier="b", confirm="collect-b", source_dir="source", datasets=["Windows"]))
+            self.assertEqual(code, 202, result)
+            job = self.wait_job(result["job_id"])
+            self.assertEqual((job["status"], job["completed"]), ("completed", 1), job)
+            self.assertTrue((self.home / "signal_lab_corpus/tier_b/loghub_Windows.json").is_file())
+        (self.home / "fixture.log").write_text("done\n", encoding="utf-8")
+        spec = self.meta | dict(log_path="fixture.log", max_lines=10, long_lived=False); spec.pop("tier")
+        code, result = self.call("collect", dict(tier="a", confirm="collect-a", ingest_specs=[spec]))
+        self.assertEqual(code, 202, result); job = self.wait_job(result["job_id"])
+        self.assertEqual((job["status"], job["completed"]), ("completed", 1), job)
+        kwargs = self.recorder.ingest_log_file.call_args.kwargs
+        self.assertEqual(kwargs["log_path"], self.home / "fixture.log"); self.assertNotIn("out_dir", kwargs)
+        self.assertEqual(self.call("collect", dict(tier="a", confirm="collect-a", ingest_specs=[spec]))[0], 202)
+        jobs = self.call("jobs")[1]["jobs"]
+        failed = self.wait_job(jobs[0]["job_id"])
+        self.assertEqual(failed["status"], "failed"); self.assertEqual(failed["error"], "FileExistsError")
+
+    def test_collect_write_boundary_revalidates_junction_and_stop_joins(self):
+        from jizaihou.signal.collector import SignalCorpusCollector
+        entered, release = threading.Event(), threading.Event()
+        def collect(instance, path, **kwargs):
+            entered.set(); self.assertTrue(release.wait(2))
+            instance._save(self.bundle, path, "A")
+        with patch.object(SignalCorpusCollector, "collect_tier_c", collect):
+            code, result = self.call("collect", dict(tier="c", confirm="collect-c"))
+            self.assertEqual(code, 202); self.assertTrue(entered.wait(1))
+            with patch.object(Path, "is_junction", lambda p: p == self.home / "signal_lab_corpus"):
+                release.set(); job = self.wait_job(result["job_id"])
+                self.assertEqual((job["status"], job["error"]), ("failed", "HttpJsonError"))
+        self.assertFalse((self.home / "signal_lab_corpus/tier_a/fixture.json").exists())
+        self.ui.stop(); self.assertFalse(any(t.name.startswith("signal-lab") for t in threading.enumerate()))
