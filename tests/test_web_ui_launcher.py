@@ -23,7 +23,8 @@ class LauncherTests(unittest.TestCase):
         self.session = MagicMock(); self.session.ws_url = "ws://127.0.0.1:9222/devtools/page/1"
         self.slot = CdpVirtualStateSlot("cdp", self.session)
         self.engine.state_slots["cdp"] = self.slot; self.engine.cdp_sessions["cdp"] = self.session
-        self.ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")
+        with patch("jizaihou.bridges.web_ui._BUILTIN_UI_PLUGINS", ()):
+            self.ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")
         with patch.object(self.ui, "plugins_disabled", False):
             if not hasattr(self.ui, "_trainer_write_authorize"): register_trainer_write_plugin(self.ui)
             register_launcher_plugin(self.ui)

@@ -404,9 +404,9 @@ CSP 严格保持原值：
 default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'
 ```
 
-脚本/样式必须为外部同源资源。插件使用 DOM 节点构造与 CSS Token，不使用 eval、innerHTML、内联样式/脚本或 data/blob 图片来源豁免。工作台没有视觉锚点/ROI 图片面板。
+脚本/样式必须为外部同源资源。插件使用 DOM 节点构造与 CSS Token，不使用 eval、innerHTML、内联样式/脚本或 data/blob 图片来源豁免。Vision 以 canvas `putImageData` 渲染有界内存 RGBA，详见 §8.7。
 
-Python 注册入口：`register_api_route(method, path, handler, plugin_name=..., read_only=False)` 仅接受精确静态 `/api/...` 路径，参数走 query/body；保留核心路由与重复键被拒绝。另有 `register_ui_plugin(id, title=..., module_url=..., order=..., icon=..., popouts=..., plugin_name=...)`、`register_theme(...)`、`register_stop_hook(...)`、`has_subscribers(topic)`、`publish_event(topic, payload)`。manifest 插件记录含 `id/title/kind/plugin_name/status` 及适用的 `module_url/order/icon/popouts/css_url/presets`，状态为 `active`、`skipped`、`failed`。外部插件使用 `manifest.json` 与同源 `/ext/<id>/...` 资源，详见 [docs/WEB_UI_PLUGINS.md](docs/WEB_UI_PLUGINS.md)。
+Python 注册入口：`register_api_route(method, path, handler, plugin_name=..., read_only=False)` 仅接受精确静态 `/api/...` 路径，参数走 query/body；保留核心路由与重复键被拒绝。另有 `register_ui_plugin(id, title=..., module_url=..., order=..., icon=..., popouts=..., plugin_name=...)`、`register_theme(...)`、`register_stop_hook(...)`、`has_subscribers(topic)`、`publish_event(topic, payload)`。manifest 插件记录含 `id/title/kind/plugin_name/status` 及适用的 `module_url/order/icon/popouts/css_url/presets`，状态为 `active`、`skipped`、`failed`。外部插件使用 `jizai-ui-plugin.json` 与同源 `/ext/<id>/...` 资源，详见 [docs/WEB_UI_PLUGINS.md](docs/WEB_UI_PLUGINS.md)。
 
 默认前端职责如下（顶栏控件与能力记录不会新增导航面板）：
 
@@ -420,11 +420,18 @@ Python 注册入口：`register_api_route(method, path, handler, plugin_name=...
 | `trainer_trace` | 面板 / 37 | — |
 | `audit` | 面板 / 40 | `audit-tail` |
 | `approval` | 面板 / 45 | — |
+| `ct_table` | 面板 / 32 | — |
+| `launcher` | 面板 / 28 | — |
+| `vision` | 面板 / 27 | — |
+| `analyzer` | 面板 / 38 | — |
+| `signal_lab` | 面板 / 22 | — |
+| `runs` | 面板 / 15 | — |
+| `automation` | 面板 / 47 | — |
 | `daemon` | 顶栏控件 / 5 | — |
 | `evidence` | 顶栏控件 / 80 | — |
 | `trainer_write`, `wal` | 仅能力记录 | — |
 
-`JIZAIHOU_DISABLE_PLUGINS=1` 仅保留总览及内置 `bare-default`/`mystes-pack` 主题，不加载 11 个可选 UI 插件或其路由。`JIZAIHOU_DISABLED_PLUGINS` 按 owner/ID 不区分大小写精确禁用。`JizaiEngine(load_plugins=False)` 只控制引擎 entry points，不能替代 UI 环境开关。
+18 条可选 `_BUILTIN_UI_PLUGINS` 提供 14 个导航面板、2 个顶栏控件和 2 项能力，加上 overview 共 15 个导航面板。`JIZAIHOU_DISABLE_PLUGINS=1` 仅保留总览及内置 `bare-default`/`mystes-pack` 主题，不导入可选 UI 插件或注册其路由。`JIZAIHOU_DISABLED_PLUGINS` 按 owner/ID 不区分大小写精确禁用；CT 的 owner/ID 为 `ct_table`，HTTP 前缀为 `/api/ct/`。`JizaiEngine(load_plugins=False)` 只控制引擎 entry points，不能替代 UI 环境开关。
 
 ## 8. 工作台 HTTP API
 
@@ -547,7 +554,65 @@ Scan Lab 要求原生槽（否则 400 `unsupported_slot`），真实请求参数
 
 插件通用错误包括 400 非法/未知字段、403 权限/策略/路径/反作弊拒绝、404 槽/监视/文件/候选不存在、409 冲突/忙、429 容量/频率超限、503 插件已停止。`watch_busy/watch_limit/trainer_stopped`、`trainer_write_stopped`、`path_forbidden`、`invalid_scan`、`invalid_trace_request`、`invalid_approval` 按各路由保留其状态码与 error。
 
+### 8.7 Wave 4：CT、Launcher、Vision、Analyzer、Signal Lab、Runs 与 Automation
+
+以下路由继承 §7 的鉴权及 Host/Origin 门禁。**R** 允许只读令牌；**A** 要求管理员；**T** 另要求原有目标绑定、60 秒有效的 trainer `X-Jizai-Arm`；**S** 要求独立的 automation 作用域令牌，60 秒内仅供一次匹配操作使用。未知 body 字段被拒绝。只读保护目标状态，本地审计、分析会话和明确请求的导出仍可持久化。
+
+| 精确方法 / 路径 | 请求 | 响应 / 权限 |
+| --- | --- | --- |
+| `GET /api/ct/tables` | `limit=1..200?` | `tables, limit`；R |
+| `GET /api/ct/table` | `app_name` | `table`，含 entries/groups；R |
+| `POST /api/ct/tables` | `app_name, entries<=500?, groups<=500?, version>=1?` | SQLite 保存结果；A，无需布防 |
+| `DELETE /api/ct/tables` | body 或 query 的 `app_name` | `deleted, app_name`；A |
+| `POST /api/ct/bind` | `app_name, target` | `entries`，含 resolved/value/status；R |
+| `POST /api/ct/apply-entry` | `target, action=mutate\|freeze\|unfreeze, path?, value?, value_type?, interval_ms?, rule_id?, dry_run?, expected_rev?` | 原 trainer 响应；A+T，保留 WAL/审计/冻结限制 |
+| `GET /api/launcher/cdp/targets` | `ports<=16?, timeout=0.1..1?` | 本地 `targets`，含 title/ws_url；R，省略带凭据 query |
+| `POST /api/launcher/cdp/mount` | `slot_id, ws_url, app_name?, root_expr?` | `slot_id, target`；A，已有槽/目标返回 409 |
+| `POST /api/launcher/cdp/eval` | `target, expression<=4096, confirm=slot_id` | `result` 或有界截断预览；A+T |
+| `GET /api/launcher/python/processes` | — | 本端托管 `processes`；R |
+| `POST /api/launcher/python/start` | `script or module, args<=32?, app_name?, cwd?, root_expr?, wait_timeout=1..15?, confirm=launch` | `launch_id, pid, slot_id, access_mode=inspect_only`；A，最多 4 项 |
+| `POST /api/launcher/python/stop` | `launch_id` | `stopped, launch_id`；A，仅本端托管进程 |
+| `POST /api/launcher/trace/distill` | `target, call_path, name?, app_name?, category?, effect?, summary?` | CT 蒸馏结果；A+T |
+| `GET /api/vision/anchors` | — | 仅锚点元数据；R |
+| `POST /api/vision/frame` | `hwnd>0, max_dim=240..960?` | `orig_width, orig_height, width, height, scale_x, scale_y, frame_sha256, encoding=rgba_b64, rgba_base64`；R |
+| `POST /api/vision/roi-text` | `hwnd, roi=[x,y,w,h]?, lang<=64?` | `hwnd, roi, text, numbers, first_number`；R，仅内存 OCR |
+| `POST /api/vision/locate` | `hwnd, anchor_id, roi?` | `found, score, threshold, x, y, top_left, size, scale`；R，不发送输入 |
+| `POST /api/vision/anchors/register` | `hwnd, anchor_id, roi, threshold=0.5..1?, offset=[dx,dy]?` | `anchor`；A，显式裁剪最多 512×512 |
+| `POST /api/analyzer/scan` | `repo_root, app_name?, max_files=1..150?, save_to_ct:bool?, force_rescan:bool?` | `app_name, saved, cached, summary, entries<=200`；R，保存需 A |
+| `POST /api/analyzer/dig` | `repo_root, goal<=500, top_k=1..10?, max_files=1..150?` | 排序 `slices`，片段最多 4096 字节；R |
+| `GET /api/analyzer/adapters` | — | `adapters, files<=100`；R |
+| `POST /api/analyzer/adapters/emit` | `kind, app_name, port=0..65535?` | `filename, kind, preview<=120 lines, integration`；A，已有文件返回 409 |
+| `POST /api/signal-lab/audit` | `corpus_dir?` | `ok, schema_valid, clean_room_valid, episode_count, total_bytes, total_lines, errors<=200`；R |
+| `POST /api/signal-lab/bench` | `corpus_dir?, settle_tolerance_ms=50..2000?, budget_ms=200..10000?` | `report, episodes<=200`；R，单飞，忙时 409 |
+| `POST /api/signal-lab/ingest` | 样本元数据 + `log_path, max_lines=1..2000?, long_lived:bool?` | `episode`；A，工作区内 UTF-8 明文日志 |
+| `POST /api/signal-lab/record` | 样本元数据 + `argv[1..16], confirm=record, timeout_sec=1..30?, sample_interval_ms=50..1000?` | 202 `job_id, status`；A，最多 2 个活跃作业 |
+| `GET /api/signal-lab/jobs` | `job_id?` | `jobs` 或 `job`，含 status/elapsed/result/error；R，保留最多 32 项 |
+| `POST /api/signal-lab/jobs/cancel` | `job_id` | `job`；A，取消并回收本端录制 |
+| `GET /api/runs/list` | `limit=1..200?` | 脱敏 `runs, limit`；R |
+| `GET /api/runs/detail` | `run_id` | `run, handoffs`；R，log_tail <=8192 字节、signal_sketch <=512 字节 |
+| `POST /api/runs/respond` | `run_id, decision_id, expected_revision>=1, answer<=2000` | applied/already_applied 响应；A，旧版本返回 409 |
+| `POST /api/runs/start-demo` | `confirm=start_demo, cwd?, run_id?` | 201 `run_id, state`；A，最多 2 个活跃托管 demo |
+| `POST /api/runs/cancel` | `run_id` | `run_id, state`；A，非本端运行返回 409 |
+| `POST /api/automation/arm` | `scope_key=demo\|skills\|ooda\|act:<target>\|disarm` | `arm_token, scope_key, expires_in=60` 或 `armed=false`；A |
+| `GET /api/automation/skills/status` | — | `skills`，含 blocked_unknown；R |
+| `POST /api/automation/demo/record-click` | `session_id, hwnd, x, y, button?, label?` | `sample`；A+S(demo) |
+| `POST /api/automation/demo/compile` | `session_id, name, domain?, trigger_pattern, prefer_uia_invoke:bool?, stage_candidate?` | `candidate_id, skill_id, name, status=pending_review, next_panel=approval`；A+S(demo)，始终隔离 |
+| `POST /api/automation/skills/toggle` | `skill_id, enabled:bool, reason<=500` | `skill_id, enabled, reason`；A+S(skills)，保留未知结果永久阻断 |
+| `POST /api/automation/ooda/start` | `loop_id, session_id, interval_sec=1..300?, max_steps=1..50?, allow_patch_persist=false?` | 本端观察循环；A+S(ooda) |
+| `POST /api/automation/ooda/step` | `session_id, allow_patch_persist=false?` | OODA 单步结果；A+S(ooda) |
+| `POST /api/automation/act` | `domain, operation, target, params?, max_tier=0..3?, reason, confirm=domain:operation:target` | `receipt`；A+S(act:target)，策略拒绝 403 携带回执 |
+
+CT 条目为 `entry_id, path, alias?, group?, value_type?`，拒绝重复 ID/分组及非法路径/类型。apply 委派原 trainer 路由，保留授权、WAL 与所有权检查。Launcher 仅接受回环 `ws://`，脚本/cwd 限于引擎 home，不覆盖已有目标；求值前核查会话/槽身份。停机钩子仅终止本端托管进程。
+
+Vision 的 base64 只是 JSON 传输编码，不构造 data URL。前端解码有界 RGBA 为 `ImageData`，使用 `putImageData`，不需要图片 URL、CSP 扩展或内联样式。完整帧只驻内存，切换目标/卸载即清空；帧及 RGBA 内容不入磁盘、审计或证据包。帧审计只含尺寸、HWND 和 12 字符哈希。仅显式登记的 <=512×512 锚点裁剪持久化。OCR 必须走内存后端；使用临时图片的 WinRT 后端返回 503 `ocr_requires_memory_backend`。`JIZAIHOU_DISABLE_VISION=1` 令全部视觉 handler 返回 404，只读角色也适用。
+
+Analyzer 拒绝系统/隐私目录、穿越及符号链接/junction 树。适配器写入 `home/exports/adapters`，不覆盖文件，保持既有许可边界。Signal Lab 路径限定在引擎 home 内且禁止链接/穿越；样本元数据为 `episode_id, tier=A|B|C, track, software, log_format, expected_phase?`，输出限于 `signal_lab_corpus`。作业有界且可取消，停机等待本端线程和进程回收。bench 使用 `BaselineStubDetector`，结果描述该检测器。
+
+Runs 读取不恢复其他 owner 的快照；demo cwd 必须是引擎 home 的空子目录。响应走版本 CAS，取消/停机仅影响本端 runner。Automation 与 trainer 令牌互不替代：作用域错误 403，缺失/过期 409。act 令牌绑定目标身份及 HWND/PID/slot/endpoint/ws_url，拒绝参数越权和宏匹配。OODA 为 Tier 0 只读、单飞、最多 50 步/60 秒并受 advisor 预算约束，永不持久化 patch。未知结果在运行态和持久历史中均永久阻断。所有动作仍经过引擎策略和 live guard。
+
 ## 9. 前端上下文、主题与 SSE
+
+侧栏采用原生可折叠分组：核心观测（`overview`、`signal`、`signal_lab`、`observe`），修改与逆向（`trainer`、`ct_table`、`scan_lab`、`trainer_trace`、`analyzer`），视觉与运行（`runs`、`vision`、`launcher`），审计与自动化（`audit`、`approval`、`automation`）。组内保留面板 order，外部面板进入独立扩展组；命令面板切换会展开目标组并更新唯一的 `aria-current=page` 按钮。390px 下导航变为工作区上方的双列区块，宽表局部滚动。只读角色还隐藏 Analyzer 已禁用的保存/导出控件和 CT 冻结输入。
 
 `ctx` 提供 `api`、`subscribeSSE`、`target`、`theme`、`openPopout`、`registerPanel`、`registerPopout`、`registerTheme`、`registerTopbarWidget`、`registerCommand`、`kit`、`manifest`。`registerCommand(id,{title,group,hotkey?,run,when?,confirm?})` 原子校验并返回 disposer；重复快捷键告警且保留首个注册者，插件激活失败时回滚命令/快捷键槽。
 
@@ -574,4 +639,4 @@ API token 由 URL fragment 进入 sessionStorage，立即通过 history.replaceS
 
 ## 10. 验证基线
 
-抛光后测试总数为 845。分别设置 `JIZAIHOU_DISABLE_PLUGINS=0`、`=1` 运行 `python -B -W error::ResourceWarning -m unittest discover -s tests -v`，另执行 `python -B -m jizaihou.cli signal audit`（ok/schema_valid/clean_room_valid 全 true）。单测注入模拟后端，绝不发送真实主机鼠键。T01 的 11 条布防写入黑盒契约保持有效。浏览器验证覆盖八面板、四个既有预设、quiet/减少动效、挂载卸载计时器、严格 CSP、只读角色、favicon 及同页 SSE 停服恢复。
+Wave 4 装配分别设置 `JIZAIHOU_DISABLE_PLUGINS=0`、`=1` 运行 `python -B -W error::ResourceWarning -m unittest discover -s tests -v`，另执行 `python -B -m jizaihou.cli signal audit`（ok/schema_valid/clean_room_valid 全 true）。当前测试总数记录在 `AGENTS.md`。单测注入模拟后端，绝不发送真实主机鼠键或截取主机窗口。T01 的 11 条布防写入黑盒契约保持有效。浏览器验证覆盖 15 面板 × 四套既有预设 × 1440/390px 共 120 组，以及 quiet/减少动效、挂载卸载计时器、严格 CSP、只读角色、favicon 和同页 SSE 停服恢复。

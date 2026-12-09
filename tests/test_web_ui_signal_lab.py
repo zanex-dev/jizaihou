@@ -23,7 +23,8 @@ class SignalLabTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True); self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
         self.engine = JizaiEngine(home=self.home, load_plugins=False, drivers=[]); self.addCleanup(self.engine.close)
-        self.ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")
+        with patch("jizaihou.bridges.web_ui._BUILTIN_UI_PLUGINS", ()):
+            self.ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")
         self.collector = Mock()
         self.collector.audit_corpus.return_value = dict(ok=True, schema_valid=True, clean_room_valid=True, episode_count=1, line_count=3, total_bytes=50, schema_errors=[], clean_room_findings=[])
         self.runner = Mock(); self.runner.run.return_value = dict(elapsed_ms=1, within_budget=True)

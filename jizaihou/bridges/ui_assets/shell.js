@@ -227,8 +227,9 @@ async function showView(id, isPopout = false) {
   $('main').replaceChildren(container);
   $('view-title').textContent = spec.title;
   document.title = `${spec.title} · 自在法`;
-  for (const button of $('panels').children) {
+  for (const button of $('panels').querySelectorAll('button[data-panel]')) {
     button.setAttribute('aria-current', button.dataset.panel === id ? 'page' : 'false');
+    if (button.dataset.panel === id) button.closest('details').open = true;
   }
   const cleanup = await spec.mount(ctx, container);
   if (!closed && $('main').firstElementChild === container) viewCleanup = cleanup;
@@ -237,6 +238,7 @@ async function showView(id, isPopout = false) {
 
 async function boot() {
   manifest = await api('/api/ui/manifest');
+  document.documentElement.dataset.readOnly = String(manifest.read_only || manifest.auth_role === 'read_only');
   registerTopbarWidget('token-role', {mount(ctx, host) {
     const badge = document.createElement('strong'); badge.className = 'jz-badge';
     badge.textContent = ctx.manifest.auth_role === 'read_only' || ctx.manifest.read_only ? 'READ-ONLY' : 'ADMIN';
@@ -266,14 +268,35 @@ async function boot() {
   const targets = await api('/api/targets');
   registerBuiltinCommands(targets.targets);
   options($('target'), [['', '未选择目标'], ...targets.targets.map(t => [t.target_id, t.app_name || t.target_id])], currentTarget);
-  for (const [id, spec] of [...panels].sort((a, b) => (a[1].order ?? 100) - (b[1].order ?? 100))) {
-    const button = document.createElement('button');
-    button.textContent = spec.icon?.length === 1 ? spec.icon : spec.title.slice(0, 1);
-    button.title = spec.title;
-    button.setAttribute('aria-label', spec.title);
-    button.dataset.panel = id;
-    button.onclick = () => showView(id).catch(report);
-    $('panels').append(button);
+  const groups = [
+    ['核心观测', ['overview', 'signal', 'signal_lab', 'observe']],
+    ['修改与逆向', ['trainer', 'ct_table', 'scan_lab', 'trainer_trace', 'analyzer']],
+    ['视觉与运行', ['runs', 'vision', 'launcher']],
+    ['审计与自动化', ['audit', 'approval', 'automation']],
+    ['扩展面板', []]
+  ];
+  const sortedPanels = [...panels].sort((a, b) => (a[1].order ?? 100) - (b[1].order ?? 100));
+  for (const [title, ids] of groups) {
+    const entries = sortedPanels.filter(([id]) => ids.includes(id) ||
+      (title === '扩展面板' && !groups.some(([, members]) => members.includes(id))));
+    if (!entries.length) continue;
+    const group = document.createElement('details'), summary = document.createElement('summary');
+    const items = document.createElement('div');
+    group.className = 'jz-nav-group'; group.open = true;
+    summary.textContent = title; items.className = 'jz-nav-items';
+    group.append(summary, items); $('panels').append(group);
+    for (const [id, spec] of entries) {
+      const button = document.createElement('button');
+      const icon = document.createElement('span'), label = document.createElement('span');
+      icon.className = 'jz-nav-icon'; icon.setAttribute('aria-hidden', 'true');
+      icon.textContent = spec.icon?.length === 1 ? spec.icon : spec.title.slice(0, 1);
+      label.textContent = spec.title; button.append(icon, label);
+      button.title = spec.title;
+      button.setAttribute('aria-label', spec.title);
+      button.dataset.panel = id;
+      button.onclick = () => showView(id).catch(report);
+      items.append(button);
+    }
   }
   for (const spec of widgets.values()) {
     const host = document.createElement('span');

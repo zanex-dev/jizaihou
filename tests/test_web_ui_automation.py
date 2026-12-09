@@ -24,7 +24,8 @@ class AutomationTests(unittest.TestCase):
         self.ooda.list_loops.return_value = []
         self.ooda.start_loop.return_value = dict(loop_id="ui-loop", status="running")
         self.ooda.step.return_value = dict(phase="streaming")
-        self.ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")
+        with patch("jizaihou.bridges.web_ui._BUILTIN_UI_PLUGINS", ()):
+            self.ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")
         with patch.object(self.ui, "plugins_disabled", False):
             register_automation_plugin(self.ui, ooda_factory=lambda engine: self.ooda)
         self.ui.start(); self.addCleanup(self.ui.stop)
@@ -170,7 +171,8 @@ class AutomationTests(unittest.TestCase):
     def test_native_ooda_controller_respects_step_budget_and_reaps(self):
         from jizaihou.compiler.ooda_loop import OodaController
         isolated = OodaController(self.engine)
-        ui = JizaiWebWorkbench(self.engine, token="admin")
+        with patch("jizaihou.bridges.web_ui._BUILTIN_UI_PLUGINS", ()):
+            ui = JizaiWebWorkbench(self.engine, token="admin")
         with patch.object(ui, "plugins_disabled", False): register_automation_plugin(ui, ooda_factory=lambda engine: isolated)
         self.addCleanup(ui.stop)
         release = threading.Event()

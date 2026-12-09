@@ -21,7 +21,8 @@ class AnalyzerTests(unittest.TestCase):
         (self.repo / "game.py").write_text("raise RuntimeError('source must never execute')\nhealth = 100\ndef heal(amount):\n    return amount + health\n", encoding="utf-8")
         self.engine = JizaiEngine(home=self.root / "home", load_plugins=False, drivers=[])
         self.addCleanup(self.engine.close)
-        self.ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")
+        with patch("jizaihou.bridges.web_ui._BUILTIN_UI_PLUGINS", ()):
+            self.ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")
         with patch.object(self.ui, "plugins_disabled", False): register_analyzer_plugin(self.ui)
         self.ui.start(); self.addCleanup(self.ui.stop)
 

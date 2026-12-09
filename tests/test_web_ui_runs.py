@@ -24,7 +24,8 @@ class RunsTests(unittest.TestCase):
         self.runner = Mock(); self.runner._jobs = {}; self.runner.bridge = self.bridge; self.runner._lock = threading.RLock()
         self.runner.start_demo.side_effect = lambda cwd, run_id: self.create(run_id)["run_id"]
         self.runner.cancel.side_effect = lambda rid: self.bridge.update(rid, state="cancelled")["state"]
-        self.ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")
+        with patch("jizaihou.bridges.web_ui._BUILTIN_UI_PLUGINS", ()):
+            self.ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")
         with patch.object(self.ui, "plugins_disabled", False):
             register_runs_plugin(self.ui, runner_factory=lambda bridge: self.runner)
         self.ui.start(); self.addCleanup(self.ui.stop)

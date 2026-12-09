@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import sys
 import time
 
@@ -31,7 +30,7 @@ def build_target_spec(scenario: str, perturbation: int, *, fast: bool = False) -
         "silent_stall_hang": SignalPhase.STALLED_DRIFT,
     }.get(scenario, SignalPhase.SETTLED_DONE)
     # Keep the short recording budget independent of top-level package imports.
-    argv = [sys.executable, "-u", str(Path(__file__).resolve()), scenario,
+    argv = [sys.executable, "-S", "-u", str(Path(__file__).resolve()), scenario,
             "--perturbation", str(perturbation)]
     if fast:
         argv.append("--fast")
@@ -47,12 +46,20 @@ def build_target_spec(scenario: str, perturbation: int, *, fast: bool = False) -
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="运行一个 Tier C 受控故障靶子")
-    parser.add_argument("scenario", choices=TIER_C_SCENARIOS)
-    parser.add_argument("--perturbation", type=int, choices=range(5), default=0)
-    parser.add_argument("--fast", action="store_true")
-    options = parser.parse_args(argv)
-    scenario, perturbation, fast = options.scenario, options.perturbation, options.fast
+    args = sys.argv[1:] if argv is None else list(argv)
+    if (len(args) in (3, 4) and args[0] in TIER_C_SCENARIOS
+            and args[1] == "--perturbation" and args[2] in ("0", "1", "2", "3", "4")
+            and (len(args) == 3 or args[3] == "--fast")):
+        scenario, perturbation, fast = args[0], int(args[2]), len(args) == 4
+    else:
+        import argparse
+
+        parser = argparse.ArgumentParser(description="运行一个 Tier C 受控故障靶子")
+        parser.add_argument("scenario", choices=TIER_C_SCENARIOS)
+        parser.add_argument("--perturbation", type=int, choices=range(5), default=0)
+        parser.add_argument("--fast", action="store_true")
+        options = parser.parse_args(args)
+        scenario, perturbation, fast = options.scenario, options.perturbation, options.fast
     delay = 0.002 if fast else 0.05
     if scenario == "burst_settle":
         for index in range(5 + perturbation):

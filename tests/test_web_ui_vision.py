@@ -32,7 +32,8 @@ class VisionTests(unittest.TestCase):
         self.ui = self.workbench(); self.ui.start(); self.addCleanup(self.ui.stop)
 
     def workbench(self):
-        ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")
+        with patch("jizaihou.bridges.web_ui._BUILTIN_UI_PLUGINS", ()):
+            ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")
         with patch.object(ui, "plugins_disabled", False): register_vision_plugin(ui)
         return ui
 

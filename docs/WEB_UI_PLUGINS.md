@@ -21,6 +21,9 @@
 `JIZAIHOU_DISABLE_PLUGINS=1|true|yes|on` 禁用可选插件；
 `JIZAIHOU_DISABLED_PLUGINS` 接受逗号、分号或空白分隔的名称，忽略大小写。
 核心 overview 和主题保留。禁用项记为 `skipped`，注册失败记为 `failed`。
+Wave 4 的 `_BUILTIN_UI_PLUGINS` 共 18 条：14 个可选导航面板、2 个顶栏控件、
+2 项能力；加上核心 overview，前端共 15 个导航面板。daemon/evidence 的后端
+manifest 记录虽使用 `kind=panel`，其 JS 实际只注册顶栏控件，不能据此多算导航。
 `unregister_plugin(name)` 移除路由、静态根、元数据与停机钩子；不会执行被移除的钩子。
 后台插件必须自行保证实例失活后退出，且同名重注册不会复活旧实例。
 
@@ -98,6 +101,40 @@ eval、新建动态函数、外域资源与 data URL。令牌不得写入日志�
 运行 `python -B -W error::ResourceWarning -m unittest ... -v`。
 
 ## 版本与集成
+
+Wave 4 内置导航按以下分组，组内遵循 `order`：
+
+| 组 | 面板 ID（order） |
+| --- | --- |
+| 核心观测 | `overview(0)`、`signal(20)`、`signal_lab(22)`、`observe(25)` |
+| 修改与逆向 | `trainer(30)`、`ct_table(32)`、`scan_lab(35)`、`trainer_trace(37)`、`analyzer(38)` |
+| 视觉与运行 | `runs(15)`、`vision(27)`、`launcher(28)` |
+| 审计与自动化 | `audit(40)`、`approval(45)`、`automation(47)` |
+
+分组使用原生 details/summary，命令面板切换自动展开当前组；外部插件仍按 order
+进入“扩展面板”组，不需要新增 manifest 字段。1440px 使用左侧栏，390px 使用上方
+双列导航。主题只引用既有 CSS Token，四套 preset 和 quiet 的存储键保持不变。
+
+| 新插件 owner / 注册函数 | HTTP 前缀 | 接入重点 |
+| --- | --- | --- |
+| `ct_table` / `register_ct_plugin` | `/api/ct/` | SQLite 表编辑；只读绑定；apply 委派原 trainer 布防/WAL/冻结所有权 |
+| `launcher` / `register_launcher_plugin` | `/api/launcher/` | 回环 CDP；home 内 inspect-only Python；本端进程回收 |
+| `vision` / `register_vision_plugin` | `/api/vision/` | 内存 RGBA + canvas；只有显式锚点裁剪可持久化 |
+| `analyzer` / `register_analyzer_plugin` | `/api/analyzer/` | 只读扫描/深挖；管理员保存 CT 和生成不覆盖适配器 |
+| `signal_lab` / `register_signal_lab_plugin` | `/api/signal-lab/` | 只读 audit/bench；管理员 ingest/record/cancel；2 个有界 worker |
+| `runs` / `register_runs_plugin` | `/api/runs/` | 只读卡片；版本 CAS 响应；只回收本端 demo |
+| `automation` / `register_automation_plugin` | `/api/automation/` | 单次作用域布防；候选隔离；永久 unknown 阻断；受控 OODA/单步动作 |
+
+以上函数位于 `jizaihou.bridges.web_ui_<name>`；CT 模块名为 `web_ui_ct`。
+禁用 owner 使用 `ct_table`，不是 HTTP 路径中的 `ct`。若 `trainer_write` 被禁用，
+CT apply、Launcher 求值/蒸馏返回 503 `trainer_write_unavailable`，不提供绕过路径。
+`JIZAIHOU_DISABLE_PLUGINS=1` 不导入任何可选插件，只保留 overview 和两套主题。
+
+Vision 的 `rgba_base64` 仅为 JSON 编码，前端解码为 `ImageData` 并 `putImageData`，
+禁止图片 URL、完整帧落盘或将帧写入审计/证据包。帧审计只含尺寸、HWND、短哈希；
+切换目标或离开面板清空内存。显式锚点 ROI 最多 512×512；OCR 禁用会写临时图像的
+WinRT 后端，须注入内存 OCR。只读角色隐藏写控件；后端鉴权仍为最终授权依据。
+全部 41 条新增路由及字段/限制/布防契约见双语协议 §8.7，前端分组见 §9。
 
 `/manifest.json` 的 `schema_version=1` 是外部前端描述符；
 `/api/ui/manifest` 的 `version` 是包版本。插件应探测 `api_routes`、active 插件与 popouts，

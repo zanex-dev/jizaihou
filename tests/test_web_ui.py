@@ -169,6 +169,52 @@ class WebUiTests(unittest.TestCase):
             self.assertEqual(self.request(bare, path)[0], 404)
             self.assertFalse(any(c.args[0] == "jizaihou.bridges.web_ui_" + name for c in load.call_args_list))
 
+    def test_wave4_assembly_manifest_routes_and_reader_gate(self):
+        from jizaihou.bridges.web_ui import _BUILTIN_UI_PLUGINS
+        ui = self.start(read_only_token="reader-secret")
+        manifest = json.loads(self.request(ui, "/api/ui/manifest")[2])
+        self.assertEqual(len(_BUILTIN_UI_PLUGINS), 18)
+        self.assertTrue(all(p["status"] == "active" for p in manifest["plugins"]))
+        panels = {p["id"] for p in manifest["plugins"] if p.get("kind") == "panel"} - {"daemon", "evidence"}
+        self.assertEqual(panels, {"overview", "signal", "observe", "trainer", "scan_lab",
+                                 "trainer_trace", "audit", "approval", "ct_table", "launcher",
+                                 "vision", "analyzer", "signal_lab", "runs", "automation"})
+        for plugin in manifest["plugins"]:
+            if plugin.get("module_url"):
+                self.assertEqual(self.request(ui, plugin["module_url"])[0], 200, plugin["id"])
+        reader = {"Authorization": "Bearer reader-secret"}
+        for path in ("/api/ct/tables", "/api/launcher/python/processes", "/api/vision/anchors",
+                     "/api/analyzer/adapters", "/api/signal-lab/jobs", "/api/runs/list",
+                     "/api/automation/skills/status"):
+            self.assertEqual(self.request(ui, path, headers=reader)[0], 200, path)
+        for path in ("/api/ct/apply-entry", "/api/launcher/python/start", "/api/vision/anchors/register",
+                     "/api/analyzer/adapters/emit", "/api/signal-lab/record", "/api/runs/start-demo",
+                     "/api/automation/arm"):
+            self.assertEqual(self.request(ui, path, "POST", headers=reader)[0], 403, path)
+            self.assertEqual(self.request(ui, path, "POST", auth=False)[0], 401, path)
+        ui.stop()
+        self.assertFalse(ui._stop_hooks)
+        self.assertFalse(ui._subscribers)
+
+    def test_wave4_bare_and_selective_disable_are_lazy(self):
+        from jizaihou.bridges.web_ui import _BUILTIN_UI_PLUGINS
+        wave4 = {"ct_table", "launcher", "vision", "analyzer", "signal_lab", "runs", "automation"}
+        for env in ({"JIZAIHOU_DISABLE_PLUGINS": "1"},
+                    {"JIZAIHOU_DISABLED_PLUGINS": "; ".join(name.upper() for name in wave4)}):
+            with patch.dict(os.environ, env), patch("importlib.import_module", wraps=__import__("importlib").import_module) as load:
+                ui = self.start()
+            records = ui.manifest()["plugins"]
+            modules = {module for name, module, _ in _BUILTIN_UI_PLUGINS if name in wave4}
+            self.assertFalse(modules.intersection(call.args[0] for call in load.call_args_list))
+            if "JIZAIHOU_DISABLE_PLUGINS" in env:
+                self.assertEqual({p["id"] for p in records}, {"overview", "bare-default", "mystes-pack"})
+            else:
+                self.assertEqual({p["id"] for p in records if p["status"] == "skipped"}, wave4)
+            for path in ("/api/ct/tables", "/api/launcher/python/processes", "/api/vision/anchors",
+                         "/api/analyzer/adapters", "/api/signal-lab/jobs", "/api/runs/list",
+                         "/api/automation/skills/status"):
+                self.assertEqual(self.request(ui, path)[0], 404, path)
+
     def test_hook_registration_atomic_unload_and_core_protection(self):
         def inject(*, workbench):
             workbench.register_api_route("GET", "/api/custom", lambda request: {"custom": True}, plugin_name="Extra")

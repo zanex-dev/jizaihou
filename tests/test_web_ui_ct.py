@@ -24,7 +24,8 @@ class CtTests(unittest.TestCase):
         self.slot = self.engine.register_state_slot("live", {"hp": 10})
         self.engine.register_state_slot("other", {"hp": 20})
         self.engine.router.set_drivers([Tier0RealityProtocolDriver(self.engine.state_slots)])
-        self.ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")
+        with patch("jizaihou.bridges.web_ui._BUILTIN_UI_PLUGINS", ()):
+            self.ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")
         # Explicit fixture registration also exercises a globally disabled host.
         with patch.object(self.ui, "plugins_disabled", False):
             if not hasattr(self.ui, "_trainer_write_authorize"):

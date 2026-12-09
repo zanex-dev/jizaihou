@@ -404,9 +404,9 @@ The exact CSP remains:
 default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'
 ```
 
-Scripts/styles must be external same-origin assets. Plugins must construct DOM nodes and use CSS tokens: no eval, innerHTML, inline style/script, or data/blob image-source exemptions. The workbench has no visual-anchor/ROI image panel.
+Scripts/styles must be external same-origin assets. Plugins must construct DOM nodes and use CSS tokens: no eval, innerHTML, inline style/script, or data/blob image-source exemptions. Vision renders bounded in-memory RGBA through canvas `putImageData`; see §8.7.
 
-Python registration: `register_api_route(method, path, handler, plugin_name=..., read_only=False)` accepts exact static `/api/...` paths only; query/body carry parameters. Reserved core routes and duplicate keys are rejected. `register_ui_plugin(id, title=..., module_url=..., order=..., icon=..., popouts=..., plugin_name=...)`, `register_theme(...)`, `register_stop_hook(...)`, `has_subscribers(topic)` and `publish_event(topic, payload)` are the extension surfaces. Manifest plugin records carry `id/title/kind/plugin_name/status` plus applicable `module_url/order/icon/popouts/css_url/presets`; status is `active`, `skipped` or `failed`. External plugins use `manifest.json` and same-origin `/ext/<id>/...` assets; see [docs/WEB_UI_PLUGINS.md](docs/WEB_UI_PLUGINS.md).
+Python registration: `register_api_route(method, path, handler, plugin_name=..., read_only=False)` accepts exact static `/api/...` paths only; query/body carry parameters. Reserved core routes and duplicate keys are rejected. `register_ui_plugin(id, title=..., module_url=..., order=..., icon=..., popouts=..., plugin_name=...)`, `register_theme(...)`, `register_stop_hook(...)`, `has_subscribers(topic)` and `publish_event(topic, payload)` are the extension surfaces. Manifest plugin records carry `id/title/kind/plugin_name/status` plus applicable `module_url/order/icon/popouts/css_url/presets`; status is `active`, `skipped` or `failed`. External plugins use `jizai-ui-plugin.json` and same-origin `/ext/<id>/...` assets; see [docs/WEB_UI_PLUGINS.md](docs/WEB_UI_PLUGINS.md).
 
 Default frontend roles (widget/capability entries do not create extra navigation panels):
 
@@ -420,11 +420,18 @@ Default frontend roles (widget/capability entries do not create extra navigation
 | `trainer_trace` | Panel / 37 | — |
 | `audit` | Panel / 40 | `audit-tail` |
 | `approval` | Panel / 45 | — |
+| `ct_table` | Panel / 32 | — |
+| `launcher` | Panel / 28 | — |
+| `vision` | Panel / 27 | — |
+| `analyzer` | Panel / 38 | — |
+| `signal_lab` | Panel / 22 | — |
+| `runs` | Panel / 15 | — |
+| `automation` | Panel / 47 | — |
 | `daemon` | Topbar widget / 5 | — |
 | `evidence` | Topbar widget / 80 | — |
 | `trainer_write`, `wal` | Capability only | — |
 
-`JIZAIHOU_DISABLE_PLUGINS=1` leaves the overview and built-in `bare-default`/`mystes-pack` themes, without the 11 optional UI plugins or their routes. `JIZAIHOU_DISABLED_PLUGINS` selectively skips owners/IDs case-insensitively. `JizaiEngine(load_plugins=False)` alone controls engine entry points; it does not replace the UI environment switch.
+The 18 optional `_BUILTIN_UI_PLUGINS` entries provide 14 navigation panels, two topbar widgets and two capabilities; overview makes 15 navigation panels. `JIZAIHOU_DISABLE_PLUGINS=1` leaves only overview and built-in `bare-default`/`mystes-pack` themes, without importing optional UI plugins or registering their routes. `JIZAIHOU_DISABLED_PLUGINS` selectively skips owners/IDs case-insensitively; the CT owner/ID is `ct_table`, while its HTTP prefix is `/api/ct/`. `JizaiEngine(load_plugins=False)` alone controls engine entry points; it does not replace the UI environment switch.
 
 ## 8. Workbench HTTP API
 
@@ -547,7 +554,65 @@ Audit queries use a 500-row window and bounded cursor pages; `before/after` are 
 
 Common plugin errors include 400 invalid/unknown fields, 403 permission/policy/path/anti-cheat denial, 404 missing slot/watch/file/candidate, 409 conflict/busy, 429 bounded-capacity/rate limits and 503 stopped plugin. In particular: `watch_busy/watch_limit/trainer_stopped`, `trainer_write_stopped`, `path_forbidden`, `invalid_scan`, `invalid_trace_request`, `invalid_approval` retain their route-specific status/error pairs.
 
+### 8.7 Wave 4: CT, launcher, vision, analyzer, signal lab, runs and automation
+
+All routes inherit §7 authentication and Host/Origin gates. **R** permits readers; **A** requires admin. **T** additionally requires the existing target-bound 60-second trainer `X-Jizai-Arm`; **S** requires a separate automation scope token, valid for 60 seconds and consumed by one matching operation. Unknown body fields are rejected. Read-only protects target state; local audits, analysis sessions and explicitly requested exports can persist.
+
+| Exact method / path | Request | Response / access |
+| --- | --- | --- |
+| `GET /api/ct/tables` | `limit=1..200?` | `tables, limit`; R |
+| `GET /api/ct/table` | `app_name` | `table` with entries/groups; R |
+| `POST /api/ct/tables` | `app_name, entries<=500?, groups<=500?, version>=1?` | Saved SQLite table; A, no arm |
+| `DELETE /api/ct/tables` | `app_name` in body or query | `deleted, app_name`; A |
+| `POST /api/ct/bind` | `app_name, target` | `entries` with resolved/value/status; R |
+| `POST /api/ct/apply-entry` | `target, action=mutate\|freeze\|unfreeze, path?, value?, value_type?, interval_ms?, rule_id?, dry_run?, expected_rev?` | Original trainer result; A+T, original WAL/audit/freeze limits |
+| `GET /api/launcher/cdp/targets` | `ports<=16?, timeout=0.1..1?` | Local `targets` with title/ws_url; R, credential queries omitted |
+| `POST /api/launcher/cdp/mount` | `slot_id, ws_url, app_name?, root_expr?` | `slot_id, target`; A, 409 on existing slot/target |
+| `POST /api/launcher/cdp/eval` | `target, expression<=4096, confirm=slot_id` | `result` or bounded truncated preview; A+T |
+| `GET /api/launcher/python/processes` | — | Owned `processes`; R |
+| `POST /api/launcher/python/start` | `script or module, args<=32?, app_name?, cwd?, root_expr?, wait_timeout=1..15?, confirm=launch` | `launch_id, pid, slot_id, access_mode=inspect_only`; A, at most 4 |
+| `POST /api/launcher/python/stop` | `launch_id` | `stopped, launch_id`; A, owned process only |
+| `POST /api/launcher/trace/distill` | `target, call_path, name?, app_name?, category?, effect?, summary?` | CT distillation result; A+T |
+| `GET /api/vision/anchors` | — | Anchor metadata only; R |
+| `POST /api/vision/frame` | `hwnd>0, max_dim=240..960?` | `orig_width, orig_height, width, height, scale_x, scale_y, frame_sha256, encoding=rgba_b64, rgba_base64`; R |
+| `POST /api/vision/roi-text` | `hwnd, roi=[x,y,w,h]?, lang<=64?` | `hwnd, roi, text, numbers, first_number`; R, memory OCR only |
+| `POST /api/vision/locate` | `hwnd, anchor_id, roi?` | `found, score, threshold, x, y, top_left, size, scale`; R, no input |
+| `POST /api/vision/anchors/register` | `hwnd, anchor_id, roi, threshold=0.5..1?, offset=[dx,dy]?` | `anchor`; A, explicit crop at most 512×512 |
+| `POST /api/analyzer/scan` | `repo_root, app_name?, max_files=1..150?, save_to_ct:bool?, force_rescan:bool?` | `app_name, saved, cached, summary, entries<=200`; R, save_to_ct requires A |
+| `POST /api/analyzer/dig` | `repo_root, goal<=500, top_k=1..10?, max_files=1..150?` | Ranked `slices`, snippets <=4096 bytes; R |
+| `GET /api/analyzer/adapters` | — | `adapters, files<=100`; R |
+| `POST /api/analyzer/adapters/emit` | `kind, app_name, port=0..65535?` | `filename, kind, preview<=120 lines, integration`; A, 409 on existing file |
+| `POST /api/signal-lab/audit` | `corpus_dir?` | `ok, schema_valid, clean_room_valid, episode_count, total_bytes, total_lines, errors<=200`; R |
+| `POST /api/signal-lab/bench` | `corpus_dir?, settle_tolerance_ms=50..2000?, budget_ms=200..10000?` | `report, episodes<=200`; R, single flight, 409 when busy |
+| `POST /api/signal-lab/ingest` | Episode metadata + `log_path, max_lines=1..2000?, long_lived:bool?` | `episode`; A, confined UTF-8 text log |
+| `POST /api/signal-lab/record` | Episode metadata + `argv[1..16], confirm=record, timeout_sec=1..30?, sample_interval_ms=50..1000?` | 202 `job_id, status`; A, at most 2 active jobs |
+| `GET /api/signal-lab/jobs` | `job_id?` | `jobs` or `job`, status/elapsed/result/error; R, at most 32 retained |
+| `POST /api/signal-lab/jobs/cancel` | `job_id` | `job`; A, cancellation reaps owned recording |
+| `GET /api/runs/list` | `limit=1..200?` | Redacted `runs, limit`; R |
+| `GET /api/runs/detail` | `run_id` | `run, handoffs`; R, log_tail <=8192 bytes / signal_sketch <=512 bytes |
+| `POST /api/runs/respond` | `run_id, decision_id, expected_revision>=1, answer<=2000` | Applied/already_applied response; A, 409 on stale revision |
+| `POST /api/runs/start-demo` | `confirm=start_demo, cwd?, run_id?` | 201 `run_id, state`; A, at most 2 active owned demos |
+| `POST /api/runs/cancel` | `run_id` | `run_id, state`; A, 409 if not UI-owned |
+| `POST /api/automation/arm` | `scope_key=demo\|skills\|ooda\|act:<target>\|disarm` | `arm_token, scope_key, expires_in=60` or `armed=false`; A |
+| `GET /api/automation/skills/status` | — | `skills` with `blocked_unknown`; R |
+| `POST /api/automation/demo/record-click` | `session_id, hwnd, x, y, button?, label?` | `sample`; A+S(demo) |
+| `POST /api/automation/demo/compile` | `session_id, name, domain?, trigger_pattern, prefer_uia_invoke:bool?, stage_candidate?` | `candidate_id, skill_id, name, status=pending_review, next_panel=approval`; A+S(demo), always quarantined |
+| `POST /api/automation/skills/toggle` | `skill_id, enabled:bool, reason<=500` | `skill_id, enabled, reason`; A+S(skills), permanent unknown-outcome blocker |
+| `POST /api/automation/ooda/start` | `loop_id, session_id, interval_sec=1..300?, max_steps=1..50?, allow_patch_persist=false?` | Owned observation loop; A+S(ooda) |
+| `POST /api/automation/ooda/step` | `session_id, allow_patch_persist=false?` | OODA step outcome; A+S(ooda) |
+| `POST /api/automation/act` | `domain, operation, target, params?, max_tier=0..3?, reason, confirm=domain:operation:target` | `receipt`; A+S(act:target), policy-denied 403 includes receipt |
+
+CT entries use `entry_id, path, alias?, group?, value_type?`; duplicate IDs/groups and malformed paths/types are rejected. CT apply delegates to the original trainer route and retains its authorization, WAL and ownership checks. Launcher accepts only loopback `ws://`, confines scripts/cwd to engine home, never replaces an existing target, and checks session/slot identity before evaluation. Stop hooks terminate only UI-owned launches.
+
+Vision base64 is a JSON transport encoding, never a data URL. The browser decodes bounded RGBA into `ImageData` and calls `putImageData`; no image URL, CSP expansion or inline style is needed. Whole frames remain in memory and are cleared on target switch/unmount; neither frames nor RGBA payloads enter disk, audit records or evidence attachments. Frame audit contains only dimensions, HWND and a 12-character hash. Only explicitly registered <=512×512 anchor crops persist. Memory OCR is required; the disk-temporary WinRT OCR backend returns 503 `ocr_requires_memory_backend`. `JIZAIHOU_DISABLE_VISION=1` makes vision handlers return 404, including for readers.
+
+Analyzer rejects system/private directories, traversal and symlink/junction trees. Adapter outputs stay in `home/exports/adapters`, never overwrite files, and preserve existing license boundaries. Signal Lab paths stay within engine home without links/traversal; episode metadata is `episode_id, tier=A|B|C, track, software, log_format, expected_phase?`. Output stays in `signal_lab_corpus`. Jobs are bounded/cancellable; shutdown waits for owned workers and processes. Bench uses `BaselineStubDetector`; results describe that detector.
+
+Runs reads never recover another owner's snapshots. Demo cwd must be an empty child of engine home. Responses use revision CAS; cancellation/shutdown affect only UI-owned runners. Automation tokens are independent of trainer tokens: wrong scope returns 403; missing/expired tokens return 409. Act tokens bind target identity and HWND/PID/slot/endpoint/ws_url; parameter overrides and matched macros are rejected. OODA is Tier 0 read-only, one flight, at most 50 iterations/60 seconds with advisor budgets, and never persists patches. Unknown outcomes remain permanently blocked across live and durable history. All actions still traverse engine policy/live guards.
+
 ## 9. Frontend Context, Themes & SSE
+
+Navigation uses native collapsible groups: observation (`overview`, `signal`, `signal_lab`, `observe`), modification/analysis (`trainer`, `ct_table`, `scan_lab`, `trainer_trace`, `analyzer`), vision/runs (`runs`, `vision`, `launcher`), and audit/automation (`audit`, `approval`, `automation`). Each group preserves panel order; external panels appear in a separate extension group. Selecting a panel through the palette opens its group and updates the sole `aria-current=page` button. At 390px navigation becomes a two-column block above the workbench; wide tables scroll locally. Read-only rendering also hides disabled analyzer export/save controls and CT freeze inputs.
 
 `ctx` exposes `api`, `subscribeSSE`, `target`, `theme`, `openPopout`, `registerPanel`, `registerPopout`, `registerTheme`, `registerTopbarWidget`, `registerCommand`, `kit` and `manifest`. `registerCommand(id,{title,group,hotkey?,run,when?,confirm?})` validates atomically and returns a disposer; duplicate shortcuts warn and preserve the first registration, and failed plugin activation rolls back command/shortcut slots.
 
@@ -574,4 +639,4 @@ In shared modes, a 250ms worker observes cached slot revisions; standalone does 
 
 ## 10. Verification Baseline
 
-The post-polish suite contains 845 tests. Run `python -B -W error::ResourceWarning -m unittest discover -s tests -v` separately with `JIZAIHOU_DISABLE_PLUGINS=0` and `=1`, plus `python -B -m jizaihou.cli signal audit` (ok/schema_valid/clean_room_valid must all be true). Tests inject mock backends and never send real host mouse/keyboard input. T01's 11 armed-write black-box contracts remain authoritative. Browser checks cover eight panels, four shipped presets, quiet/reduced-motion, mount/unmount timer cleanup, strict CSP, reader role, favicon and same-page SSE restart recovery.
+Wave 4 assembly runs `python -B -W error::ResourceWarning -m unittest discover -s tests -v` separately with `JIZAIHOU_DISABLE_PLUGINS=0` and `=1`, plus `python -B -m jizaihou.cli signal audit` (ok/schema_valid/clean_room_valid must all be true). The current test count is recorded in `AGENTS.md`. Tests inject mock backends and never send real host mouse/keyboard input or capture host windows. T01's 11 armed-write black-box contracts remain authoritative. Browser checks cover all 15 panels × four shipped presets × 1440/390px (120 combinations), quiet/reduced-motion, mount/unmount timer cleanup, strict CSP, reader role, favicon and same-page SSE restart recovery.

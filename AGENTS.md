@@ -21,7 +21,7 @@
 | `jizaihou/compiler/` | HMAC-signed parameterized macro compiler & trace distiller (`JizaishikiCompiler`), click demonstration recorder (`DemonstrationRecorder`), staging/quarantine CAS promotion gate (`CandidateStagingGate` in `staging.py`), per-target isolated declarative rule trigger & `outcome_unknown` permanent breaker (`SignalRuleTrigger`), multi-flight OODA controller with advisor budgets & exponential backoff (`OodaController`). |
 | `jizaihou/security/` | CaMeL taint & least-privilege policy gate (`TaintPolicyGate`), anti-truncation SHA-256 audit chain (`AuditChainLedger`), 1ms pre-dispatch drift lock & 0ms human-yield guard (`live_guard.py`). |
 | `jizaihou/signal/` | Frozen 4-slot streaming signal microkernel (`kernel.py` < 200L, `contracts.py`, `schema.py`, `sanitizer.py`, `detector.py`), v2 default plugins (`adapters.py` + optional `MultilineStackAdapter`, `templates.py` cardinality-entropy delayed union-find, `phases.py` joint phase state machine, `sketch.py` ≤512B EWMA-CUSUM surprisal sketch), read-only PID/log sources & `LiveSignalSession` (`sources.py`), flight recorder & offline benchmark (`recorder.py`, `collector.py`, `benchmark.py`, `targets.py`). |
-| `jizaihou/bridges/` | Dual-framing 26-tool Stdio MCP server (`JizaiMcpServer`, 13 read-only), loopback dual-token Web workbench (`web_ui.py`) with 8 panels / 11 optional plugins, authenticated shared engine (`engine_daemon.py`), prospective probe bridge (`rasen.py`), cross-session playbook bridge (`reiji.py`), companion tail-context bridge (`shinobu.py`), and lazy-Tkinter Star Panel modifier console (`star_panel.py`). |
+| `jizaihou/bridges/` | Dual-framing 26-tool Stdio MCP server (`JizaiMcpServer`, 13 read-only), loopback dual-token Web workbench (`web_ui.py`) with 15 panels / 18 optional plugins, authenticated shared engine (`engine_daemon.py`), prospective probe bridge (`rasen.py`), cross-session playbook bridge (`reiji.py`), companion tail-context bridge (`shinobu.py`), and lazy-Tkinter Star Panel modifier console (`star_panel.py`). |
 | `jizaihou/backends/` | Pure-`ctypes` Win32 window/capture/input backends (`win32_actuation.py`), non-blocking `SendMessageTimeoutW` + pure-`ctypes` COM STA `IUIAutomation` & hybrid UIA backends (`win32_uia.py`), guarded native process memory (`win32_memory.py`), zero-syscall mock canvas (`mock_actuation.py`). |
 
 ## Large-File Symbol Map (>500 Lines)
@@ -33,7 +33,7 @@
 - `jizaihou/backends/win32_uia.py` (`711L`): `GUID` L27, `Win32NativeUiaBackend` L190, `Win32ComUiaBackend` L407, `Win32HybridUiaBackend` L643.
 - `jizaihou/bridges/mcp_stdio.py` (`1441L`): `build_jizai_tool_specs` L28, `JizaiMcpServer` L1264.
 - `jizaihou/bridges/rasen.py` (`830L`): `JizaiRasenPlugin` L737.
-- `jizaihou/bridges/web_ui.py` (`643L`): `HttpJsonError` L63, `JizaiWebWorkbench` L145.
+- `jizaihou/bridges/web_ui.py` (`650L`): `HttpJsonError` L70, `JizaiWebWorkbench` L152.
 - `jizaihou/channels/tier3_visual.py` (`798L`): `RgbaFrame` L79, `CaptureBackend` L130, `InputBackend` L139, `VisualGrounder` L153, `Tier3VisualFallbackDriver` L193.
 - `jizaihou/cli.py` (`1333L`): `build_parser` L36, `main` L562.
 - `jizaihou/compiler/ooda_loop.py` (`547L`): `OodaStepOutcome` L18, `OodaController` L124.
@@ -58,7 +58,7 @@
 
 ## Verification Entry Points
 
-- Dual-mode full suite (845 tests at v5 polish/T05, zero `ResourceWarning` required):
+- Dual-mode full suite (911 tests discovered at Wave 4 assembly; both modes must pass with zero `ResourceWarning`):
   - `JIZAIHOU_DISABLE_PLUGINS=1 python -B -W error::ResourceWarning -m unittest discover -s tests -v`
   - `JIZAIHOU_DISABLE_PLUGINS=0 python -B -W error::ResourceWarning -m unittest discover -s tests -v`
 - Signal corpus clean-room audit & benchmark:
@@ -72,8 +72,8 @@
 
 ## Workbench Plugin Map
 
-- Navigation: `overview(0)`, `signal(20)`, `observe(25)`, `trainer(30)`, `scan_lab(35)`, `trainer_trace(37)`, `audit(40)`, `approval(45)`.
-- Optional topbar plugins: `daemon(5)`, `evidence(80)`; capability-only plugins: `trainer_write`, `wal`. These and the seven optional navigation panels form `_BUILTIN_UI_PLUGINS` (11 records), plus always-registered overview and two themes.
+- Navigation groups: observation `overview(0)`, `signal(20)`, `signal_lab(22)`, `observe(25)`; modification/analysis `trainer(30)`, `ct_table(32)`, `scan_lab(35)`, `trainer_trace(37)`, `analyzer(38)`; vision/runs `runs(15)`, `vision(27)`, `launcher(28)`; audit/automation `audit(40)`, `approval(45)`, `automation(47)`.
+- Optional topbar plugins: `daemon(5)`, `evidence(80)`; capability-only plugins: `trainer_write`, `wal`. These and the 14 optional navigation panels form `_BUILTIN_UI_PLUGINS` (18 records), plus always-registered overview and two themes. The CT owner/ID is `ct_table`, with `/api/ct/` routes. Global disable retains only overview/themes and does not import optional plugins.
 - Popouts: `live-pulse`, `signal-stream`, `window-inspector`, `memory-watch`, `audit-tail`. Plugin guide: `docs/WEB_UI_PLUGINS.md`; complete HTTP/arming/SSE contracts: `PROTOCOL.md` / `PROTOCOL_ZH.md` sections 6-10.
-- Keep the exact `_CSP`, the shipped `phantom-crimson` preset ID, `shinobu_studio_preset`, all 11 T01 write contracts and conservative overlapping-WAL recovery refusal. No visual image panel or CSP image-source expansion.
+- Keep the exact `_CSP`, the shipped `phantom-crimson` preset ID, `shinobu_studio_preset`, all 11 T01 write contracts and conservative overlapping-WAL recovery refusal. Vision uses memory RGBA plus canvas `putImageData`; whole frames never enter disk, audit or evidence, and no CSP image-source expansion is allowed. Only explicit bounded anchor crops persist. Complete Wave 4 routes and arming contracts: protocol §8.7.
 - UI/shared-engine gates: `tests/test_web_ui*.py`, especially `test_web_ui_trainer_write_contract.py`, `test_web_ui_wal.py`, `test_web_ui_sse_reconnect.py`, `test_web_ui_daemon_ui.py`, `test_web_ui_evidence.py`, `test_web_ui_approval.py`, `test_web_ui_trainer_trace.py`; native/policy gates: `test_native_wal_recovery.py`, `test_native_advanced_scan.py`, `test_token_scoping.py`, `test_engine_daemon.py`.

@@ -48,6 +48,13 @@ _BUILTIN_UI_PLUGINS = (
     ("approval", "jizaihou.bridges.web_ui_approval", "register_approval_plugin"),
     ("trainer_trace", "jizaihou.bridges.web_ui_trainer_trace", "register_trainer_trace_plugin"),
     ("wal", "jizaihou.bridges.web_ui_wal", "register_wal_plugin"),
+    ("ct_table", "jizaihou.bridges.web_ui_ct", "register_ct_plugin"),
+    ("launcher", "jizaihou.bridges.web_ui_launcher", "register_launcher_plugin"),
+    ("vision", "jizaihou.bridges.web_ui_vision", "register_vision_plugin"),
+    ("analyzer", "jizaihou.bridges.web_ui_analyzer", "register_analyzer_plugin"),
+    ("signal_lab", "jizaihou.bridges.web_ui_signal_lab", "register_signal_lab_plugin"),
+    ("runs", "jizaihou.bridges.web_ui_runs", "register_runs_plugin"),
+    ("automation", "jizaihou.bridges.web_ui_automation", "register_automation_plugin"),
 )
 _CSP = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'"
 _READ_ONLY_API = {
