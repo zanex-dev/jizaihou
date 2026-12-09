@@ -1,6 +1,7 @@
 """Armed trainer operations through the engine's policy, audit and WAL paths."""
 from collections import deque
 import hmac
+import math
 from pathlib import Path
 import re
 import secrets
@@ -10,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from jizaihou.backends.win32_memory import AntiCheatBlockedError, MemoryBackendError
 from jizaihou.bridges.web_ui import HttpJsonError, _redact, read_json_body
+from jizaihou.bridges.web_ui_trainer import _jrp_params
 from jizaihou.core.contracts import ActionIntent, ChannelTier
 from jizaihou.security.taint_gate import CapabilityScope
 from jizaihou.state.live_slot import RevisionConflictError
@@ -21,6 +23,7 @@ def register_trainer_write_plugin(workbench):
     local_revisions = deque(maxlen=128)
     local_freeze_rules = deque(maxlen=128)
     arms, buckets, owned_freezes = {}, {}, {}
+    owned_watches = {}
     closed = False
 
     def text(value):
@@ -30,7 +33,11 @@ def register_trainer_write_plugin(workbench):
 
     def slots():
         with engine._provider_lock:
-            return dict(engine.state_slots)
+            mounted = dict(engine.state_slots)
+        for sid, (handle, endpoint, _) in tuple(getattr(workbench, "_trainer_jrp_connections", {}).items()):
+            if engine.get_target(sid) is handle and handle.endpoint == endpoint:
+                mounted.setdefault(sid, handle)
+        return mounted
 
     def resolve(target):
         target = text(target)
@@ -43,6 +50,7 @@ def register_trainer_write_plugin(workbench):
 
     def execute(sid, operation, params):
         slot = engine.state_slots.get(sid)
+        params = {**_jrp_params(workbench, sid), **params}
         receipt = engine.execute(ActionIntent(
             "trainer-write-" + secrets.token_hex(8), "reality", operation, sid, params,
             max_tier=ChannelTier.TIER_0_PROGRAMMATIC),
@@ -55,7 +63,7 @@ def register_trainer_write_plugin(workbench):
         if (operation in {"state_mutate", "state_undo", "state_redo"}
                 and not params.get("dry_run") and receipt.output.get("diff") is not None):
             local_revisions.append((sid, slot, receipt.output["rev"]))
-        if operation == "state_freeze":
+        if operation == "state_freeze" and slot is not None:
             freezer = vars(slot).get("_freezer")
             if freezer is not None:
                 with freezer._lock:
@@ -79,16 +87,16 @@ def register_trainer_write_plugin(workbench):
         if slot is not arm["slot"]:
             arms.pop(sid, None)
             raise HttpJsonError(409, "not_armed")
-        if getattr(slot, "inspect_only", False):
+        if getattr(slot, "inspect_only", getattr(slot, "metadata", {}).get("inspect_only", False)):
             raise HttpJsonError(403, "readonly_slot")
         return sid, slot
 
     def rules(sid):
         result = execute(sid, "state_rules", {})
-        return result.get("freezes", []) if isinstance(result, dict) else result
+        return result if isinstance(result, dict) else dict(freezes=result, watches=[])
 
     def stop_writer(slot, *, only_if_empty=False):
-        freezer = slot._freezer
+        freezer = getattr(slot, "_freezer", None)
         if freezer is None:
             return
         with freezer._lock, slot._lock:
@@ -102,19 +110,50 @@ def register_trainer_write_plugin(workbench):
 
     def panic():
         frozen = 0
-        for sid, slot in slots().items():
-            for rule in rules(sid):
-                execute(sid, "state_unfreeze", {"rule_id": rule["rule_id"]})
-                frozen += 1
-            # Closing a writer releases its worker; no memory assignment occurs here.
-            stop_writer(slot)
+        unwatched = 0
         count = len(arms)
         arms.clear()
         buckets.clear()
-        owned_freezes.clear()
-        result = dict(unfrozen_count=frozen, disarmed_count=count)
+        failed = []
+        for sid, slot in slots().items():
+            try:
+                active = rules(sid)
+                for rule in active.get("freezes", []):
+                    execute(sid, "state_unfreeze", {"rule_id": rule["rule_id"]})
+                    frozen += 1
+                for rule in active.get("watches", []):
+                    execute(sid, "state_unwatch", {"rule_id": rule["rule_id"]})
+                    unwatched += 1
+                # Closing a writer releases its worker; no memory assignment occurs here.
+                stop_writer(slot)
+                owned_freezes.pop(sid, None)
+                owned_watches.pop(sid, None)
+            except (HttpJsonError, MemoryBackendError, OSError, RuntimeError) as exc:
+                failed.append(dict(target=sid, error=type(exc).__name__))
+        if failed:
+            engine.audit_ledger.append("trainer_panic_incomplete", dict(failed=failed))
+            raise HttpJsonError(503, "panic_incomplete")
+        result = dict(unfrozen_count=frozen, unwatched_count=unwatched, disarmed_count=count)
         workbench.publish_event("trainer", dict(kind="panic", **result))
         return result
+
+    def release_target(sid):
+        with lock:
+            for operation, owned in (("state_unfreeze", owned_freezes), ("state_unwatch", owned_watches)):
+                record = owned.get(sid)
+                if record is not None:
+                    slot, ids = record
+                    if slots().get(sid) is slot:
+                        for rid in ids:
+                            if operation == "state_unwatch" and ids[rid] is not None:
+                                freezer = getattr(slot, "_freezer", None)
+                                if freezer is None or freezer._watches.get(rid) is not ids[rid]:
+                                    continue
+                            execute(sid, operation, {"rule_id": rid})
+                        stop_writer(slot, only_if_empty=True)
+                    owned.pop(sid)
+            arms.pop(sid, None)
+            buckets.pop(sid, None)
 
     def stop():
         nonlocal closed
@@ -125,16 +164,13 @@ def register_trainer_write_plugin(workbench):
             arms.clear()
             buckets.clear()
             errors = []
-            for sid, (slot, ids) in owned_freezes.items():
+            for sid in set(owned_freezes) | set(owned_watches):
                 try:
-                    if slots().get(sid) is not slot:
-                        continue
-                    for rid in ids:
-                        execute(sid, "state_unfreeze", {"rule_id": rid})
-                    stop_writer(slot, only_if_empty=True)
+                    release_target(sid)
                 except Exception as exc:
                     errors.append(exc)
             owned_freezes.clear()
+            owned_watches.clear()
             if errors:
                 raise ExceptionGroup("Trainer writer cleanup failed", errors)
 
@@ -172,14 +208,37 @@ def register_trainer_write_plugin(workbench):
             if action == "jct/export":
                 if path.exists():
                     raise HttpJsonError(409, "export_exists")
-                result = engine.export_jct_file(text(body.get("app_name")), path)
+                author, notes = body.get("author", ""), body.get("notes", "")
+                if not isinstance(author, str) or not isinstance(notes, str) or max(len(author), len(notes)) > 2048:
+                    raise HttpJsonError(400, "invalid_metadata")
+                result = engine.export_jct_file(text(body.get("app_name")), path, author=author, notes=notes)
             else:
-                result = engine.import_jct_file(path, app_name=text(body["app_name"]) if "app_name" in body else None)
+                confidence, save = body.get("min_confidence", .65), body.get("save", True)
+                if type(confidence) not in (int, float) or not math.isfinite(confidence) or not 0 <= confidence <= 1 or type(save) is not bool:
+                    raise HttpJsonError(400, "invalid_import_options")
+                repo, slot = None, None
+                if "rebind_repo" in body:
+                    relative = Path(text(body["rebind_repo"]))
+                    root = Path(engine.kernel.home).resolve()
+                    repo = (root / relative).resolve()
+                    if ".." in relative.parts or not repo.is_relative_to(root) or not repo.is_dir():
+                        raise HttpJsonError(403, "path_forbidden")
+                if "rebind_slot" in body:
+                    sid, slot = resolve(body["rebind_slot"])
+                    if sid not in engine.state_slots:
+                        raise HttpJsonError(400, "local_slot_required")
+                if repo is not None and slot is not None:
+                    raise HttpJsonError(400, "one_rebind_target_required")
+                result = engine.import_jct_file(path, app_name=text(body["app_name"]) if "app_name" in body else None,
+                                                rebind_repo=repo, rebind_slot=slot, min_confidence=confidence, save=save)
             return _redact({k: v for k, v in result.items() if k != "output_path"})
         if action == "rules":
             target = query.get("target", [None])[0]
             ids = [resolve(target)[0]] if target is not None else list(slots())
-            return dict(rules=[dict(rule, target=sid) for sid in ids for rule in rules(sid)])
+            active = {sid: rules(sid) for sid in ids}
+            freezes = [dict(rule, target=sid) for sid, result in active.items() for rule in result.get("freezes", [])]
+            return dict(rules=freezes, freezes=freezes,
+                        watches=[dict(rule, target=sid) for sid, result in active.items() for rule in result.get("watches", [])])
         if action == "history":
             sid, slot = resolve(query.get("target", [None])[0])
             if getattr(slot, "slot_type", "") != "native":
@@ -223,19 +282,44 @@ def register_trainer_write_plugin(workbench):
             if "value" not in params:
                 raise HttpJsonError(400, "value_required")
         if action == "freeze":
+            if "rule_id" in params:
+                text(params["rule_id"])
             interval = params.get("interval_ms", 500)
             if type(interval) is not int or not 1 <= interval <= 60000:
                 raise HttpJsonError(400, "invalid_interval_ms")
             text(params.get("path"))
             if "value" not in params:
                 raise HttpJsonError(400, "value_required")
-            existing = {key: rules(key) for key in slots()}
+            existing = {key: rules(key).get("freezes", []) for key in slots()}
             if len(existing[sid]) >= 32 or sum(map(len, existing.values())) >= 128:
                 raise HttpJsonError(429, "freeze_limit")
         if action == "unfreeze":
             text(params.get("rule_id"))
+        if action == "watch":
+            if sid in engine.state_slots and not callable(getattr(slot, "watch", None)):
+                raise HttpJsonError(400, "watch_unavailable")
+            text(params.get("watch_path"))
+            if params.get("op") not in ("eq", "ne", "lt", "le", "gt", "ge") or "threshold" not in params:
+                raise HttpJsonError(400, "invalid_condition")
+            interval, cooldown, maximum = params.get("interval_ms", 500), params.get("cooldown_sec", 0), params.get("max_triggers")
+            if type(interval) is not int or not 1 <= interval <= 60000:
+                raise HttpJsonError(400, "invalid_interval_ms")
+            if type(cooldown) not in (int, float) or not math.isfinite(cooldown) or not 0 <= cooldown <= 86400:
+                raise HttpJsonError(400, "invalid_cooldown_sec")
+            if maximum is not None and (type(maximum) is not int or not 1 <= maximum <= 1000000):
+                raise HttpJsonError(400, "invalid_max_triggers")
+            for key in ("action_path", "action_command", "rule_id"):
+                if key in params and (not isinstance(params[key], str) or len(params[key]) > 2048):
+                    raise HttpJsonError(400, "invalid_" + key)
+            if "action_args" in params and not isinstance(params["action_args"], dict):
+                raise HttpJsonError(400, "invalid_action_args")
+            existing = {key: rules(key).get("watches", []) for key in slots()}
+            if len(existing[sid]) >= 32 or sum(map(len, existing.values())) >= 128:
+                raise HttpJsonError(429, "watch_limit")
+        if action == "unwatch":
+            text(params.get("rule_id"))
         # Rule declarations have separate 32/128 bounds; value/history writes use the bucket.
-        if action in ("mutate", "undo", "redo", "commit"):
+        if action in ("mutate", "undo", "redo", "commit", "watch", "unwatch"):
             now = time.monotonic()
             tokens, updated = buckets.get(sid, (20.0, now))
             tokens = min(20.0, tokens + (now - updated) * 20)
@@ -248,6 +332,14 @@ def register_trainer_write_plugin(workbench):
             owned_freezes.setdefault(sid, (slot, set()))[1].add(result["rule"]["rule_id"])
         if action == "unfreeze" and sid in owned_freezes:
             owned_freezes[sid][1].discard(params["rule_id"])
+        if action == "watch":
+            rid = result["rule"]["rule_id"]
+            freezer = getattr(slot, "_freezer", None)
+            if sid not in owned_watches or owned_watches[sid][0] is not slot:
+                owned_watches[sid] = (slot, {})
+            owned_watches[sid][1][rid] = freezer._watches.get(rid) if freezer else None
+        if action == "unwatch" and sid in owned_watches:
+            owned_watches[sid][1].pop(params["rule_id"], None)
         if action == "mutate":
             result = {**result, **(result.get("diff") or {})}
         return result
@@ -255,9 +347,11 @@ def register_trainer_write_plugin(workbench):
     allowed = {"arm": {"target"}, "disarm": {"target"}, "toggle-writable": {"target", "writable", "confirm"},
                "mutate": {"target", "path", "value", "value_type", "expected_rev", "dry_run"},
                "undo": {"target"}, "redo": {"target"}, "commit": {"target"},
-               "freeze": {"target", "path", "value", "interval_ms"}, "unfreeze": {"target", "rule_id"},
+               "freeze": {"target", "path", "value", "interval_ms", "rule_id"}, "unfreeze": {"target", "rule_id"},
+               "watch": {"target", "watch_path", "op", "threshold", "action_path", "action_value", "action_command", "action_args", "interval_ms", "cooldown_sec", "max_triggers", "rule_id"},
+               "unwatch": {"target", "rule_id"},
                "panic": set(), "rules": set(), "history": set(), "jct/files": set(),
-               "jct/export": {"app_name", "filename"}, "jct/import": {"filename", "app_name"}}
+               "jct/export": {"app_name", "filename", "author", "notes"}, "jct/import": {"filename", "app_name", "rebind_repo", "rebind_slot", "min_confidence", "save"}}
 
     def handle(request):
         parsed = urlsplit(request.path)
@@ -294,3 +388,4 @@ def register_trainer_write_plugin(workbench):
     workbench._trainer_local_revisions = local_revisions
     workbench._trainer_local_freeze_rules = local_freeze_rules
     workbench._trainer_write_authorize = authorize
+    workbench._trainer_write_release = release_target

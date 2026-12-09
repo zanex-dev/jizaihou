@@ -26,16 +26,56 @@ class ScanUiTests(unittest.TestCase):
         self.slot = self.engine.attach_native_pid(42, backend=backend)
         self.ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader").start(); self.addCleanup(self.ui.stop)
 
-    def call(self, action, body=None):
+    def call(self, action, body=None, token='reader'):
         with closing(http.client.HTTPConnection(self.ui.host, self.ui.port, timeout=3)) as conn:
             conn.request("POST" if body is not None else "GET", "/api/scan/" + action,
                          json.dumps(body) if body is not None else None,
-                         {"Authorization": "Bearer reader", "Content-Type": "application/json"})
+                         {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
             with conn.getresponse() as response:
                 return response.status, json.loads(response.read())
 
     def post(self, route, **body):
         return self.call(route, {"target": self.slot.slot_id, **body})
+
+    def test_wave5_heap_probe_mount_gates_and_endpoint_validation(self):
+        from jizaihou.core.contracts import ActionReceipt, ChannelTier
+        body = dict(target='live', class_name='Player', module_prefix='demo', attr_names=['hp'],
+                    constructor_expr='', max_results=10)
+        self.engine.register_state_slot('live', {'hp': 1})
+        receipt = ActionReceipt('mock', True, ChannelTier.TIER_0_PROGRAMMATIC, output={'instances': []})
+        self.assertEqual(self.call('heap-find', {**body, 'target': self.slot.slot_id})[0], 400)
+        with patch.object(self.engine, 'execute', return_value=receipt) as execute:
+            code, data = self.call('heap-find', body)
+            self.assertEqual(code, 200, data)
+            self.assertEqual(execute.call_args.args[0].operation, 'state_heap_find')
+            self.assertEqual(execute.call_args.kwargs['scope'].allowed_operations, ('state_heap_find',))
+            self.assertEqual(execute.call_args.args[0].params['module_filter'], 'demo')
+            self.assertEqual(self.call('heap-find', {**body, 'mount_prefix': 'found'})[0], 403)
+            for extra in ({'endpoint': 'tcp://example.com:80'}, {'max_results': True}, {'max_results': 201}, {'attr_names': [1]}):
+                self.assertIn(self.call('heap-find', {**body, **extra})[0], (400, 403))
+            self.assertEqual(execute.call_count, 1)
+
+    def test_wave5_heap_readonly_discovery_and_confirmed_mount_use_real_policy(self):
+        from jizaihou.protocol.jrp import Tier0RealityProtocolDriver
+        from types import SimpleNamespace
+        slot = self.engine.register_state_slot('live', {'hp': 1})
+        self.engine.router.set_drivers([Tier0RealityProtocolDriver(self.engine.state_slots)])
+        body = dict(target='live', class_name='Player')
+        instance = SimpleNamespace(hp=10)
+        meta = SimpleNamespace(mount_path='')
+        meta.to_dict = lambda: dict(class_name='Player', mount_path=meta.mount_path)
+        with patch.object(slot._scanner, 'find_instances', return_value=[(instance, meta)]) as find:
+            code, data = self.call('heap-find', body)
+            self.assertEqual(code, 200, data)
+            self.assertEqual(data['count'], 1)
+            self.assertEqual(data['matches'][0]['mount_path'], '')
+            mount = {**body, 'mount_prefix': 'found'}
+            self.assertEqual(self.call('heap-find', mount)[0], 403)
+            self.assertEqual(self.call('heap-find', mount, token='admin')[0], 400)
+            self.assertEqual(find.call_count, 1)
+            self.assertEqual(self.call('heap-find', {**mount, 'confirm': 'mount_heap'}, token='admin')[0], 200)
+            self.assertIn('found0', slot._heap_mounts)
+            self.assertTrue(any(event['event_type'] == 'scan_heap_mounted' for event in self.engine.kernel.storage.list_audit_events()))
 
     def test_unknown_filter_and_reset_are_bounded_and_readonly(self):
         code, result = self.post("session", mode="unknown", max_results=2)

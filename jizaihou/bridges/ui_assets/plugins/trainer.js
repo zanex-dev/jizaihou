@@ -92,10 +92,12 @@ export function activate(ctx) {
     scan.append(node('h2', 'Step 2 · 搜值 / 变化筛选'), scanControls); host.append(scan);
     const type = node('select'), mode = node('select');
     type.setAttribute('aria-label', '值类型'); mode.setAttribute('aria-label', '扫描方式');
-    options(type, ['i32', 'u32', 'i64', 'u64', 'f32', 'f64', 'bytes'].map(v => [v, v]), 'i32');
-    options(mode, [['exact', '精确值'], ['range', '范围'], ['aob', 'AOB 字节模式']], 'exact');
+    options(type, ['i32', 'u32', 'i64', 'u64', 'f32', 'f64', 'bytes', 'utf8', 'utf16le'].map(v => [v, v]), 'i32');
+    options(mode, [['exact', '精确值'], ['range', '范围'], ['aob', 'AOB 字节模式'], ['unknown', '未知初值'], ['utf8', 'UTF-8 文本'], ['utf16le', 'UTF-16LE 文本']], 'exact');
     scanControls.append(type, mode);
     const value = field(scanControls, '数值 / 字节数组 / AOB'), low = field(scanControls, '最小值'), high = field(scanControls, '最大值');
+    const caseSensitive = field(scanControls, '区分大小写', 'checkbox', true), alignment = field(scanControls, '对齐（留空自动）', 'number');
+    const writableOnly = field(scanControls, '仅可写区域', 'checkbox', true);
     const scanActions = node('div', '', 'jz-controls'); scan.append(scanActions);
     const scanRows = table(scan, ['路径 / 地址', '当前值', '上次值', '操作']);
     const watch = node('section', '', 'jz-card jz-stack'), watchControls = node('div', '', 'jz-controls');
@@ -189,13 +191,61 @@ export function activate(ctx) {
         }));
       }
       const app = field(writeControls, '应用名'), filename = field(writeControls, '导出文件名', 'text', 'trainer.jct.json');
-      button(writeControls, '导出 .jct', () => run(() => writeCall('jct/export', {app_name: app.value, filename: filename.value})));
+      const author = field(writeControls, '作者'), notes = field(writeControls, '备注'), receipt = node('pre'); writeBar.append(receipt);
+      const commit = button(writeControls, '提交事务', () => run(async () => {
+        const result = await writeCall('commit', {target: target()});
+        if (!disposed) receipt.textContent = JSON.stringify(result, null, 2);
+      }));
+      commit.dataset.armed = 'true'; commit.disabled = true;
+      button(writeControls, '导出 .jct', () => run(async () => {
+        const result = await writeCall('jct/export', {app_name: app.value, filename: filename.value, author: author.value, notes: notes.value});
+        if (!disposed) receipt.textContent = JSON.stringify(result, null, 2);
+      }));
       const files = node('select'); files.setAttribute('aria-label', '.jct 导入文件'); writeControls.append(files);
       button(writeControls, '刷新导出文件', () => run(async () => {
         const result = await ctx.api('/api/trainer/write/jct/files');
         if (!disposed) options(files, result.files.map(name => [name, name]), files.value);
       }));
-      button(writeControls, '导入 .jct', () => run(() => writeCall('jct/import', {filename: files.value, ...(app.value ? {app_name: app.value} : {})})));
+      const rebindRepo = field(writeControls, '重绑定仓库（工作区内）'), rebindSlot = field(writeControls, '重绑定槽位（与仓库二选一）');
+      const confidence = field(writeControls, '最低置信度 0–1', 'number', '0.65'), save = field(writeControls, '保存导入表', 'checkbox', true);
+      confidence.min = '0'; confidence.max = '1'; confidence.step = '0.01';
+      button(writeControls, '导入 .jct', () => run(async () => {
+        const result = await writeCall('jct/import', {filename: files.value, ...(app.value ? {app_name: app.value} : {}),
+          ...(rebindRepo.value ? {rebind_repo: rebindRepo.value} : {}), ...(rebindSlot.value ? {rebind_slot: rebindSlot.value} : {}),
+          min_confidence: Number(confidence.value), save: save.checked});
+        if (!disposed) receipt.textContent = JSON.stringify(result, null, 2);
+      }));
+      const watchEditor = node('details'), watchFields = node('div'), ruleRows = table(watchEditor, ['类型', '规则', '操作']);
+      watchEditor.prepend(node('summary', '条件触发 Watch 规则'), watchFields); writeBar.append(watchEditor);
+      const watchPath = field(watchFields, 'watch_path'), op = node('select');
+      options(op, ['eq', 'ne', 'lt', 'le', 'gt', 'ge'].map(v => [v, v]), 'lt'); watchFields.append(op);
+      const threshold = field(watchFields, 'threshold JSON', 'text', '0'), actionPath = field(watchFields, 'action_path');
+      const actionValue = field(watchFields, 'action_value JSON（留空省略）'), command = field(watchFields, 'action_command');
+      const args = field(watchFields, 'action_args JSON', 'text', '{}'), watchInterval = field(watchFields, 'interval_ms', 'number', '500');
+      const cooldown = field(watchFields, 'cooldown_sec', 'number', '0'), maximum = field(watchFields, 'max_triggers（可选）', 'number');
+      const ruleId = field(watchFields, 'rule_id（可选）');
+      const refreshRules = async () => {
+        const sid = target(), result = await ctx.api('/api/trainer/write/rules?' + new URLSearchParams({target: sid}));
+        if (disposed || slot.value !== sid) return;
+        activeRules = result.freezes || result.rules;
+        ruleRows.replaceChildren();
+        for (const [kind, rules] of [['freeze', activeRules], ['watch', result.watches || []]]) for (const rule of rules) {
+          const row = node('tr'), actions = node('td'); row.append(node('td', kind), node('td', JSON.stringify(rule)), actions); ruleRows.append(row);
+          const remove = button(actions, '撤销规则', () => run(async () => {
+            if (target() !== sid) throw new Error('目标已切换，请刷新规则');
+            await writeCall(kind === 'watch' ? 'unwatch' : 'unfreeze', {target: sid, rule_id: rule.rule_id}); await refreshRules();
+          })); remove.dataset.armed = 'true';
+        }
+        updateArm();
+      };
+      button(watchFields, '刷新规则', () => run(refreshRules));
+      const addWatch = button(watchFields, '新增 Watch', () => run(async () => {
+        await writeCall('watch', {target: target(), watch_path: watchPath.value, op: op.value, threshold: JSON.parse(threshold.value),
+          action_path: actionPath.value, ...(actionValue.value ? {action_value: JSON.parse(actionValue.value)} : {}),
+          action_command: command.value, action_args: JSON.parse(args.value), interval_ms: Number(watchInterval.value),
+          cooldown_sec: Number(cooldown.value), ...(maximum.value ? {max_triggers: Number(maximum.value)} : {}), rule_id: ruleId.value});
+        await refreshRules();
+      })); addWatch.dataset.armed = 'true'; addWatch.disabled = true;
     }
     const armTimer = writeEnabled ? setInterval(updateArm, 1000) : null;
     const renderTick = tick => {
@@ -278,12 +328,34 @@ export function activate(ctx) {
           if (disposed) return;
           ctx.target.set(attached.slot_id); await refreshSlots(attached.slot_id); await refreshProcesses();
         }));
+        if (writesEnabled) button(action, '读写附加（需二次确认）', () => run(async () => {
+          if (!readWrite.checked || readWriteConfirm.value !== 'enable_read_write') throw new Error('请勾选读写模式并完成二次确认');
+          const attached = await post(ctx, 'attach', {mode: 'native', pid: p.pid, app_name: p.name,
+            inspect_only: false, allow_read_write: true, confirm: readWriteConfirm.value});
+          if (!disposed) { ctx.target.set(attached.slot_id); await refreshSlots(attached.slot_id); await refreshProcesses(); }
+        }));
         row.append(action); return row;
       }));
     };
     button(sourceControls, '刷新 / 筛选进程', () => run(refreshProcesses));
     query.onchange = () => run(refreshProcesses);
     button(sourceControls, '刷新槽位', () => run(() => refreshSlots()));
+    const attachForm = node('details'), attachFields = node('div'); attachForm.append(node('summary', 'JRP 外部端点直连 / Python PID 附着'), attachFields); source.append(attachForm);
+    const attachMode = node('select'); options(attachMode, [['jrp', 'JRP'], ['python', 'Python PID']], 'jrp'); attachFields.append(attachMode);
+    const endpoint = field(attachFields, 'endpoint', 'text', '127.0.0.1:32100'), authToken = field(attachFields, 'auth_token', 'password');
+    const appName = field(attachFields, 'app_name'), targetId = field(attachFields, 'target_id'), pythonPid = field(attachFields, 'Python PID', 'number');
+    const readWrite = field(attachFields, '读写模式 read_write（高危）', 'checkbox'), readWriteConfirm = field(attachFields, '手输 enable_read_write 二次确认');
+    attachForm.hidden = !!readOnly;
+    button(attachFields, '确认附着', () => run(async () => {
+      const body = {mode: attachMode.value, app_name: appName.value, ...(readWrite.checked
+        ? {inspect_only: false, allow_read_write: true, confirm: readWriteConfirm.value} : {})};
+      if (attachMode.value === 'jrp') Object.assign(body, {endpoint: endpoint.value, auth_token: authToken.value, target_id: targetId.value});
+      else body.pid = Number(pythonPid.value);
+      try {
+        const result = await post(ctx, 'attach', body);
+        if (!disposed) { ctx.target.set(result.slot_id); await refreshSlots(result.slot_id); }
+      } finally { authToken.value = ''; }
+    }));
     button(sourceControls, '卸载', () => run(async () => {
       const sid = target(); await post(ctx, 'detach', {slot_id: sid});
       if (disposed) return;
@@ -297,10 +369,12 @@ export function activate(ctx) {
       return n;
     };
     const scanRequest = async (action, scanMode) => {
-      const sid = target(), body = {target: sid, action, mode: scanMode, value_type: type.value, max_results: 50};
+      const sid = target(), textType = mode.value.startsWith('utf') ? mode.value : type.value;
+      const body = {target: sid, action, mode: scanMode, value_type: textType, max_results: 50,
+        case_sensitive: caseSensitive.checked, writable_only: writableOnly.checked, ...(alignment.value ? {alignment: Number(alignment.value)} : {})};
       if (action !== 'reset') {
         if (scanMode === 'aob') body.pattern = value.value;
-        if (scanMode === 'exact') body.value = type.value === 'bytes' ? JSON.parse(value.value) : numeric(value);
+        if (scanMode === 'exact' || scanMode.startsWith('utf')) body.value = textType.startsWith('utf') ? value.value : type.value === 'bytes' ? JSON.parse(value.value) : numeric(value);
         if (scanMode === 'range') {
           if (low.value.trim()) body.min_value = numeric(low);
           if (high.value.trim()) body.max_value = numeric(high);
@@ -339,6 +413,19 @@ export function activate(ctx) {
       if (!disposed) { watchRows.replaceChildren(); await refreshWatches(''); }
     }));
     button(watchActions, '刷新监视组', () => run(() => refreshWatches()));
+    const diffPanel = node('section', '', 'jz-card'), diffControls = node('div'); diffPanel.append(node('h2', '多路径基线差分 watch_diff'), diffControls); host.append(diffPanel);
+    const diffPaths = node('textarea'); diffPaths.setAttribute('aria-label', '差分路径（每行一个）'); diffPanel.append(diffPaths);
+    const delay = field(diffControls, '采样延迟 0–10 秒', 'number', '0'), baseline = field(diffControls, '可选 baseline JSON');
+    const diffRows = table(diffPanel, ['path', 'after', 'before', 'delta', 'status']); let diffCurrent = null, diffTarget = '';
+    button(diffControls, '执行差分', () => run(async () => {
+      const sid = target(), result = await post(ctx, 'watch-diff', {target: sid, paths: diffPaths.value.split(/\r?\n/).map(p => p.trim()).filter(Boolean),
+        sample_delay_sec: Number(delay.value), ...(baseline.value ? {baseline: JSON.parse(baseline.value)} : {})});
+      if (!disposed && slot.value === sid) { diffCurrent = result.current; diffTarget = sid; diffRows.replaceChildren(...result.changes.map(changeRow)); }
+    }));
+    button(diffControls, '将 current 设为新基线', () => run(() => {
+      if (!diffCurrent || diffTarget !== target()) throw new Error('请先采样当前目标');
+      baseline.value = JSON.stringify(diffCurrent);
+    }));
     watchSelect.onchange = () => run(async () => {
       watchRows.replaceChildren();
       if (!watchSelect.value) return;

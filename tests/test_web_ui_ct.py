@@ -3,6 +3,8 @@ from contextlib import closing
 import http.client
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -137,6 +139,96 @@ class CtTests(unittest.TestCase):
         arm = self.arm()
         for fields in ({"action": "command"}, {"dry_run": "false"}, {"expected_rev": True}, {"extra": 1}, {"action": "freeze", "interval_ms": True}):
             self.assertEqual(self.call("ct/apply-entry", {**body, **fields}, arm=arm)[0], 400)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node required for DOM runtime probe')
+    def test_wave5_dom_ct_scan_and_launcher_payloads(self):
+        root = Path(__file__).parents[1] / 'jizaihou/bridges/ui_assets/plugins'
+        script = r'''
+import assert from 'node:assert/strict';
+import {pathToFileURL} from 'node:url';
+class Element {
+  constructor(tag) { this.tagName=tag; this.children=[]; this.value=''; this.checked=false; this.dataset={}; this._text=''; this.classList={add(){},remove(){}}; }
+  set textContent(v) { this._text=String(v); this.children=[]; }
+  get textContent() { return this._text+this.children.map(n=>n.textContent).join(''); }
+  append(...nodes) { for(const n of nodes) { this.children.push(n); if(this.tagName==='select'&&this.children.length===1) this.value=n.value; } }
+  replaceChildren(...nodes) { this.children=[]; this._text=''; this.append(...nodes); }
+  setAttribute(k,v) { assert.notEqual(k,'style'); this[k]=v; }
+}
+globalThis.document={createElement:tag=>new Element(tag),getElementById:()=>true};
+globalThis.Option=class extends Element { constructor(text,value) { super('option'); this.textContent=text; this.value=value; } };
+const all=root=>[root,...root.children.flatMap(all)];
+const button=(root,title)=>all(root).find(n=>n.tagName==='button'&&n.textContent===title);
+const field=(root,title)=>all(root).find(n=>n.tagName==='label'&&n._text===title).children[0];
+const flush=async()=>{ for(let i=0;i<6;i++) await new Promise(r=>setImmediate(r)); };
+for(const name of ['ct_table','scan_lab','launcher']) {
+  const {activate}=await import(pathToFileURL(process.argv[2]+'/'+name+'.js').href);
+  for(const role of ['admin','read_only']) {
+    const panels=new Map(), calls=[]; let target='native', changed;
+    const ctx={manifest:{auth_role:role,read_only:role==='read_only',plugins:[]},registerPanel:(id,p)=>panels.set(id,p),registerCommand:()=>()=>{},
+      target:{get:()=>target,onChange:fn=>{changed=fn;return()=>{};}},api:async(path,options)=>{
+        const body=options?.body?JSON.parse(options.body):null; calls.push({path,body,headers:options?.headers});
+        if(path.endsWith('/ct/tables?limit=200')) return {tables:[{app_name:'demo'}]};
+        if(path.includes('/ct/table?')) return {table:{entries:[{entry_id:'hp',path:'0x1000',value_type:'i32'}],groups:[]}};
+        if(path.endsWith('/ct/bind')) return {entries:[{entry_id:'hp',resolved:true,value:10}]};
+        if(path.includes('/write/rules?')) return {rules:[]};
+        if(path.endsWith('/write/arm')) return {arm_token:'arm',expires_in:60};
+        if(path.endsWith('/ct/apply-entry')) return {dry_run:body.dry_run,before:10,after:body.value,rev:7};
+        if(path.endsWith('/python/processes')) return {processes:[]};
+        if(path.endsWith('/python/start')) return {slot_id:'python',access_mode:body.access_mode||'inspect_only'};
+        if(path.endsWith('/heap-find')) return {matches:[{class_name:'<img onerror=x>',mount_path:'heap.0'}]};
+        if(path.includes('/scan/')) return {candidates:[],candidate_count:0};
+        throw new Error('unexpected API '+path);
+      }};
+    activate(ctx); const host=new Element('main'), dispose=panels.get(name).mount(ctx,host); await flush();
+    if(name==='ct_table'&&role==='admin') {
+      await button(host,'布防当前目标 60s').onclick();
+      field(host,'JSON 值').value='20'; field(host,'dry_run 预演').checked=true; field(host,'expected_rev（可选）').value='7';
+      all(host).find(n=>n['aria-label']==='value_type').value='i32';
+      await button(host,'改值').onclick();
+      assert.deepEqual(calls.at(-1).body,{target:'native',action:'mutate',path:'0x1000',value:20,dry_run:true,value_type:'i32',expected_rev:7});
+      assert.equal(calls.at(-1).headers['X-Jizai-Arm'],'arm'); assert(host.textContent.includes('dry_run 预演：'));
+      field(host,'interval_ms').value='600'; field(host,'rule_id').value='f1';
+      await all(host).find(n=>n['aria-label']?.startsWith('冻结 ')).onchange();
+      const freeze=calls.find(c=>c.body?.action==='freeze'); assert.equal(freeze.body.interval_ms,600); assert.equal(freeze.body.rule_id,'f1');
+      const before=calls.length; target='other'; changed(); await button(host,'改值').onclick(); assert.equal(calls.length,before);
+    }
+    if(name==='scan_lab') {
+      const mode=all(host).find(n=>n.tagName==='select'); mode.value='utf16le'; field(host,'数值 / 字符串 / AOB').value='Hello';
+      field(host,'case_sensitive').checked=false; field(host,'alignment（留空自动）').value='2';
+      await button(host,'首次扫描').onclick(); assert.equal(calls.at(-1).body.case_sensitive,false); assert.equal(calls.at(-1).body.alignment,2);
+      await button(host,'精确复扫').onclick(); assert.equal(calls.at(-1).body.value,'Hello');
+      field(host,'class_name').value='Player'; field(host,'attr_names（逗号分隔）').value='hp,name';
+      if(role==='admin') { field(host,'mount_prefix（留空仅探测）').value='found'; field(host,'手输 mount_heap 确认挂载').value='mount_heap'; }
+      else assert(field(host,'mount_prefix（留空仅探测）').disabled);
+      await button(host,'查找实例 / 确认挂载').onclick(); assert.deepEqual(calls.at(-1).body.attr_names,['hp','name']);
+      assert.equal(calls.at(-1).body.mount_prefix,role==='admin'?'found':''); assert(host.textContent.includes('<img onerror=x>'));
+    }
+    if(name==='launcher'&&role==='admin') {
+      field(host,'模块名 / 脚本路径').value='demo'; field(host,'手输 launch 确认启动').value='launch';
+      field(host,'读写模式 read_write（高危）').checked=true; field(host,'手输 enable_read_write 二次确认').value='enable_read_write';
+      await button(host,'确认启动（默认只读）').onclick();
+      const start=calls.find(c=>c.path.endsWith('/python/start')).body;
+      assert.equal(start.allow_read_write,true); assert.equal(start.read_write_confirm,'enable_read_write'); assert.equal(start.access_mode,'mutable');
+    }
+    if(name==='launcher'&&role==='read_only') assert(!button(host,'确认启动（默认只读）'));
+    dispose();
+  }
+}
+'''
+        result = subprocess.run([shutil.which('node'), '--input-type=module', '-', str(root)], input=script,
+                                text=True, encoding='utf-8', capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_wave5_frontend_full_parameter_controls(self):
+        root = Path(__file__).parents[1] / 'jizaihou/bridges/ui_assets/plugins'
+        expected = {'trainer.js': ('watch-diff', "'commit'", 'watch_path', 'action_args', 'rebind_repo', 'min_confidence', 'author', 'allow_read_write', 'auth_token'),
+                    'scan_lab.js': ('heap-find', 'mount_prefix', 'attr_names', 'constructor_expr', 'case_sensitive', 'writable_only', 'alignment'),
+                    'launcher.js': ('read_write_confirm', 'enable_read_write', 'allow_read_write'),
+                    'ct_table.js': ('expected_rev', 'dry_run', 'interval_ms', 'rule_id', 'value_type')}
+        for name, fields in expected.items():
+            source = (root / name).read_text(encoding='utf-8')
+            for field in fields:
+                self.assertIn(field, source, name)
 
     def test_frontend_contract(self):
         root = Path(__file__).parents[1] / "jizaihou/bridges/ui_assets/plugins"

@@ -11,7 +11,33 @@ from urllib.parse import parse_qs, urlsplit
 from jizaihou.backends.win32_memory import AntiCheatBlockedError, MemoryBackendError, Win32ProcessMemoryBackend
 from jizaihou.bridges.web_ui import HttpJsonError, read_json_body, send_json
 from jizaihou.core.contracts import ActionIntent, ChannelTier
+from jizaihou.protocol.jrp import parse_loopback_endpoint, _redact_auth
 from jizaihou.security.taint_gate import CapabilityScope
+
+
+def _jrp_endpoint(value):
+    if (not isinstance(value, str) or len(value) > 2048
+            or any(c.isspace() or ord(c) < 32 for c in value)):
+        raise HttpJsonError(400, "invalid_endpoint")
+    parsed = urlsplit(value if "://" in value else "tcp://" + value)
+    if parsed.username is not None or parsed.password is not None or parsed.path or parsed.query or parsed.fragment:
+        raise HttpJsonError(400, "invalid_endpoint")
+    try:
+        host, port = parse_loopback_endpoint(value)
+    except ValueError:
+        raise HttpJsonError(400, "invalid_endpoint") from None
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def _jrp_params(workbench, target):
+    record = getattr(workbench, "_trainer_jrp_connections", {}).get(target)
+    if record is None:
+        handle = workbench.engine.get_target(target)
+        return {"endpoint": _jrp_endpoint(handle.endpoint)} if handle and handle.endpoint else {}
+    handle, endpoint, token = record
+    if workbench.engine.get_target(target) is not handle or handle.endpoint != endpoint:
+        raise HttpJsonError(409, "jrp_target_changed")
+    return dict(endpoint=endpoint, auth_token=token)
 
 
 def _safe_values(value):
@@ -31,6 +57,7 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
     lifecycle_lock = threading.Lock()
     wake, closed = threading.Event(), threading.Event()
     worker = None
+    connections = workbench._trainer_jrp_connections = getattr(workbench, "_trainer_jrp_connections", {})
 
     def text(value, name):
         if not isinstance(value, str) or not value.strip() or len(value) > 2048:
@@ -61,7 +88,7 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
             sid, slot = target.slot_id, mounted[target.slot_id]
         if target is None:
             target = next((engine.get_target(t["target_id"]) for t in engine.list_targets() if t["slot_id"] == sid), None)
-        if slot is None and not (target and target.kind == "python" and target.endpoint):
+        if slot is None and not (target and target.endpoint):
             raise HttpJsonError(404, "slot_not_found")
         return sid, slot, target
 
@@ -74,6 +101,7 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                                   if callable(getattr(slot, name, None))])
 
     def execute(sid, operation, params):
+        params = {**_jrp_params(workbench, sid), **params}
         receipt = engine.execute(ActionIntent(intent_id="trainer-" + secrets.token_hex(8), domain="reality",
                                              operation=operation, target=sid, params=params,
                                              max_tier=ChannelTier.TIER_0_PROGRAMMATIC), scope=CapabilityScope(read_only=True))
@@ -111,7 +139,8 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
             baseline = record["history"][-1]["current"] if record["history"] else {}
         try:
             resolve(record["target"])
-            diff = engine.watch_diff(record["target"], record["paths"], baseline=baseline)
+            diff = engine.watch_diff(record["target"], record["paths"], baseline=baseline,
+                                     **_jrp_params(workbench, record["target"]))
             with lock:
                 if not owns_slot() or watches.get(wid) is not record:
                     raise HttpJsonError(404, "watch_not_found")
@@ -178,6 +207,11 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
             watches.clear()
         if thread is not None:
             thread.join(timeout=2.0)
+        release = getattr(workbench, "_trainer_write_release", None)
+        if release:
+            for sid in tuple(connections):
+                release(sid)
+        connections.clear()
 
     def dispatch(request, body, query, path):
         nonlocal worker
@@ -204,15 +238,42 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                 count = len(watches)
             result = dict(slots=[summary(sid, s, engine.get_target(sid)) for sid, s in slots().items()],
                           active_watches_count=count)
+            for sid, (target, _, _) in tuple(connections.items()):
+                if engine.get_target(sid) is target:
+                    result["slots"].append(dict(slot_id=sid, slot_type=target.kind, app_name=target.app_name,
+                                               inspect_only=target.metadata["inspect_only"], capabilities=["inspect", "scan_first", "scan_next"]))
             if query.get("discover") == ["1"]:
                 result.update(live_slots=engine.list_live_slots(), cdp_targets=engine.discover_cdp_targets())
             return result
         if path == "attach":
-            pid = integer(body.get("pid"), 1, 0xFFFFFFFF, "pid")
             mode = text(body.get("mode", "native"), "mode")
             app = body.get("app_name", "")
-            if not isinstance(app, str) or len(app) > 2048 or mode not in ("native", "python"):
+            if not isinstance(app, str) or len(app) > 2048 or mode not in ("native", "python", "jrp"):
                 raise HttpJsonError(400, "invalid_attach")
+            mutable = body.get("inspect_only", True) is False or body.get("access_mode", "inspect_only") in ("mutable", "read_write")
+            if mode == "jrp":
+                endpoint = _jrp_endpoint(body.get("endpoint"))
+                token = body.get("auth_token")
+                if token is not None and (not isinstance(token, str) or len(token) > 2048):
+                    raise HttpJsonError(400, "invalid_auth_token")
+                sid = text(body.get("target_id", body.get("slot_id")), "target_id")
+                with engine._provider_lock, engine._target_lock:
+                    if sid in slots() or engine.get_target(sid):
+                        raise HttpJsonError(409, "slot_in_use")
+                    try:
+                        handshake = engine.jrp_client.handshake(endpoint, auth_token=token)
+                    except (RuntimeError, ValueError, OSError):
+                        raise HttpJsonError(400, "jrp_handshake_failed") from None
+                    if handshake.get("inspect_only") is not True and not mutable:
+                        raise HttpJsonError(403, "readonly_enforced")
+                    target = engine.register_target(target_id=sid, kind="jrp", app_name=app, slot_id=sid,
+                                                    endpoint=endpoint, metadata={"inspect_only": not mutable})
+                    connections[sid] = (target, endpoint, token)
+                data = dict(slot_id=sid, slot_type="jrp", app_name=app, inspect_only=not mutable)
+                engine.audit_ledger.append("trainer_jrp_attached", dict(target=sid, inspect_only=not mutable))
+                send_json(request, 201, data)
+                return
+            pid = integer(body.get("pid"), 1, 0xFFFFFFFF, "pid")
             sid = body.get("slot_id")
             if sid is not None:
                 sid = text(sid, "slot_id")
@@ -222,17 +283,29 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                 if sid in mounted or (target and (target.kind != "native" or target.pid != pid or target.slot_id in mounted)):
                     raise HttpJsonError(400, "slot_in_use")
                 kwargs = {"backend": process_backend_factory()} if process_backend_factory else {}
-                slot = engine.attach_native_pid(pid, slot_id=sid, app_name=app, inspect_only=True, **kwargs)
+                slot = engine.attach_native_pid(pid, slot_id=sid, app_name=app, inspect_only=not mutable, **kwargs)
                 data = summary(slot.slot_id, slot)
             else:
                 if sid is not None:
                     raise HttpJsonError(400, "python_slot_id_is_automatic")
-                handle = engine.attach_python_pid(pid, app_name=app, access_mode="inspect_only")
-                handshake = engine.jrp_client.handshake(handle.endpoint)
-                if handshake.get("inspect_only") is not True:
+                token = body.get("auth_token")
+                if token is not None and (not isinstance(token, str) or len(token) > 2048):
+                    raise HttpJsonError(400, "invalid_auth_token")
+                if mutable and not token:
+                    token = secrets.token_hex(32)
+                credentials = {"auth_token": token} if token is not None else {}
+                handle = engine.attach_python_pid(pid, app_name=app, access_mode="mutable" if mutable else "inspect_only", **credentials)
+                handshake = engine.jrp_client.handshake(handle.endpoint, **credentials)
+                if handshake.get("inspect_only") is not (not mutable):
                     raise HttpJsonError(403, "readonly_enforced")
+                target = engine.get_target(handle.slot_id)
+                if target is not None:
+                    target.metadata["inspect_only"] = not mutable
+                    connections[handle.slot_id] = (target, handle.endpoint, token)
                 data = dict(slot_id=handle.slot_id, slot_type="python", pid=pid, app_name=handle.app_name,
-                            inspect_only=True, rev=handshake.get("rev"), capabilities=["inspect", "scan_first", "scan_next", "scan_reset"])
+                            inspect_only=not mutable, rev=handshake.get("rev"), capabilities=["inspect", "scan_first", "scan_next", "scan_reset"])
+            if mutable:
+                engine.audit_ledger.append("trainer_read_write_enabled", dict(slot_id=data["slot_id"], mode=mode))
             send_json(request, 201, data)
             return
         if path == "detach":
@@ -252,14 +325,24 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
             from jizaihou.state.native_slot import NativeProcessSlot
             from jizaihou.state.live_slot import LiveStateSlot
             from jizaihou.protocol.cdp_bridge import CdpVirtualStateSlot
-            if isinstance(slot, NativeProcessSlot):
+            if target and target.kind == "jrp":
+                release = getattr(workbench, "_trainer_write_release", None)
+                if release:
+                    release(target.target_id)
+                result = engine.close_target(target.target_id)
+                connections.pop(target.target_id, None)
+            elif isinstance(slot, NativeProcessSlot):
                 result = engine.detach_native_pid(sid)
             elif target and target.kind == "python" and target.pid:
                 if any(t["pid"] == target.pid and t["kind"] != "python" for t in engine.list_targets()):
                     raise HttpJsonError(400, "shared_pid")
+                release = getattr(workbench, "_trainer_write_release", None)
+                if release:
+                    release(sid)
                 result = engine.detach_python_pid(target.pid)
                 if not result.get("detached"):
                     raise HttpJsonError(400, "detach_unconfirmed")
+                connections.pop(sid, None)
             elif isinstance(slot, (LiveStateSlot, CdpVirtualStateSlot)) and target:
                 result = engine.close_target(target.target_id)
             else:
@@ -274,15 +357,41 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                 for key in removed:
                     workbench.publish_event("trainer", dict(kind="slot_detached", slot_id=key))
             return result
+        if path == "watch-diff":
+            target = text(body.get("target", body.get("endpoint")), "target")
+            if "endpoint" not in body:
+                target, _, _ = resolve(target)
+            delay = body.get("sample_delay_sec", 0.0)
+            if type(delay) not in (int, float) or not math.isfinite(delay) or not 0 <= delay <= 10:
+                raise HttpJsonError(400, "invalid_sample_delay_sec")
+            if "paths" not in body or ("baseline" in body and not isinstance(body["baseline"], dict)):
+                raise HttpJsonError(400, "invalid_baseline_or_paths")
+            remote = _jrp_params(workbench, target)
+            if "endpoint" in body:
+                remote = {"endpoint": _jrp_endpoint(body["endpoint"])}
+            if "auth_token" in body:
+                if not isinstance(body["auth_token"], str) or len(body["auth_token"]) > 2048:
+                    raise HttpJsonError(400, "invalid_auth_token")
+                remote["auth_token"] = body["auth_token"]
+            try:
+                result = engine.watch_diff(target, paths(body, 64), baseline=body.get("baseline"), sample_delay_sec=delay, **remote)
+            except (RuntimeError, ValueError, OSError):
+                raise HttpJsonError(400, "watch_diff_failed") from None
+            return _redact_auth(result, remote.get("auth_token"), text_scope=False)
         if path == "scan":
             sid, slot, _ = resolve(body.get("target"))
             action = text(body.get("action", "first"), "action")
             mode = text(body.get("mode", "exact"), "mode")
             kind = text(body.get("value_type", "i32"), "value_type")
-            if action not in ("first", "next", "reset") or mode not in ("exact", "range", "aob", "changed", "unchanged", "increased", "decreased") or kind not in ("i32", "u32", "i64", "u64", "f32", "f64", "bytes"):
+            if mode in ("utf8", "utf16le"):
+                kind, mode = mode, "text"
+            if action not in ("first", "next", "reset") or mode not in ("exact", "range", "aob", "unknown", "text", "changed", "unchanged", "increased", "decreased") or kind not in ("i32", "u32", "i64", "u64", "f32", "f64", "bytes", "utf8", "utf16le"):
                 raise HttpJsonError(400, "invalid_scan")
             params = {k: v for k, v in body.items() if k not in {"target", "action"}}
             params.update(mode=mode, value_type=kind)
+            case = params.pop("case_sensitive", True)
+            if type(case) is not bool:
+                raise HttpJsonError(400, "invalid_case_sensitive")
             params["max_results"] = integer(body.get("max_results", 50), 1, 200, "max_results")
             if "alignment" in body:
                 integer(body["alignment"], 1, 65536, "alignment")
@@ -291,6 +400,9 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
             for key in ("value", "min_value", "max_value", "tolerance"):
                 value = body.get(key)
                 if value is None:
+                    continue
+                if key == "value" and kind in ("utf8", "utf16le"):
+                    text(value, "value")
                     continue
                 if key == "value" and kind == "bytes":
                     if not isinstance(value, list) or not 1 <= len(value) <= 256 or any(type(v) is not int or not 0 <= v <= 255 for v in value):
@@ -307,10 +419,10 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                 params["value_type"] = f"bytes:{len(body['value'])}" if isinstance(body.get("value"), list) else "bytes:1"
             if mode == "aob" and (not isinstance(body.get("pattern"), str) or not 1 <= len(body["pattern"].split()) <= 256):
                 raise HttpJsonError(400, "invalid_pattern")
-            if action == "first" and mode not in ("exact", "range", "aob"):
+            if action == "first" and mode not in ("exact", "range", "aob", "unknown", "text"):
                 raise HttpJsonError(400, "invalid_initial_mode")
             if action != "reset":
-                if mode == "exact" and body.get("value") is None:
+                if mode in ("exact", "text") and body.get("value") is None:
                     raise HttpJsonError(400, "value_required")
                 if mode == "range" and ((body.get("min_value") is None and body.get("max_value") is None)
                                         or (body.get("min_value") is not None and body.get("max_value") is not None
@@ -319,10 +431,17 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                 if mode == "range":
                     params.pop("value", None)
                 if getattr(slot, "slot_type", "") != "native":
-                    if mode == "aob" or kind == "bytes" or (action == "next" and mode == "range"):
+                    if mode in ("aob", "unknown", "text") or kind in ("bytes", "utf8", "utf16le") or (action == "next" and mode == "range"):
                         raise HttpJsonError(400, "unsupported_scan_mode")
                     params["value_type"] = "float" if kind.startswith("f") else "int"
-            result = execute(sid, "state_scan_" + action, {} if action == "reset" else params)
+            if action == "first" and kind in ("utf8", "utf16le") and getattr(slot, "slot_type", "") == "native":
+                intent = ActionIntent("trainer-text-" + secrets.token_hex(8), "reality", "state_scan_first", sid, params)
+                verdict = engine.policy_gate.evaluate(intent, scope=CapabilityScope(read_only=True))
+                if not verdict.allowed:
+                    raise HttpJsonError(403, verdict.reason)
+                result = slot.scan_first(ignore_case=not case, **params)
+            else:
+                result = execute(sid, "state_scan_" + action, {} if action == "reset" else params)
             if "candidates" in result:
                 result["candidates"] = result["candidates"][:params["max_results"]]
             return result
@@ -387,11 +506,17 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
         path = parsed.path.removeprefix("/api/trainer/")
         query = parse_qs(parsed.query)
         body = {} if request.command == "GET" else read_json_body(request)
-        if (("inspect_only" in body and body["inspect_only"] is not True)
-                or ("access_mode" in body and body["access_mode"] != "inspect_only")):
+        if "inspect_only" in body and type(body["inspect_only"]) is not bool:
             raise HttpJsonError(400, "readonly_enforced")
-        allowed = {"attach": {"mode", "pid", "slot_id", "app_name", "inspect_only", "access_mode"},
-                   "detach": {"slot_id", "pid"}, "scan": {"target", "action", "mode", "value", "min_value", "max_value", "value_type", "pattern", "alignment", "writable_only", "tolerance", "max_results"},
+        if "access_mode" in body and body["access_mode"] not in ("inspect_only", "mutable", "read_write"):
+            raise HttpJsonError(400, "readonly_enforced")
+        mutable = body.get("inspect_only", True) is False or body.get("access_mode", "inspect_only") in ("mutable", "read_write")
+        if mutable and (getattr(request, "token_role", None) != "admin" or body.get("allow_read_write") is not True
+                        or body.get("confirm") != "enable_read_write"):
+            raise HttpJsonError(403, "readonly_enforced")
+        allowed = {"attach": {"mode", "pid", "slot_id", "app_name", "inspect_only", "access_mode", "allow_read_write", "confirm", "endpoint", "auth_token", "target_id"},
+                   "detach": {"slot_id", "pid"}, "scan": {"target", "action", "mode", "value", "min_value", "max_value", "value_type", "pattern", "case_sensitive", "alignment", "writable_only", "tolerance", "max_results"},
+                   "watch-diff": {"target", "paths", "baseline", "sample_delay_sec", "endpoint", "auth_token"},
                    "inspect": {"target", "path", "paths"}, "watches": {"target", "path", "paths", "poll_interval_ms", "label"} if request.command == "POST" else {"watch_id"},
                    "watches/poll": {"watch_id"}, "watches/close": {"watch_id"}}
         if body.keys() - allowed.get(path, set()):
@@ -420,8 +545,9 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                                  icon="trainer", popouts=[{"id": "memory-watch", "title": "Memory Watch"}], plugin_name="trainer")
     for method, path in (("GET", "processes"), ("GET", "slots"), ("POST", "attach"), ("POST", "detach"),
                          ("POST", "scan"), ("POST", "inspect"), ("GET", "describe"), ("GET", "watches"),
+                         ("POST", "watch-diff"),
                          ("POST", "watches"), ("POST", "watches/poll"), ("POST", "watches/close"), ("DELETE", "watches")):
-        workbench.register_api_route(method, "/api/trainer/" + path, handle, plugin_name="trainer")
+        workbench.register_api_route(method, "/api/trainer/" + path, handle, plugin_name="trainer", read_only=path == "watch-diff")
     workbench.register_stop_hook(stop, plugin_name="trainer")
     with workbench._condition:
         prev = getattr(workbench, "_trainer_stop", None)

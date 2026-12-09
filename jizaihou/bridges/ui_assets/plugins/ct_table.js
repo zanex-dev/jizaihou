@@ -6,8 +6,8 @@ export function activate(ctx) {
     }
     host.classList.add('jz-ct');
     const admin = ctx.manifest.auth_role === 'admin' && !ctx.manifest.read_only;
-    const controller = new AbortController(), controls = node('section'), rows = node('section'), error = node('p'), notice = node('p');
-    controls.className = 'jz-card jz-controls'; error.setAttribute('role', 'alert'); host.append(error, notice, controls, rows);
+    const controller = new AbortController(), controls = node('section'), rows = node('section'), error = node('p'), notice = node('p'), preview = node('pre');
+    controls.className = 'jz-card jz-controls'; error.setAttribute('role', 'alert'); host.append(error, notice, controls, preview, rows);
     let disposed = false, generation = 0, entries = [], groups = [], values = [], rules = [], arm = '', armedTarget = '', armedUntil = 0;
     const run = async fn => { try { error.textContent = ''; await fn(); } catch (e) { if (!disposed && e.name !== 'AbortError') error.textContent = e.message; } };
     const api = (path, body, method) => ctx.api('/api/' + path, {signal: controller.signal, method: method || (body ? 'POST' : 'GET'),
@@ -35,9 +35,20 @@ export function activate(ctx) {
           const actions = node('td'); row.append(actions); table.append(row);
           if (admin) {
             const input = field(actions, 'JSON 值', current?.resolved ? JSON.stringify(current.value) : '0');
-            button(actions, '改值', async () => { await apply({action: 'mutate', path: item.path, value: JSON.parse(input.value)}); await bind(); });
+            const valueType = node('select'); valueType.setAttribute('aria-label', 'value_type');
+            for (const id of ['', 'i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'f32', 'f64']) valueType.append(new Option(id || '自动类型', id));
+            valueType.value = [...valueType.children].some(n => n.value === item.value_type) ? item.value_type : ''; actions.append(valueType);
+            const interval = field(actions, 'interval_ms', '500'), ruleId = field(actions, 'rule_id'); interval.type = 'number';
+            const dryRun = field(actions, 'dry_run 预演'); dryRun.type = 'checkbox';
+            const expectedRev = field(actions, 'expected_rev（可选）'); expectedRev.type = 'number';
+            button(actions, '改值', async () => {
+              await apply({action: 'mutate', path: item.path, value: JSON.parse(input.value), dry_run: dryRun.checked,
+                ...(valueType.value ? {value_type: valueType.value} : {}), ...(expectedRev.value ? {expected_rev: Number(expectedRev.value)} : {})});
+              if (!dryRun.checked) await bind();
+            });
             frozen.onchange = () => run(async () => {
-              try { await apply(rule ? {action: 'unfreeze', rule_id: rule.rule_id} : {action: 'freeze', path: item.path, value: JSON.parse(input.value)}); await bind(); }
+              try { await apply(rule ? {action: 'unfreeze', rule_id: rule.rule_id} : {action: 'freeze', path: item.path, value: JSON.parse(input.value),
+                interval_ms: Number(interval.value), ...(ruleId.value ? {rule_id: ruleId.value} : {})}); await bind(); }
               finally { if (!disposed) render(); }
             });
             button(actions, '编辑', () => { editing = index; alias.value = item.alias || ''; path.value = item.path; type.value = item.value_type || ''; entryGroup.value = item.group || ''; });
@@ -71,9 +82,11 @@ export function activate(ctx) {
       if (disposed || generation !== stamp || ctx.target.get() !== selected) return;
       values = result.entries; rules = active.rules; render(); notice.textContent = '当前值已刷新';
     };
-    const apply = body => {
+    const apply = async body => {
       if (armedTarget !== ctx.target.get() || Date.now() >= armedUntil) throw new Error('请先布防当前目标');
-      return api('ct/apply-entry', {target: ctx.target.get(), ...body});
+      const selected = ctx.target.get(), result = await api('ct/apply-entry', {target: selected, ...body});
+      if (!disposed && selected === ctx.target.get()) preview.textContent = (body.dry_run ? 'dry_run 预演：\n' : '执行回执：\n') + JSON.stringify(result, null, 2);
+      return result;
     };
     selector.onchange = () => run(load); filter.onchange = render;
     button(controls, '刷新表列表', list); button(controls, '绑定并刷新当前目标值', bind);
@@ -95,7 +108,7 @@ export function activate(ctx) {
         editing = -1; values = []; groups = [...new Set(entries.map(item => item.group).filter(Boolean))]; refreshGroups(); render();
       });
     }
-    const offTarget = ctx.target.onChange(() => { generation++; arm = ''; armedTarget = ''; armedUntil = 0; values = []; rules = []; render(); });
+    const offTarget = ctx.target.onChange(() => { generation++; arm = ''; armedTarget = ''; armedUntil = 0; values = []; rules = []; preview.textContent = ''; render(); });
     const commands = [ctx.registerCommand('ct:table', {title: '选择 CT 表', group: 'CT', run: () => selector.focus()}),
       ctx.registerCommand('ct:refresh', {title: '刷新 CT 绑定值', group: 'CT', run: () => run(bind)})];
     run(list);

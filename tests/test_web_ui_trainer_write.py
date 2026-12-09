@@ -40,6 +40,92 @@ class TrainerWriteTests(unittest.TestCase):
             with conn.getresponse() as response:
                 return response.status, json.loads(response.read())
 
+    def test_wave5_watch_rules_panic_and_validation(self):
+        slot = self.engine.register_state_slot('live', {'hp': 10})
+        sid = slot.slot_id
+        body = dict(target=sid, watch_path='hp', op='lt', threshold=0, action_path='hp',
+                    action_value=10, interval_ms=60000, rule_id='watch-test', cooldown_sec=1, max_triggers=1)
+        self.assertEqual(self.call('watch', body)[0], 409)
+        arm = self.call('arm', {'target': sid})[1]['arm_token']
+        self.assertEqual(self.call('watch', body, arm, token='reader')[0], 403)
+        for extra in ({'interval_ms': True}, {'max_triggers': True}, {'cooldown_sec': -1}, {'action_args': []}, {'op': 'LT'}):
+            self.assertEqual(self.call('watch', {**body, **extra}, arm)[0], 400)
+        code, data = self.call('watch', body, arm)
+        self.assertEqual(code, 200, data)
+        active = self.call('rules?target=' + sid, method='GET')[1]
+        self.assertEqual(active['freezes'], active['rules'])
+        self.assertEqual(active['watches'][0]['rule_id'], 'watch-test')
+        self.assertEqual(self.call('unwatch', {'target': sid, 'rule_id': 'watch-test'}, arm)[0], 200)
+        self.assertEqual(self.call('watch', body, arm)[0], 200)
+        self.assertEqual(self.call('panic')[0], 200)
+        self.assertEqual(slot.list_rules()['watches'], [])
+
+    def test_wave5_watch_limits_rate_arm_expiry_and_stop(self):
+        slot = self.engine.register_state_slot('live', {'hp': 10})
+        body = dict(target='live', watch_path='hp', op='lt', threshold=0, action_value=1, interval_ms=60000)
+        arm = self.call('arm', {'target': 'live'})[1]['arm_token']
+        with patch('jizaihou.bridges.web_ui_trainer_write.time.monotonic', return_value=0):
+            self.assertEqual(self.call('watch', {**body, 'rule_id': 'owned'}, arm)[0], 200)
+            for _ in range(19):
+                self.assertEqual(self.call('watch', {**body, 'rule_id': 'owned'}, arm)[0], 200)
+            self.assertEqual(self.call('watch', body, arm)[1]['error'], 'rate_limited')
+        with patch.object(slot, 'list_rules', return_value={'freezes': [], 'watches': [{}] * 32}):
+            self.assertEqual(self.call('watch', body, arm)[1]['error'], 'watch_limit')
+        with patch('jizaihou.bridges.web_ui_trainer_write.time.monotonic', return_value=1e30):
+            self.assertEqual(self.call('watch', body, arm)[1]['error'], 'arm_expired')
+        external = slot.watch('hp', 'lt', 0, action_value=2, interval_ms=60000, rule_id='external')
+        freezer = slot.freezer
+        self.ui.stop()
+        self.assertEqual([r['rule_id'] for r in slot.list_rules()['watches']], [external['rule']['rule_id']])
+        self.assertTrue(freezer.is_running)
+        self.assertEqual(slot.inspect('hp')['value'], 10)
+
+    def test_wave5_panic_disarms_and_clears_other_slots_after_one_failure(self):
+        slot = self.engine.register_state_slot('live', {'hp': 10})
+        arm = self.call('arm', {'target': 'live'})[1]['arm_token']
+        body = dict(target='live', watch_path='hp', op='lt', threshold=0, action_value=1, interval_ms=60000)
+        self.assertEqual(self.call('watch', body, arm)[0], 200)
+        with patch.object(self.slot, 'list_rules', side_effect=ValueError('unreachable')):
+            self.assertEqual(self.call('panic')[1]['error'], 'panic_incomplete')
+        self.assertEqual(slot.list_rules()['watches'], [])
+        self.assertEqual(self.call('mutate', {'target': 'live', 'path': 'hp', 'value': 2}, arm)[1]['error'], 'not_armed')
+
+    def test_wave5_stop_preserves_replaced_watch_rule(self):
+        slot = self.engine.register_state_slot('live', {'hp': 10})
+        arm = self.call('arm', {'target': 'live'})[1]['arm_token']
+        body = dict(target='live', watch_path='hp', op='lt', threshold=0, action_value=1, interval_ms=60000, rule_id='owned')
+        self.assertEqual(self.call('watch', body, arm)[0], 200)
+        slot.watch('hp', 'lt', 0, action_value=2, interval_ms=60000, rule_id='owned')
+        self.ui.stop()
+        self.assertEqual(slot.list_rules()['watches'][0]['action_value'], 2)
+
+    def test_wave5_replaced_slot_watch_is_reaped_on_stop(self):
+        self.engine.register_state_slot('live', {'hp': 10})
+        body = dict(target='live', watch_path='hp', op='lt', threshold=0, action_value=1, interval_ms=60000)
+        for index in range(2):
+            arm = self.call('arm', {'target': 'live'})[1]['arm_token']
+            self.assertEqual(self.call('watch', body, arm)[0], 200)
+            if index == 0:
+                self.engine.register_state_slot('live', {'hp': 20})
+        current = self.engine.state_slots['live'].freezer
+        self.ui.stop()
+        self.assertFalse(current.is_running)
+
+    def test_wave5_jct_full_options_and_workspace_boundary(self):
+        sid = self.slot.slot_id
+        with patch.object(self.engine, 'export_jct_file', return_value={'ok': True}) as export:
+            self.assertEqual(self.call('jct/export', dict(app_name='demo', filename='demo.jct.json', author='author', notes='notes'))[0], 200)
+            self.assertEqual(export.call_args.kwargs, dict(author='author', notes='notes'))
+        with patch.object(self.engine, 'import_jct_file', return_value={'ok': True}) as load:
+            code, data = self.call('jct/import', dict(filename='demo.jct.json', rebind_slot=sid, min_confidence=.8, save=False))
+            self.assertEqual(code, 200, data)
+            self.assertIs(load.call_args.kwargs['rebind_slot'], self.slot)
+            self.assertFalse(load.call_args.kwargs['save'])
+            for extra in ({'rebind_repo': '..'}, {'rebind_repo': str(Path(self.engine.kernel.home).parent)},
+                          {'min_confidence': True}, {'min_confidence': 1.1}, {'save': 1}):
+                self.assertIn(self.call('jct/import', dict(filename='demo.jct.json', **extra))[0], (400, 403))
+            self.assertEqual(load.call_count, 1)
+
     def test_events_do_not_broadcast_arm_secret_and_stop_reaps_writer(self):
         sid = self.slot.slot_id
         with patch.object(self.ui, "publish_event", wraps=self.ui.publish_event) as publish:
@@ -135,6 +221,7 @@ globalThis.clearInterval=fn=>timers.delete(fn);
 const {activate}=await import(pathToFileURL(process.argv[2]).href);
 const flush=async()=>{for(let i=0;i<5;i++) await new Promise(resolve=>setImmediate(resolve));};
 const findButton=(root,title)=>all(root).find(n=>n.tagName==='button'&&n.textContent===title);
+const field=(root,title)=>all(root).find(n=>n.tagName==='label'&&n._text===title).children[0];
 for (const role of ['read_only','admin']) {
   const panels=new Map(), widgets=new Map(), calls=[];
   let receive, current='native:42', off=0, onTarget;
@@ -150,6 +237,9 @@ for (const role of ['read_only','admin']) {
       if(path.endsWith('/write/arm')) return {arm_token:'secret',expires_in:60};
       if(path.includes('/write/rules?')) return {rules:[]};
       if(path.endsWith('/write/mutate')) return {rev:body.dry_run?1:2,before:10,after:20};
+      if(path.endsWith('/write/commit')) return {rev:2,committed:true};
+      if(path.endsWith('/scan')) return {candidates:[]};
+      if(path.endsWith('/watch-diff')) return {current:{hp:2},changes:[{path:'hp',before:1,after:2,delta:1,status:'increased'}]};
       throw new Error('unexpected '+path);
     }};
   activate(ctx);
@@ -161,6 +251,15 @@ for (const role of ['read_only','admin']) {
   } else {
     assert(widgets.has('trainer-panic'));
     await findButton(host,'布防 60s').onclick();
+    assert.equal(findButton(host,'提交事务').disabled,false);
+    await findButton(host,'提交事务').onclick(); assert.equal(calls.at(-1).body.target,current);
+    all(host).find(n=>n['aria-label']==='扫描方式').value='utf16le';
+    field(host,'数值 / 字节数组 / AOB').value='Hello';
+    await findButton(host,'首次扫描').onclick(); await findButton(host,'精确复扫').onclick();
+    assert.equal(calls.at(-1).body.value,'Hello'); assert.equal(calls.at(-1).body.value_type,'utf16le');
+    all(host).find(n=>n['aria-label']==='差分路径（每行一个）').value='hp';
+    await findButton(host,'执行差分').onclick(); await findButton(host,'将 current 设为新基线').onclick();
+    assert.deepEqual(JSON.parse(field(host,'可选 baseline JSON').value),{hp:2});
     all(host).find(n=>n['aria-label']==='监视组').value='w';
     receive({kind:'watch_tick',watch_id:'w',target:current,changes:[{path:'0x1000:i32',after:10,before:9,status:'changed'}]});
     const row=all(host).find(n=>n.tagName==='tr'&&n.textContent.includes('0x1000:i32'));
@@ -176,6 +275,8 @@ for (const role of ['read_only','admin']) {
     await stale.onkeydown({key:'Enter',preventDefault(){}});
     const before=calls.filter(c=>c.path.endsWith('/mutate')).length;
     ctx.target.set('native:other'); await flush();
+    const previousBaseline=field(host,'可选 baseline JSON').value;
+    await findButton(host,'将 current 设为新基线').onclick(); assert.equal(field(host,'可选 baseline JSON').value,previousBaseline);
     await stale.onkeydown({key:'Enter',preventDefault(){}});
     assert.equal(calls.filter(c=>c.path.endsWith('/mutate')).length,before,'stale editor must not write to a new target');
   }

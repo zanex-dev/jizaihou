@@ -59,10 +59,13 @@ export function activate(ctx) {
       const advanced = node('details'); advanced.append(node('summary', '高级启动参数')); python.append(advanced);
       const cwd = field(advanced, '工作目录', '.'), root = field(advanced, '根表达式'), app = field(advanced, '应用名'), timeout = field(advanced, '等待秒数 1–15', '5');
       const confirm = field(python, '手输 launch 确认启动');
-      button(python, '只读启动', async () => {
+      const mutable = field(python, '读写模式 read_write（高危）'); mutable.type = 'checkbox';
+      const readWriteConfirm = field(python, '手输 enable_read_write 二次确认');
+      button(python, '确认启动（默认只读）', async () => {
         const result = await api('launcher/python/start', {[mode.value]: entry.value, args: JSON.parse(args.value), cwd: cwd.value,
-          root_expr: root.value, ...(app.value ? {app_name: app.value} : {}), wait_timeout: Number(timeout.value), confirm: confirm.value});
-        if (!disposed) { notice.textContent = '已以 inspect_only 启动：' + result.slot_id; await refresh(); }
+          root_expr: root.value, ...(app.value ? {app_name: app.value} : {}), wait_timeout: Number(timeout.value), confirm: confirm.value,
+          ...(mutable.checked ? {access_mode: 'mutable', allow_read_write: true, read_write_confirm: readWriteConfirm.value} : {})});
+        if (!disposed) { notice.textContent = '已以 ' + result.access_mode + ' 启动：' + result.slot_id; await refresh(); }
       });
     }
     button(python, '刷新托管列表', refresh); python.append(list);

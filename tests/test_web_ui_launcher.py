@@ -48,6 +48,21 @@ class LauncherTests(unittest.TestCase):
         self.engine.register_target(target_id=sid, kind="python", slot_id=sid, pid=proc.pid, app_name="demo", endpoint=proc.endpoint)
         return proc
 
+    def test_wave5_mutable_start_requires_admin_and_second_confirmation(self):
+        base = dict(module='demo', confirm='launch', access_mode='mutable')
+        with patch.object(self.engine, 'launch_python_target', side_effect=self.launch_mock) as launch:
+            self.assertEqual(self.call('launcher/python/start', base)[0], 403)
+            launch.assert_not_called()
+            self.assertEqual(self.call('launcher/python/start', {**base, 'allow_read_write': True}, reader=True)[0], 403)
+            code, data = self.call('launcher/python/start', {**base, 'allow_read_write': True, 'read_write_confirm': 'enable_read_write'})
+            self.assertEqual(code, 200, data)
+            self.assertEqual(launch.call_args.kwargs['access_mode'], 'mutable')
+            self.assertIsInstance(launch.call_args.kwargs['auth_token'], str)
+            self.assertGreaterEqual(len(launch.call_args.kwargs['auth_token']), 32)
+            self.assertEqual(data['access_mode'], 'mutable')
+            self.assertEqual(self.call('launcher/python/processes')[1]['processes'][0]['access_mode'], 'mutable')
+            self.assertNotIn(launch.call_args.kwargs['auth_token'], json.dumps(self.call('launcher/python/processes')[1]))
+
     def test_reader_matrix(self):
         for action in ("cdp/mount", "cdp/eval", "python/start", "python/stop", "trace/distill"):
             self.assertEqual(self.call("launcher/" + action, {}, reader=True), (403, {"error": "readonly_token"}))
@@ -113,7 +128,8 @@ class LauncherTests(unittest.TestCase):
         with patch.object(self.engine, "launch_python_target") as launch:
             for fields in ({"script": "../bad.py"}, {"cwd": ".."}, {"cwd": "\x00"}, {"args": ["x"] * 33},
                            {"args": "--x"}, {"wait_timeout": True}, {"wait_timeout": 16}, {"access_mode": "mutable"}, {"detached": True}):
-                self.assertEqual(self.call("launcher/python/start", {"module": "demo", "confirm": "launch", **fields})[0], 400, fields)
+                self.assertEqual(self.call("launcher/python/start", {"module": "demo", "confirm": "launch", **fields})[0],
+                                 403 if fields == {'access_mode': 'mutable'} else 400, fields)
             launch.assert_not_called()
 
     def test_distill_gate_and_storage(self):
