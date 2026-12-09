@@ -268,7 +268,7 @@ async function boot() {
   options($('target'), [['', '未选择目标'], ...targets.targets.map(t => [t.target_id, t.app_name || t.target_id])], currentTarget);
   for (const [id, spec] of [...panels].sort((a, b) => (a[1].order ?? 100) - (b[1].order ?? 100))) {
     const button = document.createElement('button');
-    button.textContent = spec.icon || spec.title.slice(0, 1);
+    button.textContent = spec.icon?.length === 1 ? spec.icon : spec.title.slice(0, 1);
     button.title = spec.title;
     button.setAttribute('aria-label', spec.title);
     button.dataset.panel = id;

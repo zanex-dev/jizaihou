@@ -3,10 +3,11 @@ function node(tag, text = '', className = '') {
 }
 export function table(headers, rows, limit = 200) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error('Table limit must be 1..200');
-  const result = node('table', '', 'jz-table'), head = node('tr');
-  for (const text of headers) head.append(node('th', text)); result.append(head);
+  const result = node('table', '', 'jz-table'), head = node('tr'), thead = node('thead'), body = node('tbody');
+  for (const text of headers) { const cell = node('th', text); cell.scope = 'col'; head.append(cell); }
+  thead.append(head); result.append(thead, body);
   for (const cells of rows.slice(0, limit)) {
-    const row = node('tr'); for (const text of cells) row.append(node('td', text ?? '')); result.append(row);
+    const row = node('tr'); for (const text of cells) row.append(node('td', text ?? '')); body.append(row);
   }
   return result;
 }

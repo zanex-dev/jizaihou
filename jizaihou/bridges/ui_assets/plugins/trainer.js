@@ -112,7 +112,7 @@ export function activate(ctx) {
     const detailPath = field(detailControls, '路径', 'text', '.');
     const target = () => { if (!slot.value) throw new Error('请先选择槽位'); return slot.value; };
     const watchId = () => { if (!watchSelect.value) throw new Error('请先选择监视组'); return watchSelect.value; };
-    const writeBar = node('section', '', 'jz-card jz-stack'), armStatus = node('strong', '未布防', 'jz-badge');
+    const writeBar = node('details', '', 'jz-card'), writeControls = node('div', '', 'jz-controls'), armStatus = node('strong', '未布防', 'jz-badge');
     const updateArm = () => {
       if (!writeEnabled || disposed) return;
       const seconds = Math.max(0, Math.ceil((armUntil - Date.now()) / 1000));
@@ -175,27 +175,27 @@ export function activate(ctx) {
       row.append(controls); return row;
     };
     if (writeEnabled) {
-      writeBar.append(node('h2', '写入控制'), armStatus); host.prepend(writeBar);
-      button(writeBar, '布防 60s', () => run(async () => {
+      writeBar.append(node('summary', '写入控制 · 布防 / 权限 / .jct'), writeControls); writeControls.append(armStatus); host.prepend(writeBar);
+      button(writeControls, '布防 60s', () => run(async () => {
         const sid = target(), result = await writeCall('arm', {target: sid});
         if (disposed || sid !== slot.value) return;
         armToken = result.arm_token; armTarget = sid; armUntil = Date.now() + result.expires_in * 1000; updateArm();
       }));
-      button(writeBar, '撤销布防', () => run(async () => { await writeCall('disarm', {target: target()}); armToken = ''; updateArm(); }));
-      const confirm = field(writeBar, '手输 slot_id 确认可写切换');
+      button(writeControls, '撤销布防', () => run(async () => { await writeCall('disarm', {target: target()}); armToken = ''; updateArm(); }));
+      const confirm = field(writeControls, '手输 slot_id 确认可写切换');
       for (const [title, writable] of [['只读 → 可写', true], ['锁回只读', false]]) {
-        button(writeBar, title, () => run(async () => {
+        button(writeControls, title, () => run(async () => {
           await writeCall('toggle-writable', {target: target(), writable, confirm: confirm.value}); await refreshSlots();
         }));
       }
-      const app = field(writeBar, '应用名'), filename = field(writeBar, '导出文件名', 'text', 'trainer.jct.json');
-      button(writeBar, '导出 .jct', () => run(() => writeCall('jct/export', {app_name: app.value, filename: filename.value})));
-      const files = node('select'); files.setAttribute('aria-label', '.jct 导入文件'); writeBar.append(files);
-      button(writeBar, '刷新导出文件', () => run(async () => {
+      const app = field(writeControls, '应用名'), filename = field(writeControls, '导出文件名', 'text', 'trainer.jct.json');
+      button(writeControls, '导出 .jct', () => run(() => writeCall('jct/export', {app_name: app.value, filename: filename.value})));
+      const files = node('select'); files.setAttribute('aria-label', '.jct 导入文件'); writeControls.append(files);
+      button(writeControls, '刷新导出文件', () => run(async () => {
         const result = await ctx.api('/api/trainer/write/jct/files');
         if (!disposed) options(files, result.files.map(name => [name, name]), files.value);
       }));
-      button(writeBar, '导入 .jct', () => run(() => writeCall('jct/import', {filename: files.value, ...(app.value ? {app_name: app.value} : {})})));
+      button(writeControls, '导入 .jct', () => run(() => writeCall('jct/import', {filename: files.value, ...(app.value ? {app_name: app.value} : {})})));
     }
     const armTimer = writeEnabled ? setInterval(updateArm, 1000) : null;
     const renderTick = tick => {

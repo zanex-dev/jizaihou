@@ -3,7 +3,7 @@ export function activate(ctx) {
   ctx.registerPanel('trainer_trace', {title: '追踪与堆雷达', order: 37, icon: '追', mount(ctx, host) {
     let disposed = false, arm = '', armedTarget = '', sid = '', generation = 0, supported = false;
     const controller = new AbortController(), error = node('p'), notice = node('p'), controls = node('section');
-    controls.className = 'jz-card jz-stack'; error.setAttribute('role', 'alert'); host.append(error, notice, controls);
+    controls.className = 'jz-card jz-controls'; error.setAttribute('role', 'alert'); host.append(error, notice, controls);
     const admin = ctx.manifest.auth_role === 'admin' && !ctx.manifest.read_only;
     const field = (title, value = '') => { const label = node('label', title), input = node('input'); input.value = value; label.append(input); controls.append(label); return input; };
     const path = field('路径 / CDP 对象', 'x'), hits = field('最多命中 1–500', '200'), duration = field('持续秒数 ≤60', '5'), type = field('堆实例类型', 'Demo');
