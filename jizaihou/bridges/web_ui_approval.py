@@ -119,7 +119,7 @@ def register_approval_plugin(workbench):
             operation = action.split("/")[-1]
             if operation == "validate":
                 return dict(candidate=engine.validate_candidate(cid, scope=CapabilityScope()))
-            reason = text(body.get("reason"))
+            reason = clean(text(body.get("reason")))[:500]
             payload = candidate["payload"]
             rule = payload.get("rule_payload", {}) if candidate["kind"] == "policy_patch" else {}
             existing = engine.get_signal_rule(payload["rule_id"]) if candidate["kind"] == "policy_patch" else None
@@ -134,7 +134,7 @@ def register_approval_plugin(workbench):
                     if payload.get("rule_id") in blocked:
                         raise HttpJsonError(409, "outcome_unknown_blocked")
                     result = engine.promote_candidate(cid, expected_revision=candidate["revision"],
-                                                       validation_id=candidate["validation_id"])
+                                                       validation_id=candidate["validation_id"], reason=reason)
                 else:
                     result = engine.reject_candidate(cid, reason=reason, expected_revision=candidate["revision"])
             return dict(candidate=result, reason=reason)

@@ -56,45 +56,69 @@ async function api(path, options = {}) {
 
 function subscribeSSE(topic, onEvent) {
   const controller = new AbortController();
+  let timer = null, delay = 500, lastError = '';
   const dispose = () => {
     controller.abort();
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
     disposers.delete(dispose);
   };
   disposers.add(dispose);
-  (async () => {
-    const response = await fetch('/api/events' + (topic ? '?' + new URLSearchParams({topic}) : ''), {
-      headers: {Authorization: `Bearer ${token}`}, signal: controller.signal
-    });
-    if (!response.ok) throw new Error(`Stream ${response.status}`);
-    const reader = response.body.getReader(), decoder = new TextDecoder();
-    let buffer = '';
+  const connect = async () => {
+    timer = null;
+    if (closed || controller.signal.aborted) { dispose(); return; }
     try {
-      while (true) {
-        const {value, done} = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, {stream: true}).replace(/\r/g, '');
-        let boundary;
-        while ((boundary = buffer.indexOf('\n\n')) !== -1) {
-          const frame = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + 2);
-          let event = 'message';
-          const data = [];
-          for (const line of frame.split('\n')) {
-            if (line.startsWith('event:')) event = line.slice(6).trim();
-            if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+      const response = await fetch('/api/events' + (topic ? '?' + new URLSearchParams({topic}) : ''), {
+        headers: {Authorization: `Bearer ${token}`}, signal: controller.signal
+      });
+      if (closed || controller.signal.aborted) return;
+      if (response.status === 401 || response.status === 403) {
+        dispose();
+        onEvent({error: `Stream ${response.status}`}, 'error');
+        $('notice').textContent = `Stream ${response.status}`;
+        return;
+      }
+      if (!response.ok) throw new Error(`Stream ${response.status}`);
+      delay = 500;
+      if ($('notice').textContent === lastError) $('notice').textContent = '';
+      const reader = response.body.getReader(), decoder = new TextDecoder();
+      let buffer = '';
+      try {
+        while (!controller.signal.aborted) {
+          const {value, done} = await reader.read();
+          if (controller.signal.aborted) break;
+          if (done) throw new Error('Stream disconnected; reconnecting');
+          buffer += decoder.decode(value, {stream: true}).replace(/\r/g, '');
+          let boundary;
+          while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+            const frame = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + 2);
+            let event = 'message';
+            const data = [];
+            for (const line of frame.split('\n')) {
+              if (line.startsWith('event:')) event = line.slice(6).trim();
+              if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+            }
+            if (data.length) onEvent(JSON.parse(data.join('\n')), event);
           }
-          if (data.length) onEvent(JSON.parse(data.join('\n')), event);
         }
+      } finally {
+        reader.releaseLock();
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        lastError = error.message;
+        $('notice').textContent = lastError;
+        onEvent({error: error.message}, 'error');
       }
     } finally {
-      reader.releaseLock();
+      if (!closed && !controller.signal.aborted) {
+        timer = setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 5000);
+      }
     }
-  })().catch(error => {
-    if (error.name !== 'AbortError') {
-      report(error);
-      onEvent({error: error.message}, 'error');
-    }
-  }).finally(() => disposers.delete(dispose));
+  };
+  connect();
   return dispose;
 }
 

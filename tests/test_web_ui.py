@@ -88,6 +88,19 @@ class WebUiTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 JizaiWebWorkbench(self.engine, **kwargs)
 
+    def test_public_favicon_preserves_api_auth_and_security_headers(self):
+        from jizaihou.bridges.web_ui import _CSP
+        ui = self.start()
+        for method in ("GET", "HEAD"):
+            code, headers, body = self.request(ui, "/favicon.ico", method, auth=False)
+            self.assertEqual((code, body), (204, b""))
+            self.assertEqual(headers["Content-Security-Policy"], _CSP)
+            self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+            self.assertEqual(headers["Cache-Control"], "no-store")
+        for path in ("/api/status", "/api/events", "/api/favicon.ico"):
+            self.assertEqual(self.request(ui, path, auth=False)[0], 401)
+        self.assertEqual(self.request(ui, "/api/status", headers={"Origin": "null"})[0], 403)
+
     def test_static_boundaries_head_ranges_and_themes(self):
         ui = self.start()
         for path in ("/../cli.py", "/%2e%2e/cli.py", "/missing.js", "/%5c..%5ccli.py",

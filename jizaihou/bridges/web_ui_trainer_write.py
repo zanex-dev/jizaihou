@@ -1,4 +1,5 @@
 """Armed trainer operations through the engine's policy, audit and WAL paths."""
+from collections import deque
 import hmac
 from pathlib import Path
 import re
@@ -17,6 +18,8 @@ from jizaihou.state.live_slot import RevisionConflictError
 def register_trainer_write_plugin(workbench):
     engine = workbench.engine
     lock = threading.RLock()
+    local_revisions = deque(maxlen=128)
+    local_freeze_rules = deque(maxlen=128)
     arms, buckets, owned_freezes = {}, {}, {}
     closed = False
 
@@ -39,6 +42,7 @@ def register_trainer_write_plugin(workbench):
         return sid, mounted[sid]
 
     def execute(sid, operation, params):
+        slot = engine.state_slots.get(sid)
         receipt = engine.execute(ActionIntent(
             "trainer-write-" + secrets.token_hex(8), "reality", operation, sid, params,
             max_tier=ChannelTier.TIER_0_PROGRAMMATIC),
@@ -48,6 +52,11 @@ def register_trainer_write_plugin(workbench):
             if "revision conflict" in message.lower():
                 raise HttpJsonError(409, "rev_conflict")
             raise HttpJsonError(403 if not receipt.pre_guard_passed else 400, message)
+        if (operation in {"state_mutate", "state_undo", "state_redo"}
+                and not params.get("dry_run") and receipt.output.get("diff") is not None):
+            local_revisions.append((sid, slot, receipt.output["rev"]))
+        if operation == "state_freeze":
+            local_freeze_rules.append((sid, slot, receipt.output["rule"]["instance_id"]))
         return receipt.output
 
     def authorize(request, target):
@@ -277,4 +286,6 @@ def register_trainer_write_plugin(workbench):
                                     "/api/trainer/write/" + action, handle, plugin_name="trainer_write")
     workbench.register_stop_hook(stop, plugin_name="trainer_write")
     workbench._trainer_write_lock = lock
+    workbench._trainer_local_revisions = local_revisions
+    workbench._trainer_local_freeze_rules = local_freeze_rules
     workbench._trainer_write_authorize = authorize

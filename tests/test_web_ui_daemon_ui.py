@@ -77,6 +77,73 @@ class DaemonUiTests(unittest.TestCase):
         self.ui.stop()
         self.assertFalse(self.ui._daemon_worker.is_alive())
 
+    def test_local_revision_and_other_client_revision_have_distinct_sources(self):
+        self.owner.register_state_slot("demo", {"x": 1})
+        def revisions():
+            return [row for row in self.call("/api/daemon/status")[1]["recent_changes"]
+                    if row["kind"] == "rev_bumped" and row["slot_id"] == "demo"]
+        def wait_revision(rev):
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                rows = revisions()
+                if any(row["current_rev"] == rev for row in rows): return rows
+                time.sleep(0.02)
+            self.fail(f"revision {rev} was not published: {revisions()}")
+        # Establish the slot baseline before the workbench writes.
+        time.sleep(0.6)
+        arm = self.call("/api/trainer/write/arm", {"target": "demo"})[1]["arm_token"]
+        code, body = self.call("/api/trainer/write/mutate", {"target": "demo", "path": "x", "value": 2}, arm=arm)
+        self.assertEqual(code, 200, body)
+        rows = wait_revision(2)
+        self.assertEqual(rows[-1]["conflict_source"], "workbench")
+        with DaemonEngineClient(self.daemon.url, token="owner-secret") as other:
+            from jizaihou.core.contracts import ActionIntent
+            self.assertTrue(other.execute(ActionIntent("external", "reality", "state_mutate", "demo",
+                                                      {"path": "x", "value": 3})).ok)
+        rows = wait_revision(3)
+        self.assertEqual(rows[-1]["conflict_source"], "external")
+        code, body = self.call("/api/trainer/write/freeze",
+                               {"target": "demo", "path": "x", "value": 4, "interval_ms": 100}, arm=arm)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(wait_revision(4)[-1]["conflict_source"], "workbench")
+        self.owner.state_slots["demo"].root["x"] = 5
+        self.assertEqual(wait_revision(5)[-1]["conflict_source"], "workbench")
+        with DaemonEngineClient(self.daemon.url, token="owner-secret") as other:
+            self.assertTrue(other.execute(ActionIntent("external-frozen", "reality", "state_mutate", "demo",
+                                                      {"path": "x", "value": 6})).ok)
+        rows = wait_revision(7)
+        self.assertTrue(any(row["current_rev"] >= 6 and row["conflict_source"] == "external" for row in rows))
+        with DaemonEngineClient(self.daemon.url, token="owner-secret") as other:
+            self.assertTrue(other.execute(ActionIntent("takeover", "reality", "state_freeze", "demo",
+                {"path": "x", "value": 8, "interval_ms": 100, "rule_id": body["rule"]["rule_id"]})).ok)
+        self.assertEqual(wait_revision(8)[-1]["conflict_source"], "external")
+
+    def test_attached_approval_reasons_redact_all_transport_credentials_before_audit(self):
+        from jizaihou.compiler.signal_trigger import SignalTriggerRule
+        from jizaihou.core.contracts import PolicyPatch
+        self.owner.register_state_slot("demo", {"x": 1})
+        rule = SignalTriggerRule("r", "reality", "state_inspect", "demo", target_id="demo")
+        reason = "approved using admin reader owner-secret /private/example/file"
+        for operation in ("promote", "reject"):
+            candidate = self.owner.stage_candidate("policy_patch", PolicyPatch("patch", "r", "upsert",
+                rule_payload=rule.to_dict()), target_id="demo")
+            cid = candidate["candidate_id"]
+            if operation == "promote":
+                self.assertEqual(self.call("/api/approval/candidates/validate", {"candidate_id": cid})[0], 200)
+            arm = self.call("/api/trainer/write/arm", {"target": "demo"})[1]["arm_token"]
+            code, result = self.call("/api/approval/candidates/" + operation,
+                                     {"candidate_id": cid, "reason": reason}, arm=arm)
+            self.assertEqual(code, 200, result)
+            hub = self.owner.kernel.storage
+            with hub._lock:
+                raw = hub._conn.execute("SELECT payload_json FROM audit_events WHERE event_type=?",
+                    ("candidate_promoted" if operation == "promote" else "candidate_rejected",)).fetchone()[0]
+            payload = json.loads(raw)
+            self.assertEqual(payload["reason"], result["reason"])
+            for secret in ("admin", "reader", "owner-secret", "/private/example/file"):
+                self.assertNotIn(secret, payload["reason"])
+        self.assertTrue(self.owner.verify_audit()["ok"])
+
     def test_remote_close_failure_still_releases_local_server(self):
         thread = self.ui._thread
         with patch.object(self.client, "close_web_client", side_effect=OSError("owner unavailable")):
@@ -110,6 +177,8 @@ await new Promise(resolve=>setImmediate(resolve));
 assert.equal(host.children[0].textContent,'远端附着');
 await stream({kind:'slot_attached'});
 assert.equal(select.children.length,2);assert.equal(current,'');
+await stream({kind:'rev_bumped',conflict_source:'workbench'});
+assert(!host.children[1].textContent.includes('版本冲突'));
 await stream({kind:'rev_conflict'});
 assert(host.children[1].textContent.includes('外部进程/MCP'));
 stop();assert(closed);assert.equal(host.children.length,0);

@@ -76,6 +76,7 @@ class WalUiTests(unittest.TestCase):
         with patch.object(self.ui, "publish_event", wraps=self.ui.publish_event) as publish:
             result = self.call("write/recover", {**body, "dry_run": False}, arm=arm)
             self.assertEqual(result[0], 200); self.assertEqual(result[1]["recovered_count"], 1)
+            self.assertIn((self.slot.slot_id, self.slot, self.slot.rev), self.ui._trainer_local_revisions)
             self.assertEqual(publish.call_args.args[1]["kind"], "wal_recovered")
         self.assertEqual(self.slot.inspect("0x1000")["value"], 10)
         self.assertTrue(self.engine.verify_audit()["ok"])

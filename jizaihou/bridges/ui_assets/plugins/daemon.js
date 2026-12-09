@@ -29,7 +29,7 @@ export function activate(ctx) {
           note.textContent = '外部客户端更新了槽位，请刷新观测数据';
           await refresh();
         }
-        if (event.kind === 'rev_conflict' || event.kind === 'rev_bumped')
+        if (event.kind === 'rev_conflict' || (event.kind === 'rev_bumped' && event.conflict_source !== 'workbench'))
           note.textContent = '版本冲突提示：槽位已被外部进程/MCP 修改，请刷新后重试';
       } catch (error) { if (!disposed && error.name !== 'AbortError') note.textContent = error.message; }
     });
