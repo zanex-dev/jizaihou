@@ -140,6 +140,22 @@ class WebUiTests(unittest.TestCase):
             self.assertEqual(records[0]["status"] if records else None,
                              None if "JIZAIHOU_DISABLE_PLUGINS" in env else "skipped")
 
+    def test_assembled_panels_and_external_example(self):
+        example = Path(__file__).resolve().parents[1] / "examples/web_ui_plugin_hello"
+        ui = self.start(plugin_dirs=[example])
+        records = {p["id"]: p for p in ui.manifest()["plugins"]}
+        for name in ("signal", "trainer", "observe", "audit", "hello"):
+            self.assertEqual(records[name]["status"], "active", name)
+        self.assertEqual(records["observe"]["order"], 25)
+        self.assertEqual(len(records["observe"]["icon"]), 1)
+        self.assertEqual(self.request(ui, "/ext/hello/hello.js")[0], 200)
+        with patch.dict(os.environ, {"JIZAIHOU_DISABLE_PLUGINS": "1"}), patch(
+                "importlib.import_module", wraps=__import__("importlib").import_module) as load:
+            bare = self.start()
+        for name, path in (("observe", "/api/observe/windows"), ("audit", "/api/audit/verify")):
+            self.assertEqual(self.request(bare, path)[0], 404)
+            self.assertFalse(any(c.args[0] == "jizaihou.bridges.web_ui_" + name for c in load.call_args_list))
+
     def test_hook_registration_atomic_unload_and_core_protection(self):
         def inject(*, workbench):
             workbench.register_api_route("GET", "/api/custom", lambda request: {"custom": True}, plugin_name="Extra")

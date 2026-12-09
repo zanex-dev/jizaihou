@@ -1,0 +1,10 @@
+{
+  "id": "hello",
+  "kind": "panel",
+  "title": "Hello 样例",
+  "entry": "hello.js",
+  "order": 90,
+  "popouts": [
+    {"id": "hello-live", "title": "Hello 实时事件"}
+  ]
+}

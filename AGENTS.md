@@ -21,7 +21,7 @@
 | `jizaihou/compiler/` | HMAC-signed parameterized macro compiler & trace distiller (`JizaishikiCompiler`), click demonstration recorder (`DemonstrationRecorder`), staging/quarantine CAS promotion gate (`CandidateStagingGate` in `staging.py`), per-target isolated declarative rule trigger & `outcome_unknown` permanent breaker (`SignalRuleTrigger`), multi-flight OODA controller with advisor budgets & exponential backoff (`OodaController`). |
 | `jizaihou/security/` | CaMeL taint & least-privilege policy gate (`TaintPolicyGate`), anti-truncation SHA-256 audit chain (`AuditChainLedger`), 1ms pre-dispatch drift lock & 0ms human-yield guard (`live_guard.py`). |
 | `jizaihou/signal/` | Frozen 4-slot streaming signal microkernel (`kernel.py` < 200L, `contracts.py`, `schema.py`, `sanitizer.py`, `detector.py`), v2 default plugins (`adapters.py` + optional `MultilineStackAdapter`, `templates.py` cardinality-entropy delayed union-find, `phases.py` joint phase state machine, `sketch.py` ≤512B EWMA-CUSUM surprisal sketch), read-only PID/log sources & `LiveSignalSession` (`sources.py`), flight recorder & offline benchmark (`recorder.py`, `collector.py`, `benchmark.py`, `targets.py`). |
-| `jizaihou/bridges/` | Dual-framing 26-tool Stdio MCP server (`JizaiMcpServer`, 13 read-only), prospective probe bridge (`rasen.py`), cross-session playbook bridge (`reiji.py`), companion tail-context bridge (`shinobu.py`), and lazy-Tkinter Star Panel modifier console (`star_panel.py`). |
+| `jizaihou/bridges/` | Dual-framing 26-tool Stdio MCP server (`JizaiMcpServer`, 13 read-only), loopback Web workbench (`web_ui.py`) with signal/trainer/observe/audit plugins, prospective probe bridge (`rasen.py`), cross-session playbook bridge (`reiji.py`), companion tail-context bridge (`shinobu.py`), and lazy-Tkinter Star Panel modifier console (`star_panel.py`). |
 | `jizaihou/backends/` | Pure-`ctypes` Win32 window/capture/input backends (`win32_actuation.py`), non-blocking `SendMessageTimeoutW` + pure-`ctypes` COM STA `IUIAutomation` & hybrid UIA backends (`win32_uia.py`), zero-syscall mock canvas (`mock_actuation.py`). |
 
 ## Large-File Symbol Map (>500 Lines)
@@ -32,6 +32,7 @@
 - `jizaihou/protocol/cdp_bridge.py`: RFC 6455 `PersistentCdpSession`, `CdpPortScanner`, `CdpVirtualStateSlot` (inspect/mutate/undo/redo/heap radar/scan/lossless JS trace).
 - `jizaihou/analyzer/trainer_table.py` & `polyglot.py` & `jct_bundle.py`: `QuickTableBuilder`, bounded `AsyncDeepMiner`, `PolyglotScanner` lexical comment/string stripping & reports, `.jct.json` SHA-256 bundles & static `describe_path` rebinding.
 - `jizaihou/bridges/mcp_stdio.py`: `build_jizai_tool_specs` (26 tools / 13 read-only) & `JizaiMcpServer` dual-framing stdio loop.
+- `jizaihou/bridges/web_ui.py`: `JizaiWebWorkbench` plugin registration, exact API routes, bounded SSE, external static bundles, loopback Bearer/Host/Origin gates and strict CSP. Plugin guide: `docs/WEB_UI_PLUGINS.md`.
 - `jizaihou/cli.py`: Unified `jizai` CLI parser (`status`, `windows`, `act`, `run`, `trainer`, `cdp`, `uia`, `anchor`, `signal`, `skills`, `audit`, `mcp`).
 - `jizaihou/core/storage.py`: `JizaiSQLiteHub` WAL hub, `IMMEDIATE` transactions, `.CT` vault, `action_receipts`, `audit_chain`, `signal_trigger_rules`, `automation_candidates` CAS, `cli_runs`/`cli_handoffs`.
 - `jizaihou/core/kernel.py`: `JizaiKernel`, `HookBus`, `CommandRegistry`, 6-slot `ProviderRegistry` with hot-listener callbacks & atomic rollback.
@@ -42,7 +43,7 @@
 
 ## Verification Entry Points
 
-- Dual-mode full suite (654 tests, zero `ResourceWarning`):
+- Dual-mode full suite (740 tests at T04, zero `ResourceWarning` required):
   - `JIZAIHOU_DISABLE_PLUGINS=1 python -B -W error::ResourceWarning -m unittest discover -s tests -v`
   - `JIZAIHOU_DISABLE_PLUGINS=0 python -B -W error::ResourceWarning -m unittest discover -s tests -v`
 - Signal corpus clean-room audit & benchmark:

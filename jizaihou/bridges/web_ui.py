@@ -37,6 +37,8 @@ _SLUG = re.compile(r"[a-z0-9][a-z0-9_-]*\Z")
 _BUILTIN_UI_PLUGINS = (
     ("signal", "jizaihou.bridges.web_ui_signal", "register_signal_plugin"),
     ("trainer", "jizaihou.bridges.web_ui_trainer", "register_trainer_plugin"),
+    ("observe", "jizaihou.bridges.web_ui_observe", "register_observe_plugin"),
+    ("audit", "jizaihou.bridges.web_ui_audit", "register_audit_plugin"),
 )
 _CSP = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'"
 
