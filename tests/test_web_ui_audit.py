@@ -33,6 +33,7 @@ class AuditUiTests(unittest.TestCase):
         self.addCleanup(self.engine.close)
         self.hub = self.engine.kernel.storage
         self.ui = JizaiWebWorkbench(self.engine, token="audit-test")
+        self.ui.unregister_plugin("audit")
         register_audit_plugin(self.ui)
         self.ui.start()
         self.addCleanup(self.ui.stop)
