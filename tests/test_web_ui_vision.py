@@ -12,10 +12,12 @@ from unittest.mock import MagicMock, patch
 
 from jizaihou.bridges.web_ui import JizaiWebWorkbench, _CSP
 from jizaihou.bridges.web_ui_vision import register_vision_plugin
-from jizaihou.channels.tier3_visual import RgbaFrame
+from jizaihou.channels.tier3_visual import RgbaFrame, Tier3VisualFallbackDriver
+from jizaihou.core.contracts import ChannelTier
 from jizaihou.engine import JizaiEngine
 from jizaihou.vision.patch_matcher import AnchorCatalog, PatchMatchResult, decode_png_to_rgba
 from jizaihou.vision.roi_reader import RoiTextReader, WinRtOcrBackend
+from jizaihou.vision.workflow_runner import VisualAnchorRunner
 
 
 class VisionTests(unittest.TestCase):
@@ -25,7 +27,8 @@ class VisionTests(unittest.TestCase):
         self.home = Path(temp.name)
         self.frame = RgbaFrame(4, 3, bytes(range(48)))
         self.capture = MagicMock(); self.capture.capture_window.return_value = self.frame
-        self.ocr = MagicMock(); self.ocr.recognize_png.return_value = "HP 42"
+        self.ocr = MagicMock(); self.ocr.supports_in_memory = True; self.ocr.requires_temp_file = False
+        self.ocr.recognize_png.return_value = "HP 42"
         self.engine = JizaiEngine(home=temp.name, load_plugins=False, drivers=[], capture_backend=self.capture,
                                  input_backend=MagicMock(), uia_backend=MagicMock(), probe=MagicMock(), ocr_backend=self.ocr)
         self.addCleanup(self.engine.close)
@@ -37,9 +40,10 @@ class VisionTests(unittest.TestCase):
         with patch.object(ui, "plugins_disabled", False): register_vision_plugin(ui)
         return ui
 
-    def call(self, action, body=None, *, reader=False, ui=None):
+    def call(self, action, body=None, *, reader=False, ui=None, arm=None):
         ui = ui or self.ui
         headers = {"Authorization": "Bearer " + ("reader" if reader else "admin"), "Content-Type": "application/json"}
+        if arm is not None: headers["X-Jizai-Arm"] = arm
         with closing(http.client.HTTPConnection(ui.host, ui.port, timeout=3)) as conn:
             conn.request("POST" if body is not None else "GET", "/api/vision/" + action,
                          json.dumps(body) if body is not None else None, headers)
@@ -155,10 +159,117 @@ class VisionTests(unittest.TestCase):
                 if "frame_sha256" in event["payload"]: self.assertRegex(event["payload"]["frame_sha256"], r"^[a-f0-9]{12}$")
 
     def test_disk_ocr_is_rejected_before_capture_including_full_frame(self):
-        self.engine.roi_reader = RoiTextReader(self.capture, ocr_backend=WinRtOcrBackend(platform="win32"))
-        for body in ({"hwnd": 7}, {"hwnd": 7, "roi": [0, 0, 2, 1]}):
-            self.assertEqual(self.call("roi-text", body), (503, {"error": "ocr_requires_memory_backend"}))
+        for backend in (MagicMock(), type("DiskOcr", (), {"supports_in_memory": True, "requires_temp_file": True})()):
+            self.engine.roi_reader = RoiTextReader(self.capture, ocr_backend=backend)
+            for body in ({"hwnd": 7}, {"hwnd": 7, "roi": [0, 0, 2, 1]}):
+                self.assertEqual(self.call("roi-text", body), (503, {"error": "ocr_requires_memory_backend"}))
         self.capture.capture_window.assert_not_called()
+
+    def test_default_winrt_is_allowed_without_files_or_ocr_audit_content(self):
+        self.engine.roi_reader = RoiTextReader(self.capture, ocr_backend=WinRtOcrBackend(platform="win32"))
+        with patch("subprocess.run", return_value=type("Completed", (), {"returncode": 0, "stdout": '{"text":"private 42"}'})()):
+            self.assertEqual(self.call("roi-text", {"hwnd": 7})[1]["text"], "private 42")
+        self.assertNotIn("private", json.dumps(self.engine.kernel.storage.list_audit_events()))
+
+    def arm(self, hwnd=7):
+        code, result = self.call("arm", {"hwnd": hwnd})
+        self.assertEqual(code, 200, result)
+        return result["arm_token"]
+
+    def test_write_roles_confirm_target_expiry_and_single_use(self):
+        with patch.object(self.engine, "execute") as execute:
+            for action in ("arm", "act", "watch/start", "watch/cancel"):
+                self.assertEqual(self.call(action, {"hwnd": 7}, reader=True), (403, {"error": "readonly_token"}))
+            self.assertEqual(self.call("watch", reader=True), (200, {"jobs": []}))
+            self.assertEqual(self.call("act", {"hwnd": 7, "confirm": True})[0], 409)
+            token = self.arm()
+            self.assertEqual(self.call("act", {"hwnd": 7, "confirm": "true"}, arm=token)[0], 400)
+            self.assertEqual(self.call("act", {"hwnd": 8, "confirm": True}, arm=token)[0], 403)
+            with patch("jizaihou.bridges.web_ui_vision.time.monotonic", return_value=10): token = self.arm()
+            with patch("jizaihou.bridges.web_ui_vision.time.monotonic", return_value=70):
+                self.assertEqual(self.call("act", {"hwnd": 7, "confirm": True}, arm=token)[0], 409)
+            execute.assert_not_called()
+        self.capture.capture_window.assert_not_called()
+
+    def test_rule_strict_validation_and_scoped_engine_route(self):
+        self.register()
+        body = dict(hwnd=7, confirm=True, require_anchors=["health"], forbid_anchors=[], target_anchor="health",
+                    button="right", double=True, hotkey="CTRL+A", type_text="hello", wait_timeout_sec=99,
+                    max_drift_px=9, require_foreground=True, min_idle_sec=0.5, scales=[1, 1.25])
+        with patch.object(self.engine, "execute") as execute:
+            for change in ({"double": "false"}, {"require_foreground": 1}, {"scales": [True]}, {"min_idle_sec": float("nan")},
+                           {"require_anchors": "health"}, {"target_anchor": "missing"}, {"wait_timeout_sec": -1}, {"offset": [3, 2]},
+                           {"rule": {"hwnd": 99}}, {"button": "bad"}, {"max_drift_px": True}):
+                self.assertIn(self.call("act", {**body, **change}, arm=self.arm())[0], (400, 404), change)
+            execute.assert_not_called()
+            execute.return_value.to_dict.return_value = dict(ok=True, intent_id="test", output={})
+            token = self.arm()
+            self.assertEqual(self.call("act", body, arm=token)[0], 200)
+            intent = execute.call_args.args[0]; scope = execute.call_args.kwargs["scope"]
+            self.assertEqual((intent.domain, intent.operation, intent.target), ("desktop", "visual_rule", "7"))
+            self.assertEqual(intent.params["wait_timeout_sec"], 15)
+            self.assertEqual(intent.params["type_text"], "hello")
+            self.assertEqual(scope.allowed_operations, ("visual_rule",))
+            self.assertEqual(scope.allowed_paths, (str(self.home.resolve()),))
+            self.assertEqual(scope.max_tier, ChannelTier.TIER_3_VISUAL_GUI)
+            self.assertEqual(self.call("act", body, arm=token)[0], 409)
+        events = self.engine.kernel.storage.list_audit_events()
+        self.assertTrue(any(e["event_type"] == "vision_act" for e in events))
+        self.assertNotIn("hello", json.dumps(events))
+
+    def test_watch_real_driver_cancel_binding_redaction_and_owned_stop(self):
+        self.register()
+        self.engine.router._drivers = [Tier3VisualFallbackDriver(self.capture, self.engine.input_backend, runner=self.engine.visual_runner)]
+        runner = self.engine.visual_runner
+        with patch.object(runner, "execute_rule", return_value=dict(ok=True, triggered=True, type_text="private", rgba_base64="pixels")):
+            body = dict(hwnd=7, confirm=True, job_id="ui-job", require_anchors=["health"], target_anchor="health", interval_sec=60, max_runs=10)
+            self.assertEqual(self.call("watch/start", body, arm=self.arm())[0], 200)
+            jobs = self.call("watch", reader=True)[1]["jobs"]
+            self.assertEqual(jobs[0]["hwnd"], 7)
+            self.assertNotIn("private", json.dumps(jobs)); self.assertNotIn("pixels", json.dumps(jobs))
+            self.assertEqual(self.call("watch/cancel", dict(hwnd=8, confirm=True, job_id="ui-job"), arm=self.arm(8))[0], 403)
+            self.assertEqual(self.call("watch/cancel", dict(hwnd=7, confirm=True, job_id="ui-job"), arm=self.arm())[0], 200)
+            self.assertFalse(runner._jobs["ui-job"].thread.is_alive())
+            self.assertEqual(self.call("watch/start", body, arm=self.arm())[0], 200)
+            from jizaihou.vision.workflow_runner import VisualStepRule
+            runner.schedule_watch("other", VisualStepRule(hwnd=7), interval_sec=60)
+            self.ui.stop()
+            self.assertFalse(runner._jobs["ui-job"].thread.is_alive())
+            self.assertTrue(runner._jobs["other"].thread.is_alive())
+
+    def test_nonzero_offset_register_reload_locate_and_rule_click(self):
+        self.capture.capture_window.return_value = RgbaFrame(12, 10, b"".join(bytes(((i * 53) % 256, (i * 71) % 256, (i * 97) % 256, 255)) for i in range(120)))
+        self.assertEqual(self.call("anchors/register", dict(hwnd=7, anchor_id="shifted", roi=[4, 3, 4, 4], offset=[-1, 1]))[0], 200)
+        spec = AnchorCatalog(self.engine.anchor_catalog.anchor_dir).get("shifted")
+        self.assertEqual(spec.offset, (-1, 1))
+        code, located = self.call("locate", dict(hwnd=7, anchor_id="shifted"))
+        self.assertEqual(code, 200)
+        self.assertTrue(located["found"])
+        self.assertEqual((located["x"], located["y"]), (5, 6))
+        backend = MagicMock(); backend.click.return_value = {"ok": True}
+        runner = VisualAnchorRunner(self.engine.anchor_catalog, self.capture, backend)
+        self.addCleanup(runner.close)
+        self.engine.router._drivers = [Tier3VisualFallbackDriver(self.capture, backend, runner=runner)]
+        body = dict(hwnd=7, confirm=True, require_anchors=["shifted"], target_anchor="shifted", require_foreground=False)
+        self.assertTrue(self.call("act", body, arm=self.arm())[1]["ok"])
+        backend.click.assert_called_once_with(7, 5, 6, button="left")
+
+    def test_duplicate_arm_header_and_unknown_watch_fields_fail_before_execute(self):
+        token = self.arm()
+        with patch.object(self.engine, "execute") as execute:
+            with closing(http.client.HTTPConnection(self.ui.host, self.ui.port, timeout=3)) as conn:
+                body = json.dumps(dict(hwnd=7, confirm=True))
+                conn.putrequest("POST", "/api/vision/act")
+                for key, value in (("Authorization", "Bearer admin"), ("Content-Type", "application/json"),
+                                   ("Content-Length", str(len(body))), ("X-Jizai-Arm", token), ("X-Jizai-Arm", token)):
+                    conn.putheader(key, value)
+                conn.endheaders(body.encode())
+                with conn.getresponse() as response:
+                    self.assertEqual(response.status, 409); response.read()
+            for change in ({"interval_sec": True}, {"interval_sec": 0}, {"max_runs": False}, {"max_runs": 0}, {"wait_timeout_sec": 1}):
+                body = dict(hwnd=7, confirm=True, job_id="job", **change)
+                self.assertEqual(self.call("watch/start", body, arm=self.arm())[0], 400)
+            execute.assert_not_called()
 
     def test_memory_ocr_override_and_responses_never_relay_pixel_fields(self):
         class MemoryOcr(WinRtOcrBackend):
@@ -193,4 +304,7 @@ class VisionTests(unittest.TestCase):
         for word in ("putImageData", "Uint8ClampedArray", "read_only", "pointerdown", "pointerup", "clearRect", "fill(0)", "scale_x", "jz-vision-css"):
             self.assertIn(word, source)
         self.assertIn("var(--", css)
+        for word in ("/api/vision/watch", "X-Jizai-Arm", "confirm: true", "offset.join", "item.offset[0]", "item.offset[1]",
+                     "require_anchors", "forbid_anchors", "require_foreground", "max_runs", "watch/cancel", "expires"):
+            self.assertIn(word, source)
         self.assertEqual(_CSP, "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'")
