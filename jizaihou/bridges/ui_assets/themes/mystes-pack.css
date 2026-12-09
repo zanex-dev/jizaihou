@@ -1,0 +1,34 @@
+/* Surfaces carry 92%; accents 6%; danger is reserved for the remaining 2%. */
+:root, html[data-preset="moss-tactical"] {
+  --bg: #141b18; --surface: #1c2520; --elevated: #27332b;
+  --text: #e0e7dc; --muted: #95a394; --grid: #354238; --control-border: #4b6050;
+  --accent: #bbd68b; --on-accent: #18200f; --ink: #101611; --on-ink: #c6d5c1; --danger: #e29a8e;
+  --radius: 2px; --cut-sm: 5px; --cut-md: 10px; --cut-lg: 18px; --t-fast: 120ms; --t-med: 240ms;
+  --font-sans: system-ui, "Segoe UI", sans-serif; --font-mono: Consolas, monospace; color-scheme: dark;
+}
+html[data-preset="endfield-paper"] {
+  --bg: #e8edf0; --surface: #f7f9fa; --elevated: #e0e7eb;
+  --text: #1d303e; --muted: #617481; --grid: #c8d4dc; --control-border: #9bafbd;
+  --accent: #28688e; --on-accent: #ffffff; --ink: #203442; --on-ink: #e1edf4; --danger: #b44742;
+  --radius: 1px; --cut-sm: 4px; --cut-md: 9px; --cut-lg: 16px; --t-fast: 120ms; --t-med: 240ms;
+  --font-sans: system-ui, "Segoe UI", sans-serif; --font-mono: Consolas, monospace; color-scheme: light;
+}
+html[data-preset="monet-linen"] {
+  --bg: #eee9de; --surface: #f8f4ea; --elevated: #e8e1d3;
+  --text: #494c41; --muted: #7d806e; --grid: #d7d0be; --control-border: #b7baa1;
+  --accent: #677d6a; --on-accent: #fffdf5; --ink: #3d493f; --on-ink: #ecebdc; --danger: #a75b52;
+  --radius: 12px; --cut-sm: 0px; --cut-md: 0px; --cut-lg: 0px; --t-fast: 160ms; --t-med: 300ms;
+  --font-sans: Georgia, "Microsoft YaHei", serif; --font-mono: Consolas, monospace; color-scheme: light;
+}
+html[data-preset="phantom-crimson"] {
+  --bg: #1b151c; --surface: #261e29; --elevated: #352b39;
+  --text: #eee1e9; --muted: #b49eae; --grid: #493645; --control-border: #795066;
+  --accent: #d9819e; --on-accent: #290e1b; --ink: #130f17; --on-ink: #e7d3e1; --danger: #f0a58f;
+  --radius: 2px; --cut-sm: 6px; --cut-md: 12px; --cut-lg: 20px; --t-fast: 100ms; --t-med: 220ms;
+  --font-sans: system-ui, "Segoe UI", sans-serif; --font-mono: Consolas, monospace; color-scheme: dark;
+}
+.chamfer-sm { clip-path: polygon(0 0, calc(100% - var(--cut-sm)) 0, 100% var(--cut-sm), 100% 100%, var(--cut-sm) 100%, 0 calc(100% - var(--cut-sm))); }
+.chamfer-md { clip-path: polygon(0 0, calc(100% - var(--cut-md)) 0, 100% var(--cut-md), 100% 100%, var(--cut-md) 100%, 0 calc(100% - var(--cut-md))); }
+html[data-quiet="true"] { --t-fast: 0ms; --t-med: 0ms; }
+html[data-quiet="true"] *, html[data-quiet="true"] *::before, html[data-quiet="true"] *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+@media (prefers-reduced-motion: reduce) { :root { --t-fast: 0ms; --t-med: 0ms; } *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }

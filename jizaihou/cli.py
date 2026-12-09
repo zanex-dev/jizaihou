@@ -42,6 +42,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--home", default=None, help="Override JIZAIHOU_HOME directory")
     sub = parser.add_subparsers(dest="command")
 
+    p_ui = sub.add_parser("ui", help="Run the loopback web workbench")
+    p_ui.add_argument("--host", default="127.0.0.1")
+    p_ui.add_argument("--port", type=int, default=0)
+    p_ui.add_argument("--token", default=None)
+    p_ui.add_argument("--theme", default="mystes-pack")
+    p_ui.add_argument("--preset", default="moss-tactical")
+    p_ui.add_argument("--ui-plugin-dir", action="append", default=[])
+    p_ui.add_argument("--suite-home", default=None)
+    p_ui.add_argument("--no-browser", action="store_true")
+
     p_run = sub.add_parser('run', help='Controlled CLI implementation/review and cached run card')
     run_sub = p_run.add_subparsers(dest='run_cmd', required=True)
     demo = run_sub.add_parser('demo')
@@ -551,6 +561,25 @@ def main(
     engine_ctx = nullcontext(engine) if engine is not None else JizaiEngine(home=args.home)
     with engine_ctx as active_engine:
         engine = active_engine
+        if args.command == "ui":
+            from urllib.parse import urlencode
+            from jizaihou.bridges.web_ui import JizaiWebWorkbench
+
+            if remainder:
+                parser.error("unrecognized arguments: " + " ".join(remainder))
+            with JizaiWebWorkbench(engine, host=args.host, port=args.port, token=args.token,
+                                   plugin_dirs=args.ui_plugin_dir, suite_home=args.suite_home) as workbench:
+                url = workbench.url + "#" + urlencode(dict(token=workbench.token, theme=args.theme, preset=args.preset))
+                print(url, flush=True)
+                if not args.no_browser:
+                    import webbrowser
+                    webbrowser.open(url)
+                try:
+                    workbench.wait()
+                except KeyboardInterrupt:
+                    return 0
+            return 0
+
         if args.command == "status":
             if getattr(args, "banner", False):
                 print(engine.render_pulse_banner())

@@ -1,0 +1,473 @@
+"""Loopback workbench. Extension handlers accept an HTTP request and return JSON.
+
+External bundles enter through JS activate(ctx), using the same four shell slots.
+The optional pulse descriptor uses {host, port, token} or {url, token}.
+"""
+
+from __future__ import annotations
+
+from contextlib import suppress
+import hmac
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import logging
+import os
+from pathlib import Path
+import queue
+import re
+import secrets
+import socket
+import threading
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from jizaihou import __version__
+from jizaihou.core.kernel import get_disabled_plugin_names, is_plugins_disabled
+
+_ASSETS = Path(__file__).with_name("ui_assets")
+_LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+_MIME = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+         ".json": "application/json; charset=utf-8", ".html": "text/html; charset=utf-8",
+         ".svg": "image/svg+xml"}
+_CORE = {"/api/ui/manifest", "/api/status", "/api/targets", "/api/events", "/api/mystes/pulse"}
+_RESERVED = {"api", "v1", "health", "state", "events", "chat", "sleep", "mcp", "ui"}
+_SLUG = re.compile(r"[a-z0-9][a-z0-9_-]*\Z")
+
+
+def _safe_file(root, relative):
+    if not isinstance(relative, str):
+        raise ValueError("static path must be a string")
+    relative = unquote(relative)
+    if not relative or any(p in {"", ".", ".."} for p in relative.split("/")) or "\\" in relative or ":" in relative:
+        raise ValueError("unsafe static path")
+    path = (root / relative).resolve()
+    if not path.is_relative_to(root.resolve()) or not path.is_file() or path.suffix.lower() not in _MIME:
+        raise ValueError("unsafe static file")
+    return path
+
+
+def _local_url(value, *, origin=False):
+    if any(c.isspace() or ord(c) < 32 for c in value):
+        return False
+    parsed = urlsplit(value if origin else "//" + value)
+    if (parsed.hostname not in _LOOPBACK or parsed.username is not None or parsed.password is not None
+            or parsed.path != "" or parsed.query or parsed.fragment
+            or (origin and parsed.scheme not in {"http", "https"})):
+        return False
+    return parsed.port is None or 0 < parsed.port <= 65535
+
+
+def _asset_url(value, suffix):
+    if not isinstance(value, str) or not value.startswith("/") or value.startswith("//"):
+        raise ValueError("asset URL must be same-origin")
+    parsed = urlsplit(value)
+    path = unquote(parsed.path)
+    if (parsed.query or parsed.fragment or "\\" in path or ":" in path or ".." in path.split("/")
+            or path.split("/")[1] in _RESERVED or not path.endswith(suffix)):
+        raise ValueError("unsafe asset URL")
+    return value
+
+
+def _redact(value):
+    if isinstance(value, dict):
+        return {k: _redact(v) for k, v in value.items()
+                if not any(word in k.lower() for word in ("token", "secret", "password", "authorization", "api_key"))}
+    if isinstance(value, (list, tuple)):
+        return [_redact(v) for v in value]
+    if isinstance(value, str):
+        return re.sub(r"(?i)([?&#](?:token|auth_token|api_key)=)[^&#\s]*", r"\1[redacted]", value)
+    return value
+
+
+class JizaiWebWorkbench:
+    """Four-slot UI host. stop/close are terminal; the caller owns the engine."""
+
+    def __init__(self, engine, host="127.0.0.1", port=0, token=None, plugin_dirs=None, suite_home=None):
+        if not isinstance(host, str) or host.lower() not in _LOOPBACK:
+            raise ValueError("workbench requires a loopback host")
+        if type(port) is not int or not 0 <= port <= 65535:
+            raise ValueError("invalid port")
+        token = secrets.token_hex(32) if token is None else token
+        if not isinstance(token, str) or not token or any(not 32 < ord(c) < 127 for c in token):
+            raise ValueError("token must be non-empty ASCII without whitespace")
+        self.engine, self.host, self.port, self.token = engine, host.lower(), port, token
+        self.plugins_disabled = is_plugins_disabled()
+        self._disabled = get_disabled_plugin_names()
+        self._condition = threading.Condition(threading.RLock())
+        self._stopped = threading.Event()
+        self._server = self._thread = None
+        self._subscribers = set()
+        self._plugins, self._roots = [], {}
+        self._routes = {("GET", "/api/ui/manifest"): (None, lambda request: self.manifest()),
+                        ("GET", "/api/status"): (None, lambda request: self.snapshot()),
+                        ("GET", "/api/targets"): (None, lambda request: self.targets()),
+                        ("GET", "/api/events"): (None, None),
+                        ("GET", "/api/mystes/pulse"): (None, lambda request: self._pulse())}
+        self.suite_home = suite_home or os.environ.get("JIZAIHOU_SUITE_HOME") or os.environ.get("SHINOBU_SUITE_HOME")
+        self.register_ui_plugin("overview", title="总览", module_url="/plugins/overview.js", order=0,
+                                icon="◈", popouts=[{"id": "live-pulse", "title": "实时诊断"}])
+        self.register_theme("bare-default", title="工程裸皮", css_url="/themes/bare-default.css", presets=["bare"])
+        self.register_theme("mystes-pack", title="密斯提斯", css_url="/themes/mystes-pack.css",
+                            presets=["moss-tactical", "endfield-paper", "monet-linen", "phantom-crimson"])
+        for directory in plugin_dirs or ():
+            self._load_external(Path(directory))
+        if not self.plugins_disabled:
+            result = engine.kernel.hooks.emit("workbench.init", workbench=self)
+            for error in result.errors:
+                if error.plugin_name:
+                    self.unregister_plugin(error.plugin_name)
+                self._plugins.append({"id": error.plugin_name or "hook", "plugin_name": (error.plugin_name or "hook").strip().lower(),
+                                      "status": "failed", "error": "workbench.init failed"})
+
+    def _skipped(self, plugin_id, owner):
+        owner = owner.strip().lower()
+        return (plugin_id.strip().lower() in self._disabled or owner in self._disabled
+                or (self.plugins_disabled and owner != "builtin"))
+
+    def register_api_route(self, method, path, handler, *, plugin_name="builtin"):
+        """Register handler(request) -> JSON. All extension methods share the API gate."""
+        if (not isinstance(method, str) or method.upper() not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+                or not isinstance(path, str) or not re.fullmatch(r"/api/[A-Za-z0-9_/-]+", path)
+                or path in _CORE or not callable(handler) or not isinstance(plugin_name, str) or not plugin_name.strip()):
+            raise ValueError("invalid or reserved API registration")
+        with self._condition:
+            if self._stopped.is_set():
+                raise RuntimeError("workbench is closed")
+            if self._skipped(plugin_name, plugin_name):
+                return
+            key = (method.upper(), path)
+            if key in self._routes:
+                raise ValueError("API route already registered")
+            self._routes[key] = (plugin_name.strip().lower(), handler)
+
+    def _register(self, record, owner):
+        if (not isinstance(record["id"], str) or not _SLUG.fullmatch(record["id"])
+                or not isinstance(owner, str) or not owner.strip() or not isinstance(record["title"], str)):
+            raise ValueError("invalid plugin metadata")
+        with self._condition:
+            if self._stopped.is_set():
+                raise RuntimeError("workbench is closed")
+            if any(p["id"] == record["id"] and p["status"] != "failed" for p in self._plugins):
+                raise ValueError("plugin ID already registered")
+            existing = {p["id"] for item in self._plugins if item["status"] == "active" for p in item.get("popouts", [])}
+            ids = [p["id"] for p in record.get("popouts", [])]
+            if len(set(ids)) != len(ids) or existing.intersection(ids):
+                raise ValueError("duplicate popout ID")
+            record.update(plugin_name=owner.strip().lower(), status="skipped" if self._skipped(record["id"], owner) else "active")
+            self._plugins.append(record)
+
+    def register_ui_plugin(self, plugin_id, *, title, module_url, order=100, icon="", popouts=None, plugin_name="builtin"):
+        if type(order) is not int or not isinstance(icon, str) or (popouts is not None and not isinstance(popouts, list)):
+            raise ValueError("invalid panel metadata")
+        if any(not isinstance(p, dict) or not isinstance(p.get("id"), str) or not _SLUG.fullmatch(p["id"])
+               or not isinstance(p.get("title"), str) for p in (popouts or [])):
+            raise ValueError("invalid popout")
+        popouts = [{"id": p["id"], "title": p["title"]} for p in (popouts or [])]
+        self._register(dict(id=plugin_id, title=title, kind="panel", module_url=_asset_url(module_url, ".js"),
+                            order=order, icon=icon, popouts=popouts), plugin_name)
+
+    def register_theme(self, theme_id, *, title, css_url, presets=None, plugin_name="builtin"):
+        presets = ["bare"] if presets is None else presets
+        if not isinstance(presets, list) or not presets or any(not isinstance(p, str) or not _SLUG.fullmatch(p) for p in presets):
+            raise ValueError("invalid theme presets")
+        self._register(dict(id=theme_id, title=title, kind="theme", css_url=_asset_url(css_url, ".css"),
+                            presets=list(presets)), plugin_name)
+
+    def unregister_plugin(self, plugin_name):
+        if not isinstance(plugin_name, str) or not plugin_name.strip():
+            raise ValueError("plugin_name must be non-empty")
+        with self._condition:
+            owner = plugin_name.strip().lower()
+            self._routes = {k: v for k, v in self._routes.items() if v[0] != owner}
+            self._plugins[:] = [p for p in self._plugins if p.get("plugin_name") != owner]
+            self._roots = {k: v for k, v in self._roots.items() if v[0] != owner}
+
+    def _load_external(self, root):
+        plugin_id = root.name
+        if self.plugins_disabled:
+            self._plugins.append(dict(id=plugin_id, plugin_name=plugin_id.lower(), status="skipped"))
+            return
+        try:
+            data = json.loads(_safe_file(root, "jizai-ui-plugin.json").read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("id"), str) or not _SLUG.fullmatch(data["id"]):
+                raise ValueError("invalid manifest")
+            plugin_id = data["id"]
+            if self._skipped(plugin_id, plugin_id):
+                self._plugins.append(dict(id=plugin_id, plugin_name=plugin_id, status="skipped"))
+                return
+            entry, kind = data["entry"], data["kind"]
+            path = _safe_file(root, entry)
+            url = f"/ext/{plugin_id}/{entry}"
+            with self._condition:
+                if kind == "theme" and path.suffix == ".css":
+                    self.register_theme(plugin_id, title=data["title"], css_url=url,
+                                        presets=data.get("presets"), plugin_name=plugin_id)
+                elif kind in {"panel", "bundle"} and path.suffix == ".js":
+                    self.register_ui_plugin(plugin_id, title=data["title"], module_url=url, order=data.get("order", 100),
+                                            popouts=data.get("popouts"), plugin_name=plugin_id)
+                else:
+                    raise ValueError("invalid plugin kind/entry")
+                self._roots[plugin_id] = (plugin_id, root.resolve())
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            self._plugins.append(dict(id=plugin_id, plugin_name=plugin_id.lower(), status="failed", error="invalid external manifest"))
+
+    def manifest(self):
+        with self._condition:
+            plugins = json.loads(json.dumps(self._plugins))
+            themes = [p for p in plugins if p.get("kind") == "theme" and p["status"] == "active"]
+            default = next((t for t in themes if t["id"] == "mystes-pack"), themes[0] if themes else None)
+            return dict(version=__version__, plugins_disabled=self.plugins_disabled, plugins=plugins, themes=themes,
+                        popouts=[{**p, "plugin_id": item["id"]} for item in plugins if item["status"] == "active"
+                                 for p in item.get("popouts", [])],
+                        api_routes=[{"method": m, "path": p} for m, p in sorted(self._routes)],
+                        default_theme=default["id"] if default else None,
+                        default_preset=default["presets"][0] if default else None)
+
+    def targets(self):
+        with self.engine._provider_lock:
+            slots = [{"slot_id": key} for key in sorted(self.engine.state_slots)]
+        fields = {"target_id", "app_name", "kind", "slot_id", "pid", "hwnd", "signal_session_id"}
+        return {"slots": slots, "targets": [{k: v for k, v in t.items() if k in fields}
+                                             for t in self.engine.list_targets()], "windows": self.engine.list_windows()}
+
+    def snapshot(self):
+        status = _redact(self.engine.status())
+        return {"status": status, "slots": [{"slot_id": key} for key in status["state_slots"]]}
+
+    def publish_event(self, topic, payload):
+        if not isinstance(topic, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", topic):
+            raise ValueError("invalid event topic")
+        frame = f"event: {topic}\ndata: {json.dumps(payload, ensure_ascii=False, allow_nan=False)}\n\n".encode("utf-8")
+        with self._condition:
+            if not self._stopped.is_set():
+                for subscriber, topic_filter in self._subscribers:
+                    if not topic_filter or topic_filter == topic:
+                        if subscriber.full():
+                            with suppress(queue.Empty):
+                                subscriber.get_nowait()
+                        subscriber.put_nowait(frame)
+
+    def _pulse(self):
+        standalone = {"connected": False, "mode": "standalone"}
+        if not self.suite_home:
+            return standalone
+        conn = timer = None
+        expired = threading.Event()
+        try:
+            with (Path(self.suite_home) / "shinobu/runtime/endpoint.json").open("rb") as source:
+                data = json.loads(source.read(1024 * 1024 + 1))
+            if not isinstance(data, dict):
+                return standalone
+            endpoint = urlsplit(data["url"]) if "url" in data else None
+            host = endpoint.hostname if endpoint else data.get("host", "127.0.0.1")
+            port = endpoint.port if endpoint else data.get("port")
+            if (host not in _LOOPBACK or type(port) is not int or not 0 < port <= 65535
+                    or (endpoint and (endpoint.scheme != "http" or endpoint.username or endpoint.password
+                                      or endpoint.query or endpoint.fragment))):
+                return standalone
+            host = "127.0.0.1" if host == "localhost" else host
+            conn = http.client.HTTPConnection(host, port, timeout=0.25)
+            conn.connect()
+            conn.sock.settimeout(0.5)
+            def expire(sock):
+                expired.set()
+                with suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+            timer = threading.Timer(0.5, expire, args=(conn.sock,))
+            timer.daemon = True
+            timer.start()
+            headers = {"Authorization": "Bearer " + data["token"]} if data.get("token") else {}
+            conn.request("GET", endpoint.path or "/api/pulse" if endpoint else "/api/pulse", headers=headers)
+            with conn.getresponse() as response:
+                body = response.read(1024 * 1024 + 1)
+                if response.status == 200 and len(body) <= 1024 * 1024 and not expired.is_set():
+                    return {"connected": True, "pulse": _redact(json.loads(body))}
+        except (OSError, ValueError, TypeError, http.client.HTTPException, RecursionError):
+            return standalone
+        finally:
+            if timer:
+                timer.cancel()
+                timer.join()
+            if conn:
+                conn.close()
+        return standalone
+
+    @property
+    def url(self):
+        return f"http://{'[' + self.host + ']' if self.host == '::1' else self.host}:{self.port}/"
+
+    def start(self):
+        with self._condition:
+            if self._stopped.is_set():
+                raise RuntimeError("workbench is closed")
+            if self._server is None:
+                self._server = _Server(self)
+                self.port = self._server.server_port
+                self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                self._thread.start()
+        return self
+
+    def wait(self):
+        self._stopped.wait()
+
+    def stop(self):
+        with self._condition:
+            self._stopped.set()
+            for subscriber, _ in self._subscribers:
+                if subscriber.full():
+                    with suppress(queue.Empty):
+                        subscriber.get_nowait()
+                subscriber.put_nowait(None)
+            server, self._server = self._server, None
+        if server:
+            server.shutdown()
+            server.server_close()
+            self._thread.join()
+        with self._condition:
+            self._condition.wait_for(lambda: not self._subscribers, timeout=1)
+
+    close = stop
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, workbench):
+        self.workbench = workbench
+        self.address_family = socket.AF_INET6 if workbench.host == "::1" else socket.AF_INET
+        super().__init__(("127.0.0.1" if workbench.host == "localhost" else workbench.host, workbench.port), _Handler)
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        """Do not log request URLs or credentials."""
+
+    def _send(self, status, body, mime="application/json; charset=utf-8", headers=None):
+        if not isinstance(body, bytes):
+            body = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        self.send_response(status)
+        for name, value in {"Content-Type": mime, "Content-Length": str(len(body)), "Connection": "close",
+                            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                            "Referrer-Policy": "no-referrer", **(headers or {})}.items():
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _dispatch(self):
+        self.connection.settimeout(1)
+        ui = self.server.workbench
+        try:
+            path = urlsplit(self.path).path
+            if path == "/health" and self.command in {"GET", "HEAD"}:
+                self._send(200, dict(ok=True, service="jizai-workbench", version=__version__))
+                return
+            if path == "/api" or path.startswith("/api/"):
+                auth = self.headers.get_all("Authorization", [])
+                if len(auth) != 1 or not hmac.compare_digest(auth[0].encode(), ("Bearer " + ui.token).encode()):
+                    self._send(401, {"error": "unauthorized"})
+                    return
+                try:
+                    hosts, origins = self.headers.get_all("Host", []), self.headers.get_all("Origin", [])
+                    safe = len(hosts) == 1 and _local_url(hosts[0]) and len(origins) <= 1 and (not origins or _local_url(origins[0], origin=True))
+                except ValueError:
+                    safe = False
+                if not safe:
+                    self._send(403, {"error": "forbidden_origin_or_host"})
+                    return
+                if any(p in {"..", "."} for p in unquote(path).split("/")):
+                    self._send(403, {"error": "unsafe_or_missing_static_file"})
+                    return
+                with ui._condition:
+                    route = ui._routes.get((self.command, path))
+                if route is None:
+                    self._send(404, {"error": "api_route_not_found"})
+                elif path == "/api/events":
+                    self._events(ui)
+                else:
+                    try:
+                        result = route[1](self)
+                    except Exception:
+                        logging.getLogger(__name__).error("Workbench API handler failed: %s %s", self.command, path)
+                        self._send(500, {"error": "api_handler_failed"})
+                    else:
+                        self._send(200, result)
+                return
+            if self.command not in {"GET", "HEAD"}:
+                self._send(405, {"error": "method_not_allowed"})
+                return
+            try:
+                relative = unquote(path).lstrip("/") or "index.html"
+                if relative.split("/")[0] in _RESERVED or path.startswith("//"):
+                    raise ValueError("reserved path")
+                if relative.startswith("ext/"):
+                    _, plugin_id, relative = relative.split("/", 2)
+                    with ui._condition:
+                        root = ui._roots[plugin_id][1]
+                else:
+                    root = _ASSETS
+                file = _safe_file(root, relative)
+                body = file.read_bytes()
+            except (OSError, ValueError, KeyError):
+                self._send(403, {"error": "unsafe_or_missing_static_file"})
+                return
+            headers, status = {"Accept-Ranges": "bytes"}, 200
+            value = self.headers.get("Range")
+            if value:
+                match = re.fullmatch(r"bytes=(\d*)-(\d*)", value)
+                size = len(body)
+                start, end = 0, -1
+                if match and any(match.groups()):
+                    left, right = match.groups()
+                    start = int(left) if left else max(0, size - int(right))
+                    end = min(int(right), size - 1) if left and right else size - 1
+                if start > end or start >= size:
+                    self._send(416, b"", headers={"Content-Range": f"bytes */{size}"})
+                    return
+                headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+                status, body = 206, body[start:end + 1]
+            self._send(status, body, _MIME[file.suffix.lower()], headers)
+        except (OSError, ValueError):
+            self.close_connection = True
+
+    def _events(self, ui):
+        subscriber = queue.Queue(maxsize=64)
+        topic = parse_qs(urlsplit(self.path).query).get("topic", [""])[0]
+        entry = (subscriber, topic)
+        with ui._condition:
+            if ui._stopped.is_set():
+                self._send(503, {"error": "workbench_stopped"})
+                return
+            ui._subscribers.add(entry)
+        try:
+            snapshot = ui.snapshot()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(f"event: hello\ndata: {json.dumps(snapshot, ensure_ascii=False)}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            while not ui._stopped.is_set():
+                try:
+                    frame = subscriber.get(timeout=10)
+                except queue.Empty:
+                    frame = b": heartbeat\n\n"
+                if frame is None:
+                    break
+                self.wfile.write(frame)
+                self.wfile.flush()
+        except OSError:
+            self.close_connection = True
+        finally:
+            with ui._condition:
+                ui._subscribers.discard(entry)
+                ui._condition.notify_all()
+
+    do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _dispatch

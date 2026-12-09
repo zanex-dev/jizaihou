@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="bare-default" data-preset="bare" data-quiet="false">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>自在法 · Workbench</title>
+  <link id="jizai-theme-css" rel="stylesheet" href="/themes/bare-default.css">
+  <link rel="stylesheet" href="/shell.css">
+  <script type="module" src="/shell.js"></script>
+</head>
+<body>
+  <nav class="jz-rail" aria-label="工作台面板"><span class="jz-brand" title="自在法">自</span><div id="panels"></div><span class="jz-rail-foot">JZ</span></nav>
+  <header class="jz-topbar">
+    <div class="jz-heading"><small>JIZAI / WORKBENCH</small><strong id="view-title">自在法</strong></div>
+    <label>目标 <select id="target"><option value="">未选择目标</option></select></label>
+    <div id="widgets"></div>
+    <label>皮肤 <select id="theme"></select></label>
+    <label>预设 <select id="preset"></select></label>
+    <label class="jz-quiet"><input id="quiet" type="checkbox">静谧</label>
+  </header>
+  <main class="jz-main" id="main" aria-live="polite"><p>正在连接本地工作台…</p></main>
+  <output id="notice" role="status"></output>
+</body>
+</html>

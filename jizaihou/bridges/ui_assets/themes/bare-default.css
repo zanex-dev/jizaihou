@@ -1,0 +1,11 @@
+:root {
+  --bg: #f4f5f6; --surface: #ffffff; --elevated: #edf0f2;
+  --text: #20272d; --muted: #626e78; --grid: #dce1e5; --control-border: #bcc7d0;
+  --accent: #315d83; --on-accent: #ffffff; --ink: #202a33; --on-ink: #e7edf2; --danger: #b53342;
+  --radius: 4px; --cut-sm: 0px; --cut-md: 0px; --cut-lg: 0px; --t-fast: 100ms; --t-med: 180ms;
+  --font-sans: system-ui, "Segoe UI", sans-serif; --font-mono: Consolas, monospace;
+  color-scheme: light;
+}
+html[data-quiet="true"] { --t-fast: 0ms; --t-med: 0ms; }
+html[data-quiet="true"] *, html[data-quiet="true"] *::before, html[data-quiet="true"] *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+@media (prefers-reduced-motion: reduce) { :root { --t-fast: 0ms; --t-med: 0ms; } *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
