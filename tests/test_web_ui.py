@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import tempfile
 import threading
 import time
@@ -113,6 +114,31 @@ class WebUiTests(unittest.TestCase):
         css = self.request(ui, "/themes/mystes-pack.css")[2].decode()
         for preset in ("moss-tactical", "endfield-paper", "monet-linen", "phantom-crimson"):
             self.assertIn(f'data-preset="{preset}"', css)
+
+    def test_strict_csp_and_static_assets(self):
+        ui = self.start()
+        policy = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'"
+        for path in ("/", "/shell.js", "/shell.css", "/health", "/api/ui/manifest", "/missing", "/api/missing"):
+            self.assertEqual(self.request(ui, path)[1].get("Content-Security-Policy"), policy, path)
+        assets = Path(__file__).resolve().parents[1] / "jizaihou/bridges/ui_assets"
+        for path in [assets / "index.html", assets / "shell.js", assets / "shell.css",
+                     *assets.glob("themes/*.css"), *assets.glob("plugins/*.js")]:
+            text = path.read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"(?i)<style\b|\bstyle\s*=|data:[\w/+.-]*[,;]|https?://|(?<!:)//[a-z]+\.")
+            if path.suffix == ".html":
+                for script in re.findall(r"<script\b([^>]*)>(.*?)</script>", text, re.S | re.I):
+                    self.assertIn('src="/', script[0])
+                    self.assertFalse(script[1].strip())
+
+    def test_trainer_disable_is_lazy_and_has_no_routes(self):
+        for env in ({"JIZAIHOU_DISABLE_PLUGINS": "1"}, {"JIZAIHOU_DISABLED_PLUGINS": " TrAiNeR "}):
+            with patch.dict(os.environ, env), patch("importlib.import_module", wraps=__import__("importlib").import_module) as load:
+                ui = self.start()
+            self.assertEqual(self.request(ui, "/api/trainer/slots")[0], 404)
+            self.assertFalse(any(c.args[0] == "jizaihou.bridges.web_ui_trainer" for c in load.call_args_list))
+            records = [p for p in ui.manifest()["plugins"] if p["id"] == "trainer"]
+            self.assertEqual(records[0]["status"] if records else None,
+                             None if "JIZAIHOU_DISABLE_PLUGINS" in env else "skipped")
 
     def test_hook_registration_atomic_unload_and_core_protection(self):
         def inject(*, workbench):

@@ -34,7 +34,11 @@ _MIME = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf
 _CORE = {"/api/ui/manifest", "/api/status", "/api/targets", "/api/events", "/api/mystes/pulse"}
 _RESERVED = {"api", "v1", "health", "state", "events", "chat", "sleep", "mcp", "ui"}
 _SLUG = re.compile(r"[a-z0-9][a-z0-9_-]*\Z")
-_BUILTIN_UI_PLUGINS = (("signal", "jizaihou.bridges.web_ui_signal", "register_signal_plugin"),)
+_BUILTIN_UI_PLUGINS = (
+    ("signal", "jizaihou.bridges.web_ui_signal", "register_signal_plugin"),
+    ("trainer", "jizaihou.bridges.web_ui_trainer", "register_trainer_plugin"),
+)
+_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'"
 
 
 class HttpJsonError(ValueError):
@@ -449,6 +453,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         for name, value in {"Content-Type": mime, "Content-Length": str(len(body)), "Connection": "close",
                             "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                            "Content-Security-Policy": _CSP,
                             "Referrer-Policy": "no-referrer", **(headers or {})}.items():
             self.send_header(name, value)
         self.end_headers()
@@ -547,6 +552,7 @@ class _Handler(BaseHTTPRequestHandler):
             snapshot = ui.snapshot()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Security-Policy", _CSP)
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self.end_headers()

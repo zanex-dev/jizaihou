@@ -36,6 +36,10 @@ pre, code { font-family: var(--font-mono); white-space: pre-wrap; overflow-wrap:
 .jz-table { width: 100%; border-collapse: collapse; text-align: left; }
 .jz-table td, .jz-table th { padding: 10px 8px; border-bottom: 1px solid var(--grid); }
 .jz-table th { color: var(--muted); font-weight: 400; }
+.jz-memory-scroll { overflow: auto; }
+.jz-memory-table { font: 12px/1.5 var(--font-mono); }
+.jz-memory-table td { padding: 6px 8px; overflow-wrap: anywhere; }
+.jz-memory-stream { max-height: 70vh; margin-top: 12px; }
 .jz-btn { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 .jz-badge { display: inline-block; padding: 3px 8px; color: var(--accent); background: var(--elevated); border: 1px solid var(--control-border); border-radius: var(--radius); font: 11px/1.6 var(--font-mono); }
 .jz-danger { color: var(--danger); }

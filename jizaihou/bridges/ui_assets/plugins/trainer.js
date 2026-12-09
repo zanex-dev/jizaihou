@@ -1,0 +1,275 @@
+function node(tag, text = '', className = '') {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  el.className = className;
+  return el;
+}
+function button(host, title, action) {
+  const el = node('button', title, 'jz-btn');
+  el.onclick = action;
+  host.append(el);
+  return el;
+}
+function field(host, title, type = 'text', value = '') {
+  const label = node('label', title), el = node('input');
+  el.type = type;
+  if (type === 'checkbox') el.checked = value === true;
+  else el.value = value;
+  label.append(el); host.append(label);
+  return el;
+}
+function options(select, entries, selected) {
+  select.replaceChildren(...entries.map(([id, title]) => {
+    const el = node('option', title); el.value = id; return el;
+  }));
+  select.value = selected;
+}
+function table(host, titles) {
+  const el = node('table', '', 'jz-table jz-memory-table'), head = node('thead'), row = node('tr'), body = node('tbody');
+  titles.forEach(title => row.append(node('th', title)));
+  head.append(row); el.append(head, body);
+  const scroll = node('div', '', 'jz-memory-scroll'); scroll.append(el); host.append(scroll);
+  return body;
+}
+const post = (ctx, path, body) => ctx.api('/api/trainer/' + path, {
+  method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+});
+const display = value => value === undefined ? '—' : JSON.stringify(value);
+function changeRow(change) {
+  const row = node('tr');
+  for (const value of [change.path, display(change.after), display(change.before), display(change.delta)]) row.append(node('td', value));
+  const status = node('td'); status.append(node('span', change.error || change.status, 'jz-badge'));
+  row.append(status);
+  return row;
+}
+function fillWatches(select, records, selected) {
+  const entries = [['', '选择监视组'], ...records.map(r => [r.watch_id, `${r.label || r.watch_id} · ${r.target}`])];
+  if (selected && !records.some(r => r.watch_id === selected)) entries.push([selected, `${selected} · 已关闭`]);
+  options(select, entries, selected);
+}
+
+export function activate(ctx) {
+  ctx.registerPanel('trainer', {title: 'Memory', order: 30, icon: 'trainer', mount(ctx, host) {
+    host.append(node('p', 'READ-ONLY (inspect_only)', 'jz-badge'));
+    const error = node('p', '', 'jz-danger'); error.setAttribute('role', 'alert'); host.append(error);
+    let disposed = false, paused = false;
+    const run = async task => {
+      if (disposed) return;
+      error.textContent = '';
+      try { await task(); } catch (e) { if (!disposed) error.textContent = e.message; }
+    };
+    const source = node('section', '', 'jz-card jz-stack'), sourceControls = node('div', '', 'jz-controls');
+    source.append(node('h2', 'Step 1 · 选择进程 / 槽位'), sourceControls); host.append(source);
+    const slot = node('select'); slot.setAttribute('aria-label', '槽位'); sourceControls.append(slot);
+    const query = field(sourceControls, '进程名 / PID / 窗口标题');
+    const processRows = table(source, ['PID', '进程', '窗口', '状态', '操作']);
+    const scan = node('section', '', 'jz-card jz-stack'), scanControls = node('div', '', 'jz-controls');
+    scan.append(node('h2', 'Step 2 · 搜值 / 变化筛选'), scanControls); host.append(scan);
+    const type = node('select'), mode = node('select');
+    type.setAttribute('aria-label', '值类型'); mode.setAttribute('aria-label', '扫描方式');
+    options(type, ['i32', 'u32', 'i64', 'u64', 'f32', 'f64', 'bytes'].map(v => [v, v]), 'i32');
+    options(mode, [['exact', '精确值'], ['range', '范围'], ['aob', 'AOB 字节模式']], 'exact');
+    scanControls.append(type, mode);
+    const value = field(scanControls, '数值 / 字节数组 / AOB'), low = field(scanControls, '最小值'), high = field(scanControls, '最大值');
+    const scanActions = node('div', '', 'jz-controls'); scan.append(scanActions);
+    const scanRows = table(scan, ['路径 / 地址', '当前值', '上次值', '操作']);
+    const watch = node('section', '', 'jz-card jz-stack'), watchControls = node('div', '', 'jz-controls');
+    watch.append(node('h2', 'Step 3 · 实时监视'), watchControls); host.append(watch);
+    const watchSelect = node('select'); watchSelect.setAttribute('aria-label', '监视组'); watchControls.append(watchSelect);
+    const interval = field(watchControls, '间隔 ms', 'number', '500'), label = field(watchControls, '标签');
+    interval.min = '250'; interval.max = '5000';
+    const pathLabel = node('label', '监视路径（每行一个）'), paths = node('textarea'); paths.rows = 3;
+    pathLabel.append(paths); watch.append(pathLabel);
+    const watchActions = node('div', '', 'jz-controls'); watch.append(watchActions);
+    const watchRows = table(watch, ['路径 / 地址', '当前值', '上次值', 'delta', '趋势']);
+    const details = node('details', '', 'jz-card'), detailControls = node('div', '', 'jz-controls'), raw = node('pre'), tree = node('div');
+    details.append(node('summary', '底层细节 · 路径树 / entries / JRP / CDP'), detailControls, tree, raw); host.append(details);
+    const detailPath = field(detailControls, '路径', 'text', '.');
+    const target = () => { if (!slot.value) throw new Error('请先选择槽位'); return slot.value; };
+    const watchId = () => { if (!watchSelect.value) throw new Error('请先选择监视组'); return watchSelect.value; };
+    const renderTick = tick => {
+      if (!disposed && !paused && tick.watch_id === watchSelect.value) watchRows.replaceChildren(...tick.changes.map(changeRow));
+    };
+    const refreshWatches = async (selected = watchSelect.value) => {
+      const data = await ctx.api('/api/trainer/watches');
+      if (!disposed) fillWatches(watchSelect, data.watches, selected);
+    };
+    const refreshSlots = async (selected = ctx.target.get()) => {
+      const data = await ctx.api('/api/trainer/slots');
+      if (disposed || selected !== ctx.target.get()) return;
+      const entries = [['', '选择槽位'], ...data.slots.map(s => [s.slot_id, `${s.app_name || s.slot_id} · ${s.slot_type}`])];
+      if (selected && !data.slots.some(s => s.slot_id === selected)) entries.push([selected, selected]);
+      options(slot, entries, selected);
+    };
+    const refreshProcesses = async () => {
+      const data = await ctx.api('/api/trainer/processes?' + new URLSearchParams({q: query.value, limit: '50'}));
+      if (disposed) return;
+      if (data.hint) error.textContent = data.hint;
+      processRows.replaceChildren(...data.processes.map(p => {
+        const row = node('tr');
+        [p.pid, p.name, p.titles.join(' / '), p.attached ? '已附加' : '未附加'].forEach(v => row.append(node('td', String(v))));
+        const action = node('td');
+        button(action, '只读附加', () => run(async () => {
+          const attached = await post(ctx, 'attach', {mode: 'native', pid: p.pid, app_name: p.name, inspect_only: true});
+          if (disposed) return;
+          ctx.target.set(attached.slot_id); await refreshSlots(attached.slot_id); await refreshProcesses();
+        }));
+        row.append(action); return row;
+      }));
+    };
+    button(sourceControls, '刷新 / 筛选进程', () => run(refreshProcesses));
+    query.onchange = () => run(refreshProcesses);
+    button(sourceControls, '刷新槽位', () => run(() => refreshSlots()));
+    button(sourceControls, '卸载', () => run(async () => {
+      const sid = target(); await post(ctx, 'detach', {slot_id: sid});
+      if (disposed) return;
+      ctx.target.set(''); await refreshSlots(''); await refreshWatches(''); await refreshProcesses();
+    }));
+    slot.onchange = () => ctx.target.set(slot.value);
+    const numeric = input => {
+      if (!input.value.trim()) throw new Error('请输入数值');
+      const n = Number(input.value);
+      if (!Number.isFinite(n) || (!type.value.startsWith('f') && !Number.isSafeInteger(n))) throw new Error('数值无效或超出浏览器精确整数范围');
+      return n;
+    };
+    const scanRequest = async (action, scanMode) => {
+      const sid = target(), body = {target: sid, action, mode: scanMode, value_type: type.value, max_results: 50};
+      if (action !== 'reset') {
+        if (scanMode === 'aob') body.pattern = value.value;
+        if (scanMode === 'exact') body.value = type.value === 'bytes' ? JSON.parse(value.value) : numeric(value);
+        if (scanMode === 'range') {
+          if (low.value.trim()) body.min_value = numeric(low);
+          if (high.value.trim()) body.max_value = numeric(high);
+        }
+      }
+      const result = await post(ctx, 'scan', body);
+      if (disposed || slot.value !== sid) return;
+      scanRows.replaceChildren(...(result.candidates || []).map(item => {
+        const row = node('tr');
+        for (const v of [item.path, display(item.value), display(item.previous)]) row.append(node('td', v));
+        const actionCell = node('td');
+        button(actionCell, '加入监视', () => { paths.value = [...new Set([...paths.value.split(/\r?\n/).filter(Boolean), item.path])].join('\n'); });
+        row.append(actionCell); return row;
+      }));
+    };
+    for (const [title, action, scanMode] of [['首次扫描', 'first', null], ['精确复扫', 'next', 'exact'],
+      ['已变化', 'next', 'changed'], ['未变化', 'next', 'unchanged'], ['增加了', 'next', 'increased'],
+      ['减少了', 'next', 'decreased'], ['重置', 'reset', 'exact']]) {
+      button(scanActions, title, () => run(() => scanRequest(action, scanMode || mode.value)));
+    }
+    button(watchActions, '启动后台监视', () => run(async () => {
+      const record = await post(ctx, 'watches', {target: target(), paths: paths.value.split(/\r?\n/).map(p => p.trim()).filter(Boolean),
+        label: label.value, poll_interval_ms: Number(interval.value)});
+      if (!disposed) await refreshWatches(record.watch_id);
+    }));
+    button(watchActions, '暂停显示', event => {
+      paused = !paused; event.currentTarget.textContent = paused ? '继续显示' : '暂停显示';
+    });
+    button(watchActions, '立即采样', () => run(async () => renderTick(await post(ctx, 'watches/poll', {watch_id: watchId()}))));
+    button(watchActions, '弹出监控窗 ↗', () => run(async () => {
+      const data = await ctx.api('/api/trainer/watches?id=' + encodeURIComponent(watchId()));
+      if (!disposed) ctx.openPopout('memory-watch', {watch: data.watch_id, target: data.target});
+    }));
+    button(watchActions, '关闭监视', () => run(async () => {
+      await post(ctx, 'watches/close', {watch_id: watchId()});
+      if (!disposed) { watchRows.replaceChildren(); await refreshWatches(''); }
+    }));
+    button(watchActions, '刷新监视组', () => run(() => refreshWatches()));
+    watchSelect.onchange = () => run(async () => {
+      watchRows.replaceChildren();
+      if (!watchSelect.value) return;
+      const id = watchSelect.value, data = await ctx.api('/api/trainer/watches?id=' + encodeURIComponent(id) + '&include_history=1');
+      if (disposed || watchSelect.value !== id) return;
+      paths.value = data.paths.join('\n'); ctx.target.set(data.target);
+      if (data.history.length) renderTick(data.history.at(-1));
+    });
+    const describe = async () => {
+      const data = await ctx.api('/api/trainer/describe?' + new URLSearchParams({target: target(), path: detailPath.value}));
+      if (disposed) return;
+      raw.textContent = JSON.stringify(data, null, 2); tree.replaceChildren();
+      for (const child of data.children || []) button(tree, child.name || child.path, () => run(async () => { detailPath.value = child.path; await describe(); }));
+    };
+    button(detailControls, '读取路径树', () => run(describe));
+    button(detailControls, '发现 JRP / CDP', () => run(async () => {
+      const data = await ctx.api('/api/trainer/slots?discover=1');
+      if (!disposed) raw.textContent = JSON.stringify(data, null, 2);
+    }));
+    const offTarget = ctx.target.onChange(value => { if (!disposed) run(() => refreshSlots(value)); });
+    const offStream = ctx.subscribeSSE('trainer', (event, type) => {
+      if (disposed) return;
+      if (type === 'error' || event.kind === 'watch_error') error.textContent = event.error;
+      if (event.kind === 'watch_tick') renderTick(event);
+      if (event.kind === 'watch_closed') {
+        if (event.watch_id === watchSelect.value) { watchSelect.value = ''; watchRows.replaceChildren(); }
+        run(() => refreshWatches());
+      }
+      if (event.kind === 'slot_detached') {
+        if (event.slot_id === slot.value) ctx.target.set('');
+        run(() => refreshSlots());
+      }
+    });
+    run(async () => { await refreshSlots(); if (!disposed) await refreshWatches(); if (!disposed) await refreshProcesses(); });
+    return () => { disposed = true; offStream(); offTarget(); };
+  }});
+
+  ctx.registerPopout('memory-watch', {title: 'Memory Watch', mount(ctx, host) {
+    const params = new URLSearchParams(location.search), locked = params.get('watch') || '', lockedTarget = params.get('target') || '';
+    const controls = node('div', '', 'jz-controls'), select = node('select'), error = node('p', '', 'jz-danger');
+    select.setAttribute('aria-label', '监视组'); select.disabled = Boolean(locked); controls.append(select);
+    let disposed = false, paused = false, loading = true, generation = 0, pending = [];
+    button(controls, '暂停', event => { paused = !paused; event.currentTarget.textContent = paused ? '继续' : '暂停'; });
+    const changed = field(controls, '仅看变化项', 'checkbox'), follow = field(controls, '自动滚底', 'checkbox', true);
+    const stream = node('div', '', 'jz-memory-scroll jz-memory-stream'); stream.setAttribute('role', 'log');
+    const rows = table(stream, ['时间 / 监视组', '路径 / 地址', '当前值', '上次值', 'delta', '趋势']);
+    const status = node('span', 'READ-ONLY (inspect_only)', 'jz-badge');
+    button(controls, '清屏', () => { rows.replaceChildren(); pending = []; });
+    controls.append(status); host.append(controls, error, stream);
+    fillWatches(select, [], locked);
+    const applyFilter = () => { for (const row of rows.children) row.hidden = changed.checked && row.dataset.changed !== 'true'; };
+    changed.onchange = applyFilter;
+    const append = event => {
+      if (disposed || paused || (select.value && event.watch_id !== select.value && event.kind !== 'slot_detached')
+          || (lockedTarget && event.target && event.target !== lockedTarget)) return;
+      if (event.kind === 'watch_closed' || (event.kind === 'slot_detached' && (!lockedTarget || event.slot_id === lockedTarget))) {
+        status.textContent = '已关闭 · READ-ONLY'; return;
+      }
+      if (event.kind !== 'watch_tick') return;
+      status.textContent = `${event.changed_count} changed · READ-ONLY`;
+      for (let index = 0; index < event.changes.length; index++) {
+        const change = event.changes[index], key = `${event.watch_id}/${event.sequence}/${index}`;
+        if ([...rows.children].some(row => row.dataset.key === key)) continue;
+        const row = changeRow(change);
+        const stamp = node('td', `${event.ts} / ${event.watch_id}`); row.prepend(stamp);
+        row.dataset.key = key; row.dataset.changed = String(change.status !== 'unchanged'); rows.append(row);
+        while (rows.children.length > 200) rows.firstElementChild.remove();
+      }
+      applyFilter();
+      if (follow.checked) stream.scrollTop = stream.scrollHeight;
+    };
+    // Subscribe before history requests; sequence numbers deduplicate their overlap.
+    const offStream = ctx.subscribeSSE('trainer', (event, type) => {
+      if (disposed) return;
+      if (type === 'error') { error.textContent = event.error; return; }
+      if (loading) { pending.push(event); if (pending.length > 200) pending.shift(); }
+      else append(event);
+    });
+    const refill = async () => {
+      const version = ++generation, id = select.value;
+      loading = true; rows.replaceChildren(); error.textContent = '';
+      try {
+        const data = await ctx.api('/api/trainer/watches');
+        if (disposed || version !== generation) return;
+        fillWatches(select, data.watches, id);
+        const ids = id ? [id] : data.watches.map(r => r.watch_id);
+        const histories = await Promise.all(ids.map(wid => ctx.api('/api/trainer/watches?id=' + encodeURIComponent(wid) + '&include_history=1')));
+        if (disposed || version !== generation) return;
+        histories.flatMap(r => r.history).sort((a, b) => a.ts - b.ts).forEach(append);
+        pending.forEach(append);
+      } catch (e) { if (!disposed && version === generation) { error.textContent = e.message; pending.forEach(append); } }
+      finally { if (!disposed && version === generation) { loading = false; pending = []; } }
+    };
+    select.onchange = refill;
+    refill();
+    return () => { disposed = true; pending = []; offStream(); };
+  }});
+}
