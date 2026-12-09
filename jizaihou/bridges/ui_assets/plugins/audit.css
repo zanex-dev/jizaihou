@@ -1,0 +1,9 @@
+.jz-audit-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.jz-audit-hash { display: inline-flex; align-items: center; gap: 6px; margin-right: 8px; }
+.jz-audit-hash button { padding: 1px 5px; font-size: 11px; }
+.jz-audit-broken { outline: 2px solid var(--danger); outline-offset: -2px; }
+.jz-audit-ok { color: var(--success, var(--accent)); border-color: var(--success, var(--accent)); }
+.jz-audit-section strong.jz-badge { font-size: 18px; padding: 8px 12px; }
+.jz-audit-section input:disabled { opacity: .55; cursor: default; }
+.jz-audit-section details pre { max-height: 320px; overflow: auto; }
+.jz-audit-section[hidden] { display: none; }
