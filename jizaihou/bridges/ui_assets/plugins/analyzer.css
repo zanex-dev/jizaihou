@@ -1,0 +1,4 @@
+.jz-analyzer label { display: inline-flex; flex-direction: column; gap: 4px; margin: 6px; }
+.jz-analyzer details { padding: 10px; border: 1px solid var(--grid); border-radius: var(--radius); }
+.jz-analyzer summary { cursor: pointer; color: var(--accent); }
+.jz-analyzer pre { max-height: 28em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
