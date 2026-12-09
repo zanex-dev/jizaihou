@@ -308,8 +308,17 @@ class CapabilityScope:
     allowed_processes: tuple[str, ...] = ()
     allowed_hosts: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
     max_tier: ChannelTier = ChannelTier.TIER_3_VISUAL_GUI
+    read_only: bool = False
+    allowed_operations: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if type(self.read_only) is not bool:
+            raise TypeError("read_only must be bool")
+        if not isinstance(self.allowed_operations, (tuple, list, set, frozenset)) or any(
+                not isinstance(op, str) or not op.strip() for op in self.allowed_operations):
+            raise ValueError("allowed_operations must contain non-empty strings")
+        object.__setattr__(self, "allowed_operations", tuple(dict.fromkeys(
+            op.strip().lower() for op in self.allowed_operations)))
         object.__setattr__(self, "allowed_paths", _normalize_str_tuple(self.allowed_paths))
         object.__setattr__(self, "allowed_processes", _normalize_str_tuple(self.allowed_processes))
         object.__setattr__(
@@ -339,6 +348,20 @@ class TaintPolicyGate:
         scope: CapabilityScope | None = None,
     ) -> PolicyVerdict:
         active_scope = scope if scope is not None else CapabilityScope()
+        if not isinstance(intent.operation, str) or not intent.operation.strip():
+            return PolicyVerdict(ApprovalTier.L2_FORBIDDEN, False, "invalid_operation")
+        operation = intent.operation.strip().lower()
+        if active_scope.read_only and (
+                operation not in _READONLY_OPERATIONS | {"verify_audit"}
+                or operation in _WRITE_OPERATIONS
+                or intent.domain.strip().lower() in _SHELL_DOMAINS
+                or any(k in intent.params for k in _COMMAND_PARAM_KEYS)
+                or (operation == "cdp_call" and (
+                    not isinstance(intent.params.get("method"), str)
+                    or intent.params["method"] not in _CDP_READONLY_METHODS))):
+            return PolicyVerdict(ApprovalTier.L1_APPROVAL, False, "read_only_scope_denied")
+        if active_scope.allowed_operations and operation not in active_scope.allowed_operations:
+            return PolicyVerdict(ApprovalTier.L1_APPROVAL, False, "operation_not_allowed")
 
         # 1. L2_FORBIDDEN: privacy shield / auth markers
         all_texts = [intent.domain, intent.operation, intent.target, *_iter_strings(intent.params)]

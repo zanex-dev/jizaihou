@@ -46,6 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--host", default="127.0.0.1")
     p_ui.add_argument("--port", type=int, default=0)
     p_ui.add_argument("--token", default=None)
+    p_ui.add_argument("--read-only-token", default=None)
     p_ui.add_argument("--theme", default="mystes-pack")
     p_ui.add_argument("--preset", default="moss-tactical")
     p_ui.add_argument("--ui-plugin-dir", action="append", default=[])
@@ -617,7 +618,8 @@ def main(
             if remainder:
                 parser.error("unrecognized arguments: " + " ".join(remainder))
             with JizaiWebWorkbench(engine, host=args.host, port=args.port, token=args.token,
-                                   plugin_dirs=args.ui_plugin_dir, suite_home=args.suite_home) as workbench:
+                                   plugin_dirs=args.ui_plugin_dir, suite_home=args.suite_home,
+                                   read_only_token=args.read_only_token) as workbench:
                 url = workbench.url + "#" + urlencode(dict(token=workbench.token, theme=args.theme, preset=args.preset))
                 import sys
                 print(url, file=sys.stderr if args.with_mcp else sys.stdout, flush=True)

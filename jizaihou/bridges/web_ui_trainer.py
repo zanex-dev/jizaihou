@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 from jizaihou.backends.win32_memory import AntiCheatBlockedError, MemoryBackendError, Win32ProcessMemoryBackend
 from jizaihou.bridges.web_ui import HttpJsonError, read_json_body, send_json
 from jizaihou.core.contracts import ActionIntent, ChannelTier
+from jizaihou.security.taint_gate import CapabilityScope
 
 
 def _safe_values(value):
@@ -75,7 +76,7 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
     def execute(sid, operation, params):
         receipt = engine.execute(ActionIntent(intent_id="trainer-" + secrets.token_hex(8), domain="reality",
                                              operation=operation, target=sid, params=params,
-                                             max_tier=ChannelTier.TIER_0_PROGRAMMATIC))
+                                             max_tier=ChannelTier.TIER_0_PROGRAMMATIC), scope=CapabilityScope(read_only=True))
         if not receipt.ok:
             raise HttpJsonError(403 if not receipt.pre_guard_passed else 400, receipt.error or "read_failed")
         return receipt.output

@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from jizaihou import __version__
 from jizaihou.core.kernel import get_disabled_plugin_names, is_plugins_disabled
+from jizaihou.security.taint_gate import CapabilityScope
 
 _ASSETS = Path(__file__).with_name("ui_assets")
 _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
@@ -41,6 +42,14 @@ _BUILTIN_UI_PLUGINS = (
     ("audit", "jizaihou.bridges.web_ui_audit", "register_audit_plugin"),
 )
 _CSP = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'"
+_READ_ONLY_API = {
+    (method, "/api/trainer/" + path)
+    for method, path in (("POST", "attach"), ("POST", "detach"), ("POST", "scan"),
+                         ("POST", "inspect"), ("POST", "watches"), ("POST", "watches/poll"),
+                         ("POST", "watches/close"), ("DELETE", "watches"))
+} | {("POST", "/api/observe/snapshot"), ("POST", "/api/signal/snapshot"),
+     ("POST", "/api/signal/sessions"), ("POST", "/api/signal/sessions/poll"),
+     ("POST", "/api/signal/sessions/close"), ("DELETE", "/api/signal/sessions")}
 
 
 class HttpJsonError(ValueError):
@@ -128,7 +137,8 @@ def _redact(value):
 class JizaiWebWorkbench:
     """Four-slot UI host. stop/close are terminal; the caller owns the engine."""
 
-    def __init__(self, engine, host="127.0.0.1", port=0, token=None, plugin_dirs=None, suite_home=None):
+    def __init__(self, engine, host="127.0.0.1", port=0, token=None, plugin_dirs=None, suite_home=None,
+                 read_only_token=None):
         if not isinstance(host, str) or host.lower() not in _LOOPBACK:
             raise ValueError("workbench requires a loopback host")
         if type(port) is not int or not 0 <= port <= 65535:
@@ -136,6 +146,10 @@ class JizaiWebWorkbench:
         token = secrets.token_hex(32) if token is None else token
         if not isinstance(token, str) or not token or any(not 32 < ord(c) < 127 for c in token):
             raise ValueError("token must be non-empty ASCII without whitespace")
+        if read_only_token is not None and (not isinstance(read_only_token, str) or not read_only_token
+                or any(not 32 < ord(c) < 127 for c in read_only_token) or read_only_token == token):
+            raise ValueError("read_only_token must be distinct non-empty ASCII without whitespace")
+        self.read_only_token = read_only_token
         self.engine, self.host, self.port, self.token = engine, host.lower(), port, token
         self.plugins_disabled = is_plugins_disabled()
         self._disabled = get_disabled_plugin_names()
@@ -145,7 +159,7 @@ class JizaiWebWorkbench:
         self._subscribers = set()
         self._stop_hooks = []
         self._plugins, self._roots = [], {}
-        self._routes = {("GET", "/api/ui/manifest"): (None, lambda request: self.manifest()),
+        self._routes = {("GET", "/api/ui/manifest"): (None, lambda request: self.manifest(request.token_role)),
                         ("GET", "/api/status"): (None, lambda request: self.snapshot()),
                         ("GET", "/api/targets"): (None, lambda request: self.targets()),
                         ("GET", "/api/events"): (None, None),
@@ -181,11 +195,12 @@ class JizaiWebWorkbench:
         return (plugin_id.strip().lower() in self._disabled or owner in self._disabled
                 or (self.plugins_disabled and owner != "builtin"))
 
-    def register_api_route(self, method, path, handler, *, plugin_name="builtin"):
+    def register_api_route(self, method, path, handler, *, plugin_name="builtin", read_only=False):
         """Register handler(request) -> JSON. All extension methods share the API gate."""
         if (not isinstance(method, str) or method.upper() not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
                 or not isinstance(path, str) or not re.fullmatch(r"/api/[A-Za-z0-9_/-]+", path)
-                or path in _CORE or not callable(handler) or not isinstance(plugin_name, str) or not plugin_name.strip()):
+                or path in _CORE or not callable(handler) or not isinstance(plugin_name, str) or not plugin_name.strip()
+                or type(read_only) is not bool):
             raise ValueError("invalid or reserved API registration")
         with self._condition:
             if self._stopped.is_set():
@@ -195,7 +210,7 @@ class JizaiWebWorkbench:
             key = (method.upper(), path)
             if key in self._routes:
                 raise ValueError("API route already registered")
-            self._routes[key] = (plugin_name.strip().lower(), handler)
+            self._routes[key] = (plugin_name.strip().lower(), handler, read_only or key in _READ_ONLY_API)
 
     def _register(self, record, owner):
         if (not isinstance(record["id"], str) or not _SLUG.fullmatch(record["id"])
@@ -286,12 +301,13 @@ class JizaiWebWorkbench:
             if not any(p["id"] == plugin_id for p in self._plugins):
                 self._plugins.append(dict(id=plugin_id, plugin_name=plugin_id.lower(), status="failed", error="invalid external manifest"))
 
-    def manifest(self):
+    def manifest(self, auth_role="admin"):
         with self._condition:
             plugins = json.loads(json.dumps(self._plugins))
             themes = [p for p in plugins if p.get("kind") == "theme" and p["status"] == "active"]
             default = next((t for t in themes if t["id"] == "mystes-pack"), themes[0] if themes else None)
-            return dict(version=__version__, plugins_disabled=self.plugins_disabled, plugins=plugins, themes=themes,
+            return dict(version=__version__, auth_role=auth_role, read_only=auth_role == "read_only",
+                        plugins_disabled=self.plugins_disabled, plugins=plugins, themes=themes,
                         popouts=[{**p, "plugin_id": item["id"]} for item in plugins if item["status"] == "active"
                                  for p in item.get("popouts", [])],
                         api_routes=[{"method": m, "path": p} for m, p in sorted(self._routes)],
@@ -472,9 +488,14 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api" or path.startswith("/api/"):
                 auth = self.headers.get_all("Authorization", [])
-                if len(auth) != 1 or not hmac.compare_digest(auth[0].encode(), ("Bearer " + ui.token).encode()):
+                supplied = auth[0].encode() if len(auth) == 1 else b""
+                admin = hmac.compare_digest(supplied, ("Bearer " + ui.token).encode())
+                reader = hmac.compare_digest(supplied, ("Bearer " + (ui.read_only_token or "")).encode())
+                if len(auth) != 1 or not (admin or (ui.read_only_token is not None and reader)):
                     self._send(401, {"error": "unauthorized"})
                     return
+                self.token_role = "admin" if admin else "read_only"
+                self.capability_scope = CapabilityScope(read_only=not admin)
                 try:
                     hosts, origins = self.headers.get_all("Host", []), self.headers.get_all("Origin", [])
                     safe = len(hosts) == 1 and _local_url(hosts[0]) and len(origins) <= 1 and (not origins or _local_url(origins[0], origin=True))
@@ -490,6 +511,8 @@ class _Handler(BaseHTTPRequestHandler):
                     route = ui._routes.get((self.command, path))
                 if route is None:
                     self._send(404, {"error": "api_route_not_found"})
+                elif self.token_role == "read_only" and self.command not in {"GET", "HEAD"} and not route[2]:
+                    self._send(403, {"error": "readonly_token"})
                 elif path == "/api/events":
                     self._events(ui)
                 else:
