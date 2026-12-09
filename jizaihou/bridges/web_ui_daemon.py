@@ -13,8 +13,8 @@ def register_daemon_plugin(workbench):
     def snapshot():
         if workbench.engine_mode == "attached_daemon":
             return engine.state_slots
-        with engine._provider_lock:
-            return {sid: dict(rev=slot.rev) for sid, slot in engine.state_slots.items()}
+        # Poll cached revision counters without waiting for a potentially slow slot probe.
+        return {sid: dict(rev=vars(slot).get("_rev")) for sid, slot in tuple(engine.state_slots.items())}
 
     previous = snapshot()
 
@@ -51,5 +51,6 @@ def register_daemon_plugin(workbench):
     workbench.register_api_route("GET", "/api/daemon/status", status, plugin_name="daemon")
     worker = threading.Thread(target=poll, name="jizai-ui-daemon-events", daemon=True)
     workbench._daemon_worker = worker
-    workbench.register_stop_hook(stop, plugin_name="daemon")
-    worker.start()
+    if workbench.engine_mode != "standalone":
+        workbench.register_stop_hook(stop, plugin_name="daemon")
+        worker.start()
