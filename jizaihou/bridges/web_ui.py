@@ -45,6 +45,7 @@ _BUILTIN_UI_PLUGINS = (
     ("scan_lab", "jizaihou.bridges.web_ui_scan", "register_scan_plugin"),
     ("daemon", "jizaihou.bridges.web_ui_daemon", "register_daemon_plugin"),
     ("evidence", "jizaihou.bridges.web_ui_evidence", "register_evidence_plugin"),
+    ("approval", "jizaihou.bridges.web_ui_approval", "register_approval_plugin"),
     ("wal", "jizaihou.bridges.web_ui_wal", "register_wal_plugin"),
 )
 _CSP = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'"
