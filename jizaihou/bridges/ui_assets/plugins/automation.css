@@ -1,0 +1,6 @@
+.jz-automation label { display: inline-flex; flex-direction: column; gap: 4px; margin: 6px; }
+.jz-automation details { padding: 12px; border: 1px solid var(--grid); border-radius: var(--radius); }
+.jz-automation summary { cursor: pointer; color: var(--warn); }
+.jz-automation .jz-danger { color: var(--danger); border-color: var(--danger); background: var(--surface); }
+.jz-automation textarea { min-width: 20em; min-height: 6em; }
+.jz-automation pre { max-height: 24em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
