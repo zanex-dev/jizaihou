@@ -3,10 +3,13 @@
 from contextlib import closing
 from dataclasses import asdict
 from datetime import UTC, datetime
+from email.message import Message
 import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import io
+import queue
 import os
 from pathlib import Path
 import secrets
@@ -88,6 +91,7 @@ class JizaiEngineDaemon:
         self._lifecycle = threading.RLock()
         self._server = self._thread = self._lease = None
         self._discovery_owned = False
+        self._web_clients = {}
 
     @property
     def url(self):
@@ -133,6 +137,7 @@ class JizaiEngineDaemon:
                 self._thread = threading.Thread(target=self._server.serve_forever,
                                                 kwargs={"poll_interval": 0.05},
                                                 name="jizai-engine-daemon", daemon=True)
+                self.engine.engine_mode = "daemon_host"
                 self._thread.start()
             except BaseException:
                 self.stop()
@@ -151,6 +156,10 @@ class JizaiEngineDaemon:
                         self._thread.join()
                     self._server.server_close()
                     self._server = None
+                for ui, events in tuple(self._web_clients.values()):
+                    with ui._condition: ui._subscribers.discard((events, ""))
+                    ui.stop()
+                self._web_clients.clear()
                 if self._discovery_owned and self.discovery_path.exists():
                     current = json.loads(self.discovery_path.read_text(encoding="utf-8"))
                     if current.get("pid") == os.getpid() and current.get("instance_id") == self.instance_id:
@@ -166,6 +175,58 @@ class JizaiEngineDaemon:
         if not isinstance(args, list) or not isinstance(kwargs, dict):
             raise ValueError("args must be an array and kwargs must be an object")
         with self._lock:
+            if method == "web_open":
+                from jizaihou.bridges.web_ui import JizaiWebWorkbench
+                client_id = kwargs["client_id"]
+                if not isinstance(client_id, str) or len(client_id) != 32 or client_id in self._web_clients:
+                    raise ValueError("invalid web client")
+                if len(self._web_clients) >= 8:
+                    raise ValueError("web client limit")
+                ui = JizaiWebWorkbench(self.engine)
+                events = queue.Queue(maxsize=256)
+                with ui._condition: ui._subscribers.add((events, ""))
+                self._web_clients[client_id] = (ui, events)
+                return dict(plugins=ui.manifest()["plugins"], routes=[
+                    dict(method=m, path=p, owner=r[0], read_only=r[2] if len(r) > 2 else True)
+                    for (m, p), r in ui._routes.items() if r[0] is not None])
+            if method in {"web_request", "web_events", "web_close"}:
+                from jizaihou.bridges.web_ui import HttpJsonError
+                ui, events = self._web_clients[kwargs["client_id"]]
+                if method == "web_close":
+                    with ui._condition: ui._subscribers.discard((events, ""))
+                    ui.stop()
+                    del self._web_clients[kwargs["client_id"]]
+                    return dict(ok=True)
+                if method == "web_events":
+                    frames = []
+                    while not events.empty():
+                        frame = events.get_nowait()
+                        if frame is not None:
+                            topic, payload = frame.decode("utf-8").split("\n", 1)
+                            frames.append(dict(topic=topic.removeprefix("event: "), payload=json.loads(payload.removeprefix("data: ").strip())))
+                    return frames
+                command, path, role = kwargs["command"], kwargs["path"], kwargs["role"]
+                route = ui._routes.get((command, urlsplit(path).path))
+                if route is None or route[0] is None:
+                    return dict(status=404, body={"error": "api_route_not_found"})
+                if role not in {"admin", "read_only"}:
+                    raise ValueError("invalid web role")
+                if role == "read_only" and command not in {"GET", "HEAD"} and not route[2]:
+                    return dict(status=403, body={"error": "readonly_token"})
+                raw = kwargs.get("body", "").encode("utf-8")
+                headers = Message()
+                headers["Content-Length"] = str(len(raw))
+                headers["Content-Type"] = "application/json"
+                headers["X-Jizai-Arm"] = kwargs.get("arm", "")
+                response = {}
+                request = SimpleNamespace(command=command, path=path, token_role=role,
+                    capability_scope=CapabilityScope(read_only=role == "read_only"), headers=headers,
+                    rfile=io.BytesIO(raw), _send=lambda status, body, *rest, **options: response.update(status=status, body=json.loads(body)))
+                try:
+                    result = route[1](request)
+                except HttpJsonError as exc:
+                    return dict(status=exc.status, body={"error": exc.error})
+                return response or dict(status=200, body=result)
             if method == "metadata":
                 return self.metadata
             if method == "execute":
@@ -246,7 +307,7 @@ class _Handler(BaseHTTPRequestHandler):
 class DaemonEngineClient:
     """Explicit engine reads and action dispatch; MCP tools execute on the owner."""
 
-    engine_mode = "daemon"
+    engine_mode = "attached_daemon"
 
     def __init__(self, source=None, *, home=None, token=None, timeout=5):
         default = resolve_jizai_home(home) / "daemon.json"
@@ -273,6 +334,8 @@ class DaemonEngineClient:
         self.home = Path(metadata["home"])
         self.instance_id = metadata["instance_id"]
         self.compiler = SimpleNamespace(list_skills=self._list_skills)
+        self._web_id = secrets.token_hex(16)
+        self._web_open = False
 
     def _call(self, method, *args, **kwargs):
         payload = json.dumps({"method": method, "args": args, "kwargs": kwargs}, allow_nan=False)
@@ -354,8 +417,30 @@ class DaemonEngineClient:
     def read_window_roi(self, hwnd, roi=None, **kwargs):
         return self._call("read_window_roi", hwnd, roi, **kwargs)
 
+    def open_web_client(self):
+        result = self._call("web_open", client_id=self._web_id)
+        self._web_open = True
+        return result
+
+    def web_request(self, request):
+        from jizaihou.bridges.web_ui import read_json_body, send_json
+        body = json.dumps(read_json_body(request)) if request.command not in {"GET", "HEAD"} else ""
+        result = self._call("web_request", client_id=self._web_id, command=request.command,
+                            path=request.path, body=body, role=request.token_role,
+                            arm=request.headers.get("X-Jizai-Arm", ""))
+        send_json(request, result["status"], result["body"])
+
+    def poll_web_events(self):
+        return self._call("web_events", client_id=self._web_id)
+
+    def close_web_client(self):
+        if self._web_open:
+            self._call("web_close", client_id=self._web_id)
+            self._web_open = False
+
     def close(self):
-        """Client requests have no retained sockets; the owner stays running."""
+        """Release only this client's UI resources; the owner stays running."""
+        self.close_web_client()
 
     def __enter__(self):
         return self

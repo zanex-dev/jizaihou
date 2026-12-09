@@ -18,6 +18,7 @@ from pathlib import Path
 import queue
 import re
 import secrets
+import sys
 import socket
 import threading
 import time
@@ -42,6 +43,7 @@ _BUILTIN_UI_PLUGINS = (
     ("audit", "jizaihou.bridges.web_ui_audit", "register_audit_plugin"),
     ("trainer_write", "jizaihou.bridges.web_ui_trainer_write", "register_trainer_write_plugin"),
     ("scan_lab", "jizaihou.bridges.web_ui_scan", "register_scan_plugin"),
+    ("daemon", "jizaihou.bridges.web_ui_daemon", "register_daemon_plugin"),
     ("wal", "jizaihou.bridges.web_ui_wal", "register_wal_plugin"),
 )
 _CSP = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'"
@@ -154,6 +156,8 @@ class JizaiWebWorkbench:
             raise ValueError("read_only_token must be distinct non-empty ASCII without whitespace")
         self.read_only_token = read_only_token
         self.engine, self.host, self.port, self.token = engine, host.lower(), port, token
+        self.engine_mode = getattr(engine, "engine_mode", "with_mcp" if "--with-mcp" in sys.argv else "standalone")
+        self._attached_daemon = self.engine_mode == "attached_daemon"
         self.plugins_disabled = is_plugins_disabled()
         self._disabled = get_disabled_plugin_names()
         self._condition = threading.Condition(threading.RLock())
@@ -174,7 +178,22 @@ class JizaiWebWorkbench:
         self.register_theme("mystes-pack", title="密斯提斯", css_url="/themes/mystes-pack.css",
                             presets=["moss-tactical", "endfield-paper", "monet-linen", "phantom-crimson"])
         if not self.plugins_disabled:
+            if self._attached_daemon:
+                remote = engine.open_web_client()
+                existing = {p["id"] for p in self._plugins}
+                for plugin in remote["plugins"]:
+                    if plugin["id"] in existing or plugin["id"] == "daemon":
+                        continue
+                    if self._skipped(plugin["id"], plugin["plugin_name"]):
+                        plugin["status"] = "skipped"
+                    self._plugins.append(plugin)
+                for route in remote["routes"]:
+                    if route["path"] not in _CORE and route["path"] != "/api/daemon/status":
+                        self.register_api_route(route["method"], route["path"], engine.web_request,
+                                                plugin_name=route["owner"], read_only=route["read_only"])
             for plugin_id, module, entry in _BUILTIN_UI_PLUGINS:
+                if self._attached_daemon and plugin_id != "daemon":
+                    continue
                 if plugin_id in self._disabled:
                     self._plugins.append(dict(id=plugin_id, plugin_name=plugin_id, status="skipped"))
                     continue
@@ -185,7 +204,7 @@ class JizaiWebWorkbench:
                     self._plugins.append(dict(id=plugin_id, plugin_name=plugin_id, status="failed", error="builtin registration failed"))
         for directory in plugin_dirs or ():
             self._load_external(Path(directory))
-        if not self.plugins_disabled:
+        if not self.plugins_disabled and not self._attached_daemon:
             result = engine.kernel.hooks.emit("workbench.init", workbench=self)
             for error in result.errors:
                 if error.plugin_name:
@@ -309,7 +328,7 @@ class JizaiWebWorkbench:
             plugins = json.loads(json.dumps(self._plugins))
             themes = [p for p in plugins if p.get("kind") == "theme" and p["status"] == "active"]
             default = next((t for t in themes if t["id"] == "mystes-pack"), themes[0] if themes else None)
-            return dict(version=__version__, auth_role=auth_role, read_only=auth_role == "read_only",
+            return dict(version=__version__, engine_mode=self.engine_mode, auth_role=auth_role, read_only=auth_role == "read_only",
                         plugins_disabled=self.plugins_disabled, plugins=plugins, themes=themes,
                         popouts=[{**p, "plugin_id": item["id"]} for item in plugins if item["status"] == "active"
                                  for p in item.get("popouts", [])],
@@ -318,8 +337,11 @@ class JizaiWebWorkbench:
                         default_preset=default["presets"][0] if default else None)
 
     def targets(self):
-        with self.engine._provider_lock:
+        if self._attached_daemon:
             slots = [{"slot_id": key} for key in sorted(self.engine.state_slots)]
+        else:
+            with self.engine._provider_lock:
+                slots = [{"slot_id": key} for key in sorted(self.engine.state_slots)]
         fields = {"target_id", "app_name", "kind", "slot_id", "pid", "hwnd", "signal_session_id"}
         return {"slots": slots, "targets": [{k: v for k, v in t.items() if k in fields}
                                              for t in self.engine.list_targets()], "windows": self.engine.list_windows()}
@@ -421,7 +443,7 @@ class JizaiWebWorkbench:
                 callback()
             except Exception:
                 logging.getLogger(__name__).error("Workbench stop hook failed")
-        if not self.plugins_disabled:
+        if not self.plugins_disabled and not self._attached_daemon:
             try:
                 self.engine.kernel.hooks.emit("workbench.stop", workbench=self)
             except Exception:
@@ -432,6 +454,8 @@ class JizaiWebWorkbench:
             self._thread.join()
         with self._condition:
             self._condition.wait_for(lambda: not self._subscribers, timeout=1)
+        if self._attached_daemon:
+            self.engine.close_web_client()
 
     close = stop
 
