@@ -184,7 +184,7 @@ class NativeMemoryTests(unittest.TestCase):
         for kwargs in ({"expected_rev": True}, {"dry_run": 1}, {"record_undo": 0}):
             with self.assertRaises((TypeError, ValueError)):
                 slot.mutate(path="0x1010", value=1, **kwargs)
-        for bad in (None, True, "0x1000:i16", "[0x1000]", "0x1000:bytes:0"):
+        for bad in (None, True, "0x1000:i24", "[0x1000]", "0x1000:bytes:0"):
             with self.subTest(path=bad), self.assertRaises((TypeError, ValueError)):
                 slot.inspect(bad)
 

@@ -14,10 +14,14 @@ from jizaihou.backends.win32_memory import MemoryAccessError, Win32ProcessMemory
 from jizaihou.state.freezer import StateFreezerEngine
 from jizaihou.state.live_slot import RevisionConflictError
 
-_FORMATS = {"i32": "i", "u32": "I", "i64": "q", "u64": "Q", "f32": "f", "f64": "d"}
+_FORMATS = {"i8": "b", "u8": "B", "i16": "h", "u16": "H", "i32": "i", "u32": "I",
+            "i64": "q", "u64": "Q", "f32": "f", "f64": "d"}
+_TEXT_ENCODINGS = {"utf8": "utf-8", "utf16le": "utf-16le"}
 
 
 def _codec(kind):
+    if not isinstance(kind, str):
+        raise ValueError("Unsupported value_type")
     if kind in _FORMATS:
         return struct.Struct("<" + _FORMATS[kind])
     if isinstance(kind, str) and re.fullmatch(r"bytes:[1-9][0-9]*", kind):
@@ -54,7 +58,10 @@ def _filter(mode, current, previous, value, low, high, tolerance):
     if mode == "range":
         return (low is None or current >= low) and (high is None or current <= high)
     if mode in ("changed", "unchanged"):
-        return equal(current, previous) == (mode == "unchanged")
+        same_nan = all(isinstance(v, float) and math.isnan(v) for v in (current, previous))
+        return (same_nan or equal(current, previous)) == (mode == "unchanged")
+    if any(isinstance(v, float) and math.isnan(v) for v in (current, previous)):
+        return False
     delta = tolerance if isinstance(current, float) else 0
     return current > previous + delta if mode == "increased" else current < previous - delta
 
@@ -97,11 +104,14 @@ class NativeProcessSlot:
     slot_type = "native"
 
     def __init__(self, slot_id, pid, *, backend=None, app_name="", inspect_only=True,
-                 guard=None, max_undo=128):
+                 guard=None, max_undo=128, pointer_size=8):
         if not isinstance(slot_id, str) or not slot_id.strip():
             raise ValueError("slot_id must be a non-empty string")
         if type(inspect_only) is not bool or type(max_undo) is not int or max_undo < 1:
             raise ValueError("inspect_only must be bool and max_undo a positive integer")
+        if type(pointer_size) is not int or pointer_size not in (4, 8):
+            raise ValueError("pointer_size must be 4 or 8 for the target process")
+        self.pointer_size = pointer_size
         self._slot_id, self._pid, self.app_name = slot_id, pid, app_name
         self._lock = threading.RLock()
         self._inspect_only, self._closed, self._rev = inspect_only, False, 1
@@ -110,6 +120,7 @@ class NativeProcessSlot:
         self._undo, self._redo = deque(maxlen=max_undo), []
         self._entries, self._freezer = {}, None
         self._candidates, self._scan_round, self._scan_type, self._truncated = [], 0, "i32", False
+        self._scan_size = 4
         if guard is not None:
             guard.check(self._backend, pid)
         self._handle = self._backend.open_process(pid, writable=False)
@@ -174,12 +185,12 @@ class NativeProcessSlot:
             raise ValueError("path must be a non-empty string")
         path = path.strip()
         effective = self._entries[path]["path"] if aliases and path in self._entries else path
-        match = re.fullmatch(r"(.+?)(?::(i32|u32|i64|u64|f32|f64|bytes:[0-9]+))?", effective)
+        match = re.fullmatch(r"(.+?)(?::([iu](?:8|16|32|64)|f32|f64|bytes:[0-9]+))?", effective)
         if match is None:
             raise ValueError("Invalid native memory path")
         body, kind = match[1], match[2] or "i32"
         codec = _codec(kind)
-        chain = re.fullmatch(r"\[([^\[\]]+)\]((?:\+0[xX][0-9a-fA-F]+)+)", body)
+        chain = re.fullmatch(r"\[([^\[\]]+)\](?:@(4|8))?((?:\+0[xX][0-9a-fA-F]+)+)", body)
         base = chain[1] if chain else body
         if re.fullmatch(r"0[xX][0-9a-fA-F]+", base):
             address = int(base, 16)
@@ -194,8 +205,9 @@ class NativeProcessSlot:
             address = modules[0].base_address + int(module[2], 16)
         if chain:
             # Each offset dereferences the previous address, then adds the offset.
-            for offset in chain[2].split("+")[1:]:
-                pointer = struct.unpack("<Q", self._read(address, 8))[0]
+            width = int(chain[2]) if chain[2] else self.pointer_size
+            for offset in chain[3].split("+")[1:]:
+                pointer = int.from_bytes(self._read(address, width), "little")
                 if pointer == 0:
                     raise MemoryAccessError("Null pointer in native memory path")
                 address = pointer + int(offset, 16)
@@ -417,12 +429,35 @@ class NativeProcessSlot:
         return value
 
     def scan_first(self, *, value=None, value_type="i32", mode="exact", min_value=None,
-                   max_value=None, pattern=None, alignment=None, max_results=5000, writable_only=True):
+                   max_value=None, pattern=None, alignment=None, max_results=5000, writable_only=True,
+                   ignore_case=False, max_scan_bytes=16 * 1024 * 1024):
         with self._lock:
             self._alive()
-            if mode not in ("exact", "range", "aob"):
+            if not isinstance(mode, str) or mode not in ("exact", "range", "aob", "text", "unknown"):
                 raise ValueError("Invalid initial scan mode")
+            if not isinstance(value_type, str):
+                raise ValueError("Unsupported value_type")
+            if (type(max_scan_bytes) is not int or not 1 <= max_scan_bytes <= 64 * 1024 * 1024
+                    or type(max_results) is not int or not 1 <= max_results <= 100000
+                    or type(ignore_case) is not bool):
+                raise ValueError("Invalid scan byte/candidate limit or ignore_case")
             tokens = []
+            text = value_type in _TEXT_ENCODINGS
+            if mode == "text" and not text:
+                raise ValueError("text requires utf8 or utf16le")
+            if text:
+                if mode not in ("exact", "text") or not isinstance(value, str) or not 1 <= len(value) <= 65536:
+                    raise ValueError("Text scans require a non-empty string")
+                if ignore_case and not value.isascii():
+                    raise ValueError("ignore_case supports ASCII text only")
+                try:
+                    encoded = value.encode(_TEXT_ENCODINGS[value_type])
+                except UnicodeEncodeError as exc:
+                    raise ValueError("Text must encode safely") from exc
+            elif ignore_case:
+                raise ValueError("ignore_case requires text")
+            if mode == "unknown" and value_type not in _FORMATS:
+                raise ValueError("unknown requires a numeric value_type")
             if mode == "aob":
                 if not isinstance(pattern, str) or not pattern.split():
                     raise ValueError("aob requires a non-empty pattern")
@@ -431,38 +466,65 @@ class NativeProcessSlot:
                         raise ValueError("Invalid AOB token")
                     tokens.append(None if token == "??" else int(token, 16))
                 value_type = f"bytes:{len(tokens)}"
-            codec = _codec(value_type)
-            step = (1 if mode == "aob" else codec.size) if alignment is None else alignment
-            if type(step) is not int or step < 1 or type(max_results) is not int or max_results < 1 or type(writable_only) is not bool:
-                raise ValueError("Invalid alignment, max_results, or writable_only")
-            value = self._scan_filter(value_type, mode, value, min_value, max_value)
-            candidates, total, incomplete = [], 0, False
+            codec = _codec(f"bytes:{len(encoded)}" if text else value_type)
+            if codec.size > 65536:
+                raise ValueError("Scan values must fit within 65536 bytes")
+            max_results = min(max_results, 8 * 1024 * 1024 // codec.size)
+            step = (1 if mode == "aob" or text else codec.size) if alignment is None else alignment
+            if type(step) is not int or step < 1 or type(writable_only) is not bool:
+                raise ValueError("Invalid alignment or writable_only")
+            if not text:
+                value = self._scan_filter(value_type, mode, value, min_value, max_value)
+            elif ignore_case:
+                encoded = encoded.lower()
+            candidates, total, incomplete, scanned, stop = [], 0, False, 0, False
             for region in self._backend.query_regions(self._handle):
                 if writable_only and not region.writable:
                     continue
                 tail = b""
                 for offset in range(0, region.size, self.SCAN_CHUNK_SIZE):
+                    size = min(self.SCAN_CHUNK_SIZE, region.size - offset, max_scan_bytes - scanned)
+                    if size <= 0:
+                        incomplete, stop = True, True
+                        break
                     position = region.base_address + offset
+                    scanned += size
                     try:
-                        block = self._read(position, min(self.SCAN_CHUNK_SIZE, region.size - offset))
+                        block = self._read(position, size)
                     except MemoryAccessError:
                         tail, incomplete = b"", True
                         continue
                     data, base = tail + block, position - len(tail)
                     for index in range((-base) % step, len(data) - codec.size + 1, step):
                         raw = data[index:index + codec.size]
-                        current = _decode(value_type, raw)
-                        keep = (all(v is None or raw[i] == v for i, v in enumerate(tokens)) if mode == "aob"
-                                else _filter(mode, current, None, value, min_value, max_value, 0))
+                        if text:
+                            keep = raw.lower() == encoded if ignore_case else raw == encoded
+                            current = raw.decode(_TEXT_ENCODINGS[value_type]) if keep else None
+                        else:
+                            current = _decode(value_type, raw)
+                            keep = (all(v is None or raw[i] == v for i, v in enumerate(tokens)) if mode == "aob"
+                                    else mode == "unknown" or _filter(mode, current, None, value, min_value, max_value, 0))
                         if keep:
                             total += 1
                             if len(candidates) < max_results:
                                 address = base + index
-                                candidates.append(dict(path=f"{address:#x}:{value_type}", address=address,
+                                path_type = f"bytes:{codec.size}" if text else value_type
+                                candidates.append(dict(path=f"{address:#x}:{path_type}", address=address,
                                                        value_type=value_type, value=current, previous=None))
+                                if text:
+                                    candidates[-1]["preview"] = current
+                            elif mode == "unknown":
+                                incomplete, stop = True, True
+                                break
                     tail = data[-(codec.size - 1):] if codec.size > 1 else b""
+                    if stop or size < min(self.SCAN_CHUNK_SIZE, region.size - offset):
+                        incomplete, stop = True, True
+                        break
+                if stop:
+                    break
             self._candidates, self._scan_round, self._truncated = candidates, 1, incomplete or total > max_results
             self._scan_type = value_type
+            self._scan_size = codec.size
             return self._scan_result(mode, total)
 
     def scan_next(self, mode="exact", *, value=None, min_value=None, max_value=None, tolerance=1e-5):
@@ -472,18 +534,27 @@ class NativeProcessSlot:
                 raise ValueError("Start a scan first and use a supported scan mode")
             if type(tolerance) not in (int, float) or not math.isfinite(tolerance) or tolerance < 0:
                 raise ValueError("tolerance must be finite and nonnegative")
-            if self._scan_type.startswith("bytes:") and mode in ("increased", "decreased"):
-                raise ValueError("Byte patterns have no numeric ordering")
-            value = self._scan_filter(self._scan_type, mode, value, min_value, max_value)
+            numeric = self._scan_type in _FORMATS
+            text = self._scan_type in _TEXT_ENCODINGS
+            if not numeric and mode in ("increased", "decreased", "range"):
+                raise ValueError("This value_type has no numeric ordering")
+            if text:
+                if mode == "exact" and (not isinstance(value, str) or not value):
+                    raise ValueError("exact requires non-empty text")
+            else:
+                value = self._scan_filter(self._scan_type, mode, value, min_value, max_value)
             candidates = []
             for candidate in self._candidates:
                 try:
-                    current = _decode(self._scan_type, self._read(candidate["address"], _codec(self._scan_type).size))
-                except MemoryAccessError:
+                    raw = self._read(candidate["address"], self._scan_size)
+                    current = raw.decode(_TEXT_ENCODINGS[self._scan_type]) if text else _decode(self._scan_type, raw)
+                except (MemoryAccessError, UnicodeDecodeError):
                     continue  # A previously readable allocation may have disappeared.
                 previous = candidate["value"]
                 if _filter(mode, current, previous, value, min_value, max_value, tolerance):
                     candidates.append({**candidate, "value": current, "previous": previous})
+                    if text:
+                        candidates[-1]["preview"] = current
             self._candidates = candidates
             self._scan_round += 1
             return self._scan_result(mode)
@@ -494,6 +565,10 @@ class NativeProcessSlot:
             self._candidates, self._scan_round, self._truncated = [], 0, False
             self._scan_type = "i32"
             return self._scan_result("reset")
+
+    def scan_pointer_chains(self, target_address, **kwargs):
+        from jizaihou.state.native_pointer_scan import scan_pointer_chains
+        return scan_pointer_chains(self, target_address, **kwargs)
 
     def close(self):
         with self._lock:

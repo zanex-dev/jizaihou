@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -199,6 +199,7 @@ class RebindReport:
     min_confidence: float = 0.65
     unmatched_target_addresses: tuple[str, ...] = ()
     unmatched_target_commands: tuple[str, ...] = ()
+    unresolved_reasons: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -210,6 +211,7 @@ class RebindReport:
             "min_confidence": self.min_confidence,
             "unmatched_target_addresses": list(self.unmatched_target_addresses),
             "unmatched_target_commands": list(self.unmatched_target_commands),
+            "unresolved_reasons": dict(self.unresolved_reasons),
         }
 
 
@@ -223,9 +225,10 @@ class JctBundle:
     notes: str = ""
     exported_at: str = ""
     checksum: str = ""
+    address_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "format_version": self.format_version,
             "meta": {
                 "app_name": self.table.app_name,
@@ -246,6 +249,12 @@ class JctBundle:
             },
             "checksum": self.checksum,
         }
+        if self.address_metadata:
+            for entry in payload["table"]["addresses"]:
+                if entry["address"] in self.address_metadata:
+                    entry["metadata"] = dict(self.address_metadata[entry["address"]])
+            payload["checksum"] = _compute_checksum({k: v for k, v in payload.items() if k != "checksum"})
+        return payload
 
 
 def _build_table_fingerprints(
@@ -438,6 +447,16 @@ def load_jct_bundle(
     if not isinstance(table_data, Mapping):
         raise ValueError("JCT bundle is missing 'table' payload")
     table = JizaiTrainerTable.from_dict(table_data)
+    address_metadata = {}
+    for entry in table_data.get("addresses", ()):
+        metadata = entry.get("metadata", {})
+        if not isinstance(metadata, Mapping):
+            raise ValueError("Address metadata must be an object")
+        signature = {key: entry.get(key, metadata.get(key))
+                     for key in ("signature", "aob", "sig_offset", "module")
+                     if key in entry or key in metadata}
+        if signature:
+            address_metadata[entry["address"]] = signature
 
     fp_section = data.get("fingerprints")
     if isinstance(fp_section, Mapping):
@@ -464,6 +483,7 @@ def load_jct_bundle(
         notes=str(meta.get("notes", "")),
         exported_at=str(meta.get("exported_at", "")),
         checksum=str(checksum),
+        address_metadata=address_metadata,
     )
 
 
@@ -842,19 +862,61 @@ def rebind_bundle_to_slot(
         raise TypeError("bundle must be a JctBundle instance")
 
     if getattr(slot, "slot_type", "") == "native":
+        import ntpath
+        from jizaihou.backends.win32_memory import MemoryAccessError
+
+        if type(min_confidence) not in (int, float) or not 0 <= min_confidence <= 1:
+            raise ValueError("min_confidence must be a number between 0 and 1")
         rebound_addresses: list[StateAddressEntry] = []
         matches: list[RebindMatch] = []
         unresolved: list[str] = []
-        exact_count = 0
+        exact_count = fuzzy_count = 0
+        reasons = {}
         for entry in bundle.table.addresses:
             probe_path = _build_native_probe_path(entry)
+            strategy, confidence, reason = "exact", 1.0, "native memory path resolved via read-only inspect"
             try:
                 res = slot.inspect(probe_path)
                 resolved = str(res.get("path") or probe_path)
-            except Exception:
-                unresolved.append(entry.address)
-                continue
-            exact_count += 1
+            except (MemoryAccessError, TypeError, ValueError) as exc:
+                metadata = bundle.address_metadata.get(entry.address, {})
+                pattern = metadata.get("signature") or metadata.get("aob")
+                try:
+                    if not pattern:
+                        raise ValueError(f"native path unavailable: {exc}") from exc
+                    offset = metadata.get("sig_offset", 0)
+                    if type(offset) is not int:
+                        raise ValueError("sig_offset must be an integer")
+                    result = slot.scan_first(mode="aob", pattern=pattern, writable_only=False, max_results=2)
+                    candidates = result["candidates"]
+                    if result["truncated"]:
+                        raise ValueError("signature search incomplete or ambiguous")
+                    if len(candidates) != 1 or result["total_matches"] != 1:
+                        raise ValueError("signature ambiguous" if candidates else "signature has no match")
+                    address = candidates[0]["address"]
+                    module = metadata.get("module")
+                    if module is not None:
+                        if not isinstance(module, str) or not module.strip():
+                            raise ValueError("signature module must be a non-empty name")
+                        modules = [m for m in slot._backend.list_modules(slot.pid)
+                                   if ntpath.basename(m.name).casefold() == ntpath.basename(module).casefold()]
+                        if len(modules) != 1 or not modules[0].base_address <= address < modules[0].base_address + modules[0].size:
+                            raise ValueError("signature module mismatch or ambiguous")
+                    probe_path = f"{address + offset:#x}:{entry.value_type or 'i32'}"
+                    res = slot.inspect(probe_path)
+                    if (res.get("address") != address + offset
+                            or res.get("value_type") != (entry.value_type or "i32")):
+                        raise ValueError("signature typed address was shadowed by a table alias")
+                    resolved = str(res.get("path") or probe_path)
+                    strategy, confidence, reason = "signature", 0.9, "unique AOB signature with readable typed offset"
+                    if confidence < min_confidence:
+                        raise ValueError("signature confidence below min_confidence")
+                except (MemoryAccessError, TypeError, ValueError) as failure:
+                    unresolved.append(entry.address)
+                    reasons[entry.address] = str(failure)
+                    continue
+            exact_count += strategy == "exact"
+            fuzzy_count += strategy == "signature"
             rebound_addresses.append(
                 StateAddressEntry(
                     address=entry.address,
@@ -868,7 +930,7 @@ def rebind_bundle_to_slot(
                     on_mutated=entry.on_mutated,
                     slot_type=entry.slot_type or "native",
                     value_type=entry.value_type or str(res.get("value_type", "")),
-                    pointer_chain=entry.pointer_chain,
+                    pointer_chain=entry.pointer_chain if strategy == "exact" else (),
                 )
             )
             matches.append(
@@ -876,9 +938,9 @@ def rebind_bundle_to_slot(
                     entry_type="address",
                     source_key=entry.address,
                     target_key=resolved,
-                    confidence=1.0,
-                    strategy="exact",
-                    reason="native memory path resolved via read-only inspect",
+                    confidence=confidence,
+                    strategy=strategy,
+                    reason=reason,
                 )
             )
         rebound_table = JizaiTrainerTable(
@@ -893,9 +955,10 @@ def rebind_bundle_to_slot(
             matches=tuple(matches),
             unresolved=tuple(unresolved),
             exact_count=exact_count,
-            fuzzy_count=0,
+            fuzzy_count=fuzzy_count,
             unresolved_count=len(unresolved),
             min_confidence=min_confidence,
+            unresolved_reasons=reasons,
         )
         return rebound_table, report
 

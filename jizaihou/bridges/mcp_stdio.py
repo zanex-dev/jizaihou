@@ -534,10 +534,11 @@ def build_jizai_tool_specs(
             "scan_first": "state_scan_first",
             "scan_next": "state_scan_next",
             "scan_reset": "state_scan_reset",
+            "pointer_scan": "state_scan_first",
         }
         if action not in op_map:
             raise ValueError(
-                f"Unsupported action {action!r}; expected one of 'heap_find', 'scan_first', 'scan_next', 'scan_reset', 'promote'"
+                f"Unsupported radar action {action!r}"
             )
         params: dict[str, Any] = {}
         for key in (
@@ -560,12 +561,28 @@ def build_jizai_tool_specs(
             "pattern",
             "alignment",
             "writable_only",
+            "ignore_case",
+            "max_scan_bytes",
+            "target_address",
+            "max_offset",
+            "max_chains",
+            "pointer_size",
+            "max_region_bytes",
+            "max_iterations",
             "tolerance",
             "max_depth",
             "max_candidates",
         ):
             if key in args and args[key] is not None:
                 params[key] = args[key]
+        slot = engine.state_slots.get(target)
+        native_scan = getattr(slot, "slot_type", "") == "native" and action in (
+            "scan_first", "scan_next", "scan_reset", "pointer_scan")
+        if native_scan:
+            params.update(native=True, action=action)
+        elif (action == "pointer_scan" or "ignore_case" in params or "max_scan_bytes" in params
+              or params.get("mode") in ("unknown", "text") or params.get("value_type") in ("utf8", "utf16le")):
+            raise ValueError("Advanced memory scans require a mounted native slot")
         intent = ActionIntent(
             intent_id=f"mcp-rad-{uuid.uuid4().hex[:8]}",
             domain="reality",
@@ -573,6 +590,38 @@ def build_jizai_tool_specs(
             target=target,
             params=params,
         )
+        if native_scan:
+            from jizaihou.core.contracts import ActionReceipt, ChannelTier
+
+            verdict = engine.policy_gate.evaluate(intent)
+            if not verdict.allowed:
+                raise PermissionError(verdict.reason)
+            engine.kernel.hooks.emit("before_act", {"intent": intent.to_dict()})
+            if action == "pointer_scan":
+                keys = ("target_address", "max_depth", "max_offset", "max_chains", "pointer_size",
+                        "max_region_bytes", "max_scan_bytes", "max_iterations")
+                result = slot.scan_pointer_chains(**{k: params[k] for k in keys if k in params})
+            else:
+                keys = (("value", "value_type", "mode", "min_value", "max_value", "pattern", "alignment",
+                         "max_results", "writable_only", "ignore_case", "max_scan_bytes") if action == "scan_first"
+                        else ("mode", "value", "min_value", "max_value", "tolerance") if action == "scan_next" else ())
+                scan_args = {k: params[k] for k in keys if k in params}
+                if action != "scan_reset":
+                    if isinstance(params.get("range"), (list, tuple)) and len(params["range"]) == 2:
+                        for key, bound in zip(("min_value", "max_value"), params["range"]):
+                            scan_args.setdefault(key, bound)
+                    if "mode" not in scan_args and any(k in scan_args for k in ("min_value", "max_value")):
+                        scan_args["mode"] = "range"
+                    if action == "scan_first" and "max_results" not in scan_args and "max_candidates" in params:
+                        scan_args["max_results"] = params["max_candidates"]
+                result = getattr(slot, action)(**scan_args)
+            receipt = ActionReceipt(intent_id=intent.intent_id, ok=True, output=result,
+                                    channel_used=ChannelTier.TIER_0_PROGRAMMATIC)
+            engine.audit_ledger.append("action_executed", {"intent_id": intent.intent_id, "operation": intent.operation,
+                                                         "target": target, "action": action, "ok": True})
+            engine.kernel.storage.record_receipt(intent, receipt)
+            engine.kernel.hooks.emit("after_act", {"receipt": receipt.to_dict()})
+            return receipt.to_dict()
         return engine.execute(intent).to_dict()
 
     def _state_watch_diff(args: Mapping[str, Any]) -> Any:
@@ -1046,7 +1095,7 @@ def build_jizai_tool_specs(
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["heap_find", "scan_first", "scan_next", "scan_reset", "promote"],
+                        "enum": ["heap_find", "scan_first", "scan_next", "scan_reset", "pointer_scan", "promote"],
                     },
                     "target": {"type": "string"},
                     "endpoint": {"type": "string"},
@@ -1068,6 +1117,14 @@ def build_jizai_tool_specs(
                     "pattern": {"type": "string"},
                     "alignment": {"type": "integer"},
                     "writable_only": {"type": "boolean"},
+                    "ignore_case": {"type": "boolean", "description": "ASCII text matching only"},
+                    "max_scan_bytes": {"type": "integer"},
+                    "target_address": {"type": "integer"},
+                    "max_offset": {"type": "integer"},
+                    "max_chains": {"type": "integer"},
+                    "pointer_size": {"type": "integer", "enum": [4, 8]},
+                    "max_region_bytes": {"type": "integer"},
+                    "max_iterations": {"type": "integer"},
                     "tolerance": {"type": "number"},
                     "max_depth": {"type": "integer"},
                     "max_candidates": {"type": "integer"},
