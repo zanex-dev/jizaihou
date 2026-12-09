@@ -166,6 +166,14 @@ def register_trainer_write_plugin(workbench):
             target = query.get("target", [None])[0]
             ids = [resolve(target)[0]] if target is not None else list(slots())
             return dict(rules=[dict(rule, target=sid) for sid in ids for rule in rules(sid)])
+        if action == "history":
+            sid, slot = resolve(query.get("target", [None])[0])
+            if getattr(slot, "slot_type", "") != "native":
+                return dict(supported=False, undo=[], redo=[])
+            with slot._lock:
+                return dict(supported=True, rev=slot.rev,
+                            **{name: [dict(path=item[0], source=item[3]) for item in list(stack)[-128:]]
+                               for name, stack in (("undo", slot._undo), ("redo", slot._redo))})
         sid, slot = resolve(body.get("target"))
         if action == "arm":
             token = secrets.token_hex(16)
@@ -234,7 +242,7 @@ def register_trainer_write_plugin(workbench):
                "mutate": {"target", "path", "value", "value_type", "expected_rev", "dry_run"},
                "undo": {"target"}, "redo": {"target"}, "commit": {"target"},
                "freeze": {"target", "path", "value", "interval_ms"}, "unfreeze": {"target", "rule_id"},
-               "panic": set(), "rules": set(), "jct/files": set(),
+               "panic": set(), "rules": set(), "history": set(), "jct/files": set(),
                "jct/export": {"app_name", "filename"}, "jct/import": {"filename", "app_name"}}
 
     def handle(request):
@@ -265,6 +273,8 @@ def register_trainer_write_plugin(workbench):
     # A capability record has no second frontend module or duplicate Memory panel.
     workbench._register(dict(id="trainer_write", title="Trainer writes", kind="capability"), "trainer_write")
     for action in allowed:
-        workbench.register_api_route("GET" if action in ("rules", "jct/files") else "POST",
+        workbench.register_api_route("GET" if action in ("rules", "history", "jct/files") else "POST",
                                     "/api/trainer/write/" + action, handle, plugin_name="trainer_write")
     workbench.register_stop_hook(stop, plugin_name="trainer_write")
+    workbench._trainer_write_lock = lock
+    workbench._trainer_write_authorize = authorize
