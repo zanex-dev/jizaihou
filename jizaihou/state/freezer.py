@@ -143,7 +143,6 @@ class StateFreezerEngine:
 
     def _mutate(self, rule: Any, rule_type: str, **kwargs: Any) -> Any:
         ok, error = False, None
-        result = None
         try:
             result = self._slot.mutate(**kwargs)
             ok = not isinstance(result, Mapping) or bool(result.get("ok", True))
@@ -160,10 +159,13 @@ class StateFreezerEngine:
                     cb("state_freezer_mutate", {
                         "slot_id": getattr(self._slot, "slot_id", ""),
                         "rule_id": rule.rule_id, "rule_type": rule_type,
-                        "rule_instance_id": rule._instance_id if rule_type == "freeze" else None,
-                        "rev": result.get("rev") if isinstance(result, Mapping) else None,
                         "path": kwargs.get("path", ""), "ok": ok, "error": error,
                     })
+                    if ok and rule_type == "freeze" and isinstance(result, Mapping):
+                        cb("state_freezer_revision", {
+                            "slot_id": getattr(self._slot, "slot_id", ""), "rev": result.get("rev"),
+                            "rule_instance_id": rule._instance_id,
+                        })
                 except Exception:
                     pass  # 审计接收端故障不得终止守护线程。
 
