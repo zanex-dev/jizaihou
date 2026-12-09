@@ -138,6 +138,19 @@ def _asset_url(value, suffix):
     return value
 
 
+def _local_endpoint(value, *, websocket=False):
+    if (not isinstance(value, str) or not value or len(value) > 2048 or "?" in value or "#" in value
+            or any(c.isspace() or ord(c) < 32 for c in value)):
+        return False
+    try:
+        parsed = urlsplit(value if "://" in value else "//" + value)
+        return (parsed.scheme in ({"ws", "wss"} if websocket else {"", "tcp", "jrp"})
+                and _local_url(parsed.netloc) and parsed.port is not None
+                and (websocket or not parsed.path) and not parsed.query and not parsed.fragment)
+    except ValueError:
+        return False
+
+
 def _redact(value):
     if isinstance(value, dict):
         return {k: _redact(v) for k, v in value.items()
@@ -181,6 +194,12 @@ class JizaiWebWorkbench:
                         ("GET", "/api/targets"): (None, lambda request: self.targets()),
                         ("GET", "/api/events"): (None, None),
                         ("GET", "/api/mystes/pulse"): (None, lambda request: self._pulse())}
+        if not self._attached_daemon or self.plugins_disabled:
+            if self._attached_daemon:
+                engine.open_web_client()
+            for action in ("register", "close"):
+                self.register_api_route("POST", "/api/targets/" + action,
+                                        engine.web_request if self._attached_daemon else self._manage_target)
         self.suite_home = suite_home or os.environ.get("JIZAIHOU_SUITE_HOME") or os.environ.get("SHINOBU_SUITE_HOME")
         self.register_ui_plugin("overview", title="总览", module_url="/plugins/overview.js", order=0,
                                 icon="◈", popouts=[{"id": "live-pulse", "title": "实时诊断"}])
@@ -355,6 +374,45 @@ class JizaiWebWorkbench:
         fields = {"target_id", "app_name", "kind", "slot_id", "pid", "hwnd", "signal_session_id"}
         return {"slots": slots, "targets": [{k: v for k, v in t.items() if k in fields}
                                              for t in self.engine.list_targets()], "windows": self.engine.list_windows()}
+
+    def _manage_target(self, request):
+        body = read_json_body(request)
+        closing = urlsplit(request.path).path.endswith("/close")
+        allowed = {"target_id", "confirm"} if closing else {
+            "target_id", "kind", "app_name", "slot_id", "pid", "hwnd", "endpoint", "ws_url", "signal_session_id", "metadata"}
+        if body.keys() - allowed:
+            raise HttpJsonError(400, "unknown_field")
+        for key, value in body.items():
+            if key in {"confirm", "metadata"}: continue
+            if key in {"pid", "hwnd"}:
+                valid = value is None or type(value) is int and value > 0
+            else:
+                valid = (value is None and key not in {"target_id", "kind", "app_name"}
+                         or isinstance(value, str) and len(value) <= 2048
+                         and (bool(value.strip()) or key == "app_name") and not any(ord(c) < 32 for c in value))
+            if not valid:
+                raise HttpJsonError(400, "invalid_target_field")
+        if "metadata" in body and not isinstance(body["metadata"], dict):
+            raise HttpJsonError(400, "invalid_metadata")
+        for key in ("endpoint", "ws_url"):
+            if body.get(key) is not None and not _local_endpoint(body[key], websocket=key == "ws_url"):
+                raise HttpJsonError(400, "invalid_loopback_endpoint")
+        if closing:
+            target_id = body.get("target_id")
+            if not target_id or not (body.get("confirm") is True or body.get("confirm") == target_id):
+                raise HttpJsonError(400, "confirmation_required")
+            if self.engine.get_target(target_id) is None:
+                raise HttpJsonError(404, "target_not_found")
+            result = _redact(self.engine.close_target(target_id))
+        else:
+            target = self.engine.register_target(**body).to_dict()
+            result = {"target": {k: v for k, v in target.items() if k not in {"metadata", "endpoint", "ws_url"}}}
+            target_id = target["target_id"]
+        ledger = getattr(self.engine, "audit_ledger", None)
+        if ledger is not None:
+            ledger.append("target_closed" if closing else "target_registered", {"target_id": target_id})
+        self.publish_event("targets", {"target_id": target_id, "kind": "closed" if closing else "registered"})
+        return result
 
     def snapshot(self):
         status = _redact(self.engine.status())

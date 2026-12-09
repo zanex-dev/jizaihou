@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import shutil
+import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
@@ -116,3 +118,128 @@ class RunsTests(unittest.TestCase):
         self.assertIn("var(--", css)
         for word in ("read_only", "expected_revision", "runs/respond", "runs/detail", "runs/start-demo", "needs_user", "AbortController"):
             self.assertIn(word, js)
+
+    def test_profile_sandbox_confirmation_validation_and_ownership(self):
+        profile = self.home / "profile.json"
+        profile.write_text(json.dumps(dict(name="fixture", impl_argv=["approved-cli"], review_argv=["approved-review"])), encoding="utf-8")
+        self.runner.start_profile.side_effect = lambda cwd, profile, **kw: self.bridge.update(self.create(kw["run_id"])["run_id"], state="running")["run_id"]
+        body = dict(cwd=".", profile_file="profile.json", frozen_root="reviews", run_id="profile", confirm="start_profile")
+        self.assertEqual(self.call("start-profile", body, reader=True), (403, {"error": "readonly_token"}))
+        for fields in ({"confirm": True}, {"cwd": ".."}, {"profile_file": "../profile.json"},
+                       {"frozen_root": "../reviews"}, {"run_id": True}, {"argv": ["shell"]}, {"frozen_root": "reviews:stream"}):
+            self.assertEqual(self.call("start-profile", body | fields)[0], 400, fields)
+        with patch.object(Path, "is_junction", lambda p: p == self.home / "reviews"):
+            self.assertEqual(self.call("start-profile", body)[0], 400)
+        profile.write_text('{"name":"invalid","impl_argv":"shell","review_argv":[]}', encoding="utf-8")
+        self.assertEqual(self.call("start-profile", body)[0], 400)
+        self.runner.start_profile.assert_not_called()
+        profile.write_text(json.dumps(dict(name="fixture", impl_argv=["approved-cli"], review_argv=["approved-review"])), encoding="utf-8")
+        self.assertEqual(self.call("start-profile", body), (201, dict(run_id="profile", state="running")))
+        args, kwargs = self.runner.start_profile.call_args
+        self.assertEqual(args[0], self.home.resolve()); self.assertEqual(args[1].impl_argv, ("approved-cli",))
+        self.assertEqual(kwargs, dict(run_id="profile", frozen_root=self.home / "reviews"))
+        self.assertEqual(self.call("start-profile", body)[0], 409)
+        self.assertEqual(self.call("cancel", dict(run_id="profile"))[0], 200)
+
+    def test_watch_validation_and_no_secret_in_errors(self):
+        body = dict(endpoint="127.0.0.1:9000", run_id="fixture", auth_token="remote-secret", after_epoch="epoch", after_seq=0, max_events=2)
+        with patch("jizaihou.bridges.web_ui_runs.JrpLoopbackClient") as client:
+            for fields in ({"endpoint": "evil.invalid:9"}, {"endpoint": "tcp://127.0.0.1:9/?auth_token=x"},
+                           {"after_seq": True}, {"after_seq": -1}, {"after_epoch": []}, {"max_events": 201},
+                           {"max_events": True}, {"run_id": "../x"}, {"auth_token": []}, {"extra": True}):
+                self.assertEqual(self.call("watch", body | fields, reader=True)[0], 400, fields)
+            client.assert_not_called()
+            client.return_value.run_snapshot.side_effect = OSError("remote-secret")
+            code, result = self.call("watch", body, reader=True)
+            self.assertEqual(code, 503); self.assertNotIn("remote-secret", json.dumps(result))
+        self.assertNotIn("remote-secret", json.dumps(self.engine.kernel.storage.list_audit_events()))
+
+    def test_watch_incremental_cursor_bounds_redaction_idle_and_resource_cleanup(self):
+        body = dict(endpoint="tcp://[::1]:9000", run_id="fixture", auth_token="remote-secret", after_epoch="epoch", after_seq=1, max_events=1)
+        event = dict(kind="state_changed", run_id="fixture", cursor=dict(epoch="epoch", seq=2),
+                     log_tail="remote-secret", auth_token="remote-secret", result={"echo": "remote-secret"})
+        wire = [dict(id=1, result={}), dict(method="jrp.event", params=event)]
+        with patch("jizaihou.bridges.web_ui_runs.JrpLoopbackClient") as client, patch("jizaihou.bridges.web_ui_runs.create_connection") as connect:
+            client.return_value.run_snapshot.return_value = dict(cursor=dict(epoch="epoch", seq=3))
+            sock = connect.return_value.__enter__.return_value
+            stream = sock.makefile.return_value.__enter__.return_value
+            stream.readline.side_effect = [(json.dumps(frame) + "\n").encode() for frame in wire]
+            code, result = self.call("watch", body, reader=True)
+            self.assertEqual(code, 200); self.assertEqual((result["epoch"], result["seq"]), ("epoch", 2))
+            self.assertEqual(len(result["events"]), 1); self.assertNotIn("remote-secret", json.dumps(result))
+            self.assertEqual(json.loads(sock.sendall.call_args.args[0])["auth_token"], "remote-secret")
+            connect.return_value.__exit__.assert_called_once(); sock.makefile.return_value.__exit__.assert_called_once()
+            connect.reset_mock(); stream.readline.side_effect = TimeoutError()
+            self.assertEqual(self.call("watch", body, reader=True)[1], dict(events=[], epoch="epoch", seq=1))
+            client.return_value.run_snapshot.return_value = dict(cursor=dict(epoch="epoch", seq=1))
+            connect.reset_mock()
+            self.assertEqual(self.call("watch", body, reader=True)[1]["events"], []); connect.assert_not_called()
+            code, result = self.call("watch", {k: v for k, v in body.items() if k not in ("after_epoch", "after_seq")}, reader=True)
+            self.assertEqual(code, 200); self.assertEqual(result["events"][0]["kind"], "snapshot"); connect.assert_not_called()
+        self.assertEqual(self.call("watch?auth_token=forbidden", body, reader=True)[0], 400)
+
+    def test_watch_resync_and_malformed_remote_frames(self):
+        body = dict(endpoint="localhost:9000", run_id="fixture", after_epoch="old", after_seq=1)
+        with patch("jizaihou.bridges.web_ui_runs.JrpLoopbackClient") as client, patch("jizaihou.bridges.web_ui_runs.create_connection") as connect:
+            client.return_value.run_snapshot.return_value = dict(cursor=dict(epoch="new", seq=7))
+            stream = connect.return_value.__enter__.return_value.makefile.return_value.__enter__.return_value
+            event = dict(run_id="fixture", kind="resync_required", cursor=dict(epoch="new", seq=7))
+            stream.readline.return_value = json.dumps(dict(method="jrp.event", params=event)).encode()
+            code, result = self.call("watch", body, reader=True)
+            self.assertEqual(code, 200); self.assertEqual(result["epoch"], "new"); self.assertEqual(result["seq"], 7)
+            self.assertIn("snapshot", result["events"][0]); self.assertEqual(client.return_value.run_snapshot.call_count, 2)
+            for frame in ([], dict(method="jrp.event", params=[]), dict(method="jrp.event", params=event | dict(run_id="other")), dict(error={"message": "private"})):
+                stream.readline.return_value = json.dumps(frame).encode()
+                self.assertEqual(self.call("watch", body, reader=True), (502, {"error": "invalid_remote_run"}))
+            for cursor in (dict(epoch="old", seq=True), dict(epoch="old", seq=1), dict(epoch="wrong", seq=2)):
+                stream.readline.return_value = json.dumps(dict(method="jrp.event", params=event | dict(kind="state_changed", cursor=cursor))).encode()
+                self.assertEqual(self.call("watch", body, reader=True)[0], 502)
+
+    @unittest.skipUnless(shutil.which("node"), "Node unavailable")
+    def test_frontend_profile_watch_polling_and_unmount_with_mock_dom(self):
+        source = Path(__file__).parents[1] / "jizaihou/bridges/ui_assets/plugins/runs.js"
+        script = r'''
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import vm from 'node:vm';
+class E {
+  constructor(tag){this.tagName=tag;this.children=[];this.value='';this.textContent='';this.classList={add(){},remove(){}};}
+  append(...v){this.children.push(...v);}
+  replaceChildren(...v){this.children=v;}
+  setAttribute(k,v){this[k]=v;}
+}
+globalThis.document={createElement:tag=>new E(tag),getElementById:()=>true,head:new E('head')};
+const timers=new Map();let timerId=0;
+globalThis.setTimeout=fn=>{timers.set(++timerId,fn);return timerId;};globalThis.clearTimeout=id=>timers.delete(id);
+vm.runInThisContext((await readFile(process.argv[2],'utf8')).replace('export function activate','function activate')+';globalThis.activate=activate;');
+const find=(el,p)=>p(el)?el:el.children.map(c=>find(c,p)).find(Boolean);
+const input=(host,title)=>find(host,e=>e.tagName==='label'&&e.textContent===title)?.children[0];
+const button=(host,title)=>find(host,e=>e.tagName==='button'&&e.textContent===title);
+const flush=async()=>{for(let i=0;i<20;i++)await Promise.resolve();};
+for(const admin of [false,true]){
+ const calls=[];let panel;
+ const ctx={manifest:{auth_role:admin?'admin':'read_only',read_only:!admin},registerPanel:(id,spec)=>panel=spec,
+  kit:{badge:()=>new E('span'),tree:()=>new E('pre'),table:()=>new E('table')},
+  api:async(path,options)=>{calls.push({path,options});
+   if(path.includes('start-profile'))return {run_id:'profile'};
+   if(path.includes('/detail'))return {run:{run_id:'profile',state:'running',result:{},last_response:{}},handoffs:[]};
+   if(path.includes('/watch'))return {events:[{kind:'state_changed'}],epoch:'epoch',seq:2};
+   return {runs:[]};}};
+ globalThis.activate(ctx);const host=new E('main'),cleanup=panel.mount(ctx,host);await flush();
+ assert.equal(Boolean(button(host,'确认并启动 Profile')),admin);
+ if(admin){input(host,'工作区内 profile_file').value='profile.json';input(host,'手输 start_profile 布防确认').value='start_profile';
+  button(host,'确认并启动 Profile').onclick();await flush();
+  const body=JSON.parse(calls.find(c=>c.path.endsWith('start-profile')).options.body);assert.equal(body.confirm,'start_profile');assert.equal(body.profile_file,'profile.json');}
+ const auth=input(host,'auth_token');assert.equal(auth.type,'password');auth.value='secret';input(host,'远程 run_id').value='fixture';
+ button(host,'手动拉取').onclick();await flush();
+ const call=calls.find(c=>c.path.endsWith('/watch'));assert.equal(call.options.method,'POST');assert(!call.path.includes('secret'));
+ assert.equal(JSON.parse(call.options.body).auth_token,'secret');assert.equal(input(host,'after_seq').value,'2');
+ button(host,'开始轮询').onclick();await flush();assert.equal(timers.size,1);
+ button(host,'手动拉取').onclick();await flush();assert.equal(timers.size,1);
+ const pending=[...timers.values()][0];cleanup();assert.equal(timers.size,0);assert.equal(auth.value,'');assert(call.options.signal.aborted);
+ const count=calls.length;await pending();await flush();assert.equal(calls.length,count);
+}
+'''
+        result = subprocess.run([shutil.which("node"), "--input-type=module", "-", str(source)], input=script,
+                                text=True, encoding="utf-8", capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)

@@ -12,12 +12,72 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
+from email.message import Message
 
 from jizaihou.bridges import JizaiWebWorkbench
 from jizaihou.cli import build_parser, main
 from jizaihou.engine import JizaiEngine
+
+
+class TargetLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True); self.addCleanup(temp.cleanup)
+        self.engine = JizaiEngine(home=temp.name, load_plugins=False, drivers=[]); self.addCleanup(self.engine.close)
+        with patch("jizaihou.bridges.web_ui._BUILTIN_UI_PLUGINS", ()):
+            self.ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")
+        self.addCleanup(self.ui.stop)
+
+    def call(self, action, body=None, reader=False):
+        from jizaihou.bridges.web_ui import _Handler
+        request = _Handler.__new__(_Handler)
+        request.command = "POST" if body is not None else "GET"
+        request.path = "/api/targets" + ("/" + action if action else "")
+        request.headers = Message(); request.headers["Host"] = "localhost"
+        request.headers["Authorization"] = "Bearer " + ("reader" if reader else "admin")
+        raw = json.dumps(body).encode() if body is not None else b""
+        request.headers["Content-Length"] = str(len(raw))
+        request.rfile = io.BytesIO(raw); request.connection = Mock(); request.server = SimpleNamespace(workbench=self.ui)
+        request._send = Mock(); request._dispatch()
+        return request._send.call_args.args[:2]
+
+    def test_target_admin_gate_registration_close_and_audit(self):
+        for action in ("register", "close"):
+            self.assertEqual(self.call(action, {}, reader=True), (403, {"error": "readonly_token"}))
+        self.assertEqual(self.call("", reader=True)[0], 200)
+        body = dict(target_id="fixture", kind="python", app_name="Demo", pid=123, endpoint="[::1]:9000", metadata={"auth_token": "private"})
+        code, result = self.call("register", body)
+        self.assertEqual(code, 200); self.assertEqual(result["target"]["target_id"], "fixture")
+        self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(self.call("close", dict(target_id="fixture"))[0], 400)
+        self.assertEqual(self.call("close", dict(target_id="missing", confirm=True))[0], 404)
+        self.assertEqual(self.call("close", dict(target_id="fixture", confirm="fixture")), (200, dict(target_id="fixture", ok=True)))
+        self.assertIsNone(self.engine.get_target("fixture")); self.assertEqual(self.call("", reader=True)[1]["targets"], [])
+        events = self.engine.kernel.storage.list_audit_events()
+        self.assertEqual(len(events), 2); self.assertNotIn("private", json.dumps(events))
+
+    def test_target_types_urls_and_unknown_fields_rejected_before_registration(self):
+        with patch.object(self.engine, "register_target") as register:
+            for body in ({"pid": True}, {"pid": 0}, {"hwnd": -1}, {"kind": []}, {"metadata": []}, {"extra": 1},
+                         {"target_id": " "}, {"endpoint": "tcp://localhost:9/path"}, {"endpoint": "localhost:bad"},
+                         {"endpoint": "127.0.0.1.evil.invalid:9"}, {"endpoint": "tcp://user@localhost:9"},
+                         {"endpoint": "127.0.0.1:9?"}, {"endpoint": "127.0.0.1:9#"},
+                         {"ws_url": "ws://evil.invalid:9/"}, {"ws_url": "ws://localhost:9/?auth_token=secret"},
+                         {"ws_url": "ws://localhost:9/\n"}):
+                self.assertEqual(self.call("register", body)[0], 400, body)
+            register.assert_not_called()
+
+    def test_disabled_plugins_attached_daemon_forwards_core_target_routes(self):
+        remote = SimpleNamespace(engine_mode="attached_daemon", open_web_client=Mock(), close_web_client=Mock(),
+                                 web_request=Mock(return_value={"target": {"target_id": "remote"}}))
+        with patch.dict(os.environ, {"JIZAIHOU_DISABLE_PLUGINS": "1"}):
+            self.ui = JizaiWebWorkbench(remote, token="admin", read_only_token="reader")
+        self.addCleanup(self.ui.stop)
+        self.assertEqual(self.call("register", dict(target_id="remote"), reader=True)[0], 403)
+        remote.web_request.assert_not_called()
+        self.assertEqual(self.call("register", dict(target_id="remote")), (200, {"target": {"target_id": "remote"}}))
+        remote.open_web_client.assert_called_once(); remote.web_request.assert_called_once()
 
 
 class WebUiTests(unittest.TestCase):
