@@ -56,7 +56,12 @@ def register_trainer_write_plugin(workbench):
                 and not params.get("dry_run") and receipt.output.get("diff") is not None):
             local_revisions.append((sid, slot, receipt.output["rev"]))
         if operation == "state_freeze":
-            local_freeze_rules.append((sid, slot, receipt.output["rule"]["instance_id"]))
+            freezer = vars(slot).get("_freezer")
+            if freezer is not None:
+                with freezer._lock:
+                    rule = freezer._freezes.get(receipt.output["rule"]["rule_id"])
+                    if rule is not None and rule._instance_id == receipt.output["rule"]["instance_id"]:
+                        local_freeze_rules.append((sid, slot, rule))
         return receipt.output
 
     def authorize(request, target):

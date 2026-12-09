@@ -1,7 +1,6 @@
 """Engine mode summary and bounded external-change notifications."""
 from collections import deque
 from contextlib import nullcontext
-import json
 import threading
 
 from jizaihou.bridges.web_ui import _redact
@@ -21,20 +20,11 @@ def register_daemon_plugin(workbench):
         # Poll cached revision counters without waiting for a potentially slow slot probe.
         current = {}
         for sid, slot in tuple(engine.state_slots.items()):
-            rules = {rid for key, owner, rid in local_freeze_rules if key == sid and owner is slot}
+            rules = [rule for key, owner, rule in local_freeze_rules if key == sid and owner is slot]
             freezer = vars(slot).get("_freezer") if rules else None
-            # A freezer holds this lock through both mutation and its audit event.
+            # Read the revision and owned rule histories under the writer's lock.
             with freezer._lock if freezer is not None else nullcontext():
-                own = set()
-                if rules:
-                    hub = engine.kernel.storage
-                    with hub._lock:
-                        rows = hub._conn.execute("SELECT payload_json FROM audit_events WHERE "
-                            "event_type='state_freezer_revision' ORDER BY seq DESC LIMIT 128").fetchall()
-                    for row in rows:
-                        event = json.loads(row[0])
-                        if event.get("slot_id") == sid and event.get("rule_instance_id") in rules:
-                            own.add(event.get("rev"))
+                own = {rev for rule in rules for rev in rule._revisions}
                 current[sid] = dict(rev=vars(slot).get("_rev"), local_revs=own)
         return current
 
