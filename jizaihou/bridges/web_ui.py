@@ -40,6 +40,7 @@ _BUILTIN_UI_PLUGINS = (
     ("trainer", "jizaihou.bridges.web_ui_trainer", "register_trainer_plugin"),
     ("observe", "jizaihou.bridges.web_ui_observe", "register_observe_plugin"),
     ("audit", "jizaihou.bridges.web_ui_audit", "register_audit_plugin"),
+    ("trainer_write", "jizaihou.bridges.web_ui_trainer_write", "register_trainer_write_plugin"),
 )
 _CSP = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'"
 _READ_ONLY_API = {

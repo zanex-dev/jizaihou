@@ -49,14 +49,37 @@ function fillWatches(select, records, selected) {
 }
 
 export function activate(ctx) {
+  const readOnly = ctx.manifest?.auth_role === 'read_only' || ctx.manifest?.read_only;
+  const writeEnabled = ctx.manifest?.plugins?.some(p => p.id === 'trainer_write' && p.status === 'active')
+    && !readOnly;
+  if (writeEnabled) ctx.registerTopbarWidget('trainer-panic', {mount(ctx, host) {
+    const panic = button(host, 'PANIC', async () => {
+      try { await post(ctx, 'write/panic', {}); }
+      catch (err) { panic.hidden = err.code === 'readonly_token'; panic.textContent = err.message; panic.disabled = true; }
+    });
+    panic.className = 'jz-btn jz-danger';
+  }});
   ctx.registerPanel('trainer', {title: 'Memory', order: 30, icon: 'trainer', mount(ctx, host) {
-    host.append(node('p', 'READ-ONLY (inspect_only)', 'jz-badge'));
+    host.append(node('p', writeEnabled ? '写操作需布防 · 原生槽默认只读'
+      : 'READ-ONLY (inspect_only)' + (readOnly ? ' · 当前为只读令牌，写操作已锁定' : ''), 'jz-badge'));
     const error = node('p', '', 'jz-danger'); error.setAttribute('role', 'alert'); host.append(error);
-    let disposed = false, paused = false;
+    let disposed = false, paused = false, writesEnabled = writeEnabled, armToken = '', armTarget = '', armUntil = 0;
+    let activeRules = [];
     const run = async task => {
       if (disposed) return;
       error.textContent = '';
-      try { await task(); } catch (e) { if (!disposed) error.textContent = e.message; }
+      try { await task(); } catch (e) {
+        if (disposed) return;
+        if (e.code === 'readonly_token') {
+          writesEnabled = false; armToken = ''; writeBar.hidden = true;
+          host.querySelectorAll('[data-write]').forEach(el => { el.hidden = true; });
+          error.textContent = '当前为只读令牌，写操作已锁定';
+        } else if (e.code === 'rev_conflict') {
+          error.textContent = '版本冲突：请刷新后重试';
+          if (watchSelect.value) post(ctx, 'watches/poll', {watch_id: watchSelect.value}).then(renderTick)
+            .catch(next => { if (!disposed) error.textContent = next.message; });
+        } else error.textContent = e.message;
+      }
     };
     const source = node('section', '', 'jz-card jz-stack'), sourceControls = node('div', '', 'jz-controls');
     source.append(node('h2', 'Step 1 · 选择进程 / 槽位'), sourceControls); host.append(source);
@@ -87,8 +110,93 @@ export function activate(ctx) {
     const detailPath = field(detailControls, '路径', 'text', '.');
     const target = () => { if (!slot.value) throw new Error('请先选择槽位'); return slot.value; };
     const watchId = () => { if (!watchSelect.value) throw new Error('请先选择监视组'); return watchSelect.value; };
+    const writeBar = node('section', '', 'jz-card jz-stack'), armStatus = node('strong', '未布防', 'jz-badge');
+    const updateArm = () => {
+      if (!writeEnabled || disposed) return;
+      const seconds = Math.max(0, Math.ceil((armUntil - Date.now()) / 1000));
+      const armed = writesEnabled && armToken && seconds && armTarget === slot.value;
+      armStatus.textContent = armed ? `已布防 ${seconds}s · ${armTarget}` : '未布防';
+      host.querySelectorAll('[data-armed]').forEach(el => { el.disabled = !armed; });
+    };
+    const writeCall = (action, body) => ctx.api('/api/trainer/write/' + action, {
+      method: 'POST', headers: {'Content-Type': 'application/json', 'X-Jizai-Arm': armToken}, body: JSON.stringify(body)
+    });
+    const historyAction = async (action, sid) => {
+      await writeCall(action, {target: sid});
+      if (watchSelect.value) renderTick(await post(ctx, 'watches/poll', {watch_id: watchId()}));
+    };
+    const addWriteControls = (row, change, sid) => {
+      if (!writesEnabled || sid !== slot.value) return row;
+      const valueCell = row.children[1], controls = node('td');
+      controls.dataset.write = 'true';
+      valueCell.ondblclick = () => run(async () => {
+        if (!armToken || armTarget !== target() || Date.now() >= armUntil) throw new Error('请先布防');
+        const input = node('input'), previewText = node('span'); input.value = display(change.after); input.dataset.write = 'true';
+        let preview = null;
+        input.oninput = () => { preview = null; previewText.textContent = ''; };
+        input.onkeydown = event => {
+          if (event.key !== 'Enter') return;
+          event.preventDefault();
+          return run(async () => {
+            if (disposed || !writesEnabled || slot.value !== sid || armTarget !== sid || Date.now() >= armUntil) {
+              throw new Error('目标或布防状态已改变，请重新读取');
+            }
+            input.disabled = true;
+            try {
+              const body = {target: sid, path: change.path, value: JSON.parse(input.value)};
+              if (!preview) {
+                preview = await writeCall('mutate', {...body, dry_run: true});
+                if (disposed || slot.value !== sid) return;
+                previewText.textContent = `${display(preview.before)} → ${display(preview.after)}；再次回车确认`;
+              } else {
+                const result = await writeCall('mutate', {...body, expected_rev: preview.rev});
+                valueCell.textContent = display(result.after);
+              }
+            } finally { input.disabled = false; }
+          });
+        };
+        valueCell.replaceChildren(input, previewText); input.focus();
+      });
+      const frozen = activeRules.find(rule => rule.path === change.path);
+      for (const [title, action] of [[frozen ? '解冻' : '冻结', async () => {
+        await writeCall(frozen ? 'unfreeze' : 'freeze', frozen ? {target: sid, rule_id: frozen.rule_id}
+          : {target: sid, path: change.path, value: change.after, interval_ms: 500});
+        activeRules = (await ctx.api('/api/trainer/write/rules?' + new URLSearchParams({target: sid}))).rules;
+        if (watchSelect.value) renderTick(await post(ctx, 'watches/poll', {watch_id: watchId()}));
+      }], ['撤销', () => historyAction('undo', sid)], ['重做', () => historyAction('redo', sid)]]) {
+        const control = button(controls, title, () => run(action)); control.dataset.armed = 'true';
+      }
+      row.append(controls); return row;
+    };
+    if (writeEnabled) {
+      writeBar.append(node('h2', '写入控制'), armStatus); host.prepend(writeBar);
+      button(writeBar, '布防 60s', () => run(async () => {
+        const sid = target(), result = await writeCall('arm', {target: sid});
+        if (disposed || sid !== slot.value) return;
+        armToken = result.arm_token; armTarget = sid; armUntil = Date.now() + result.expires_in * 1000; updateArm();
+      }));
+      button(writeBar, '撤销布防', () => run(async () => { await writeCall('disarm', {target: target()}); armToken = ''; updateArm(); }));
+      const confirm = field(writeBar, '手输 slot_id 确认可写切换');
+      for (const [title, writable] of [['只读 → 可写', true], ['锁回只读', false]]) {
+        button(writeBar, title, () => run(async () => {
+          await writeCall('toggle-writable', {target: target(), writable, confirm: confirm.value}); await refreshSlots();
+        }));
+      }
+      const app = field(writeBar, '应用名'), filename = field(writeBar, '导出文件名', 'text', 'trainer.jct.json');
+      button(writeBar, '导出 .jct', () => run(() => writeCall('jct/export', {app_name: app.value, filename: filename.value})));
+      const files = node('select'); files.setAttribute('aria-label', '.jct 导入文件'); writeBar.append(files);
+      button(writeBar, '刷新导出文件', () => run(async () => {
+        const result = await ctx.api('/api/trainer/write/jct/files');
+        if (!disposed) options(files, result.files.map(name => [name, name]), files.value);
+      }));
+      button(writeBar, '导入 .jct', () => run(() => writeCall('jct/import', {filename: files.value, ...(app.value ? {app_name: app.value} : {})})));
+    }
+    const armTimer = writeEnabled ? setInterval(updateArm, 1000) : null;
     const renderTick = tick => {
-      if (!disposed && !paused && tick.watch_id === watchSelect.value) watchRows.replaceChildren(...tick.changes.map(changeRow));
+      if (!disposed && !paused && tick.watch_id === watchSelect.value) {
+        watchRows.replaceChildren(...tick.changes.map(change => addWriteControls(changeRow(change), change, tick.target)));
+        updateArm();
+      }
     };
     const refreshWatches = async (selected = watchSelect.value) => {
       const data = await ctx.api('/api/trainer/watches');
@@ -97,9 +205,13 @@ export function activate(ctx) {
     const refreshSlots = async (selected = ctx.target.get()) => {
       const data = await ctx.api('/api/trainer/slots');
       if (disposed || selected !== ctx.target.get()) return;
-      const entries = [['', '选择槽位'], ...data.slots.map(s => [s.slot_id, `${s.app_name || s.slot_id} · ${s.slot_type}`])];
+      const entries = [['', '选择槽位'], ...data.slots.map(s => [s.slot_id, `${s.app_name || s.slot_id} · ${s.slot_type} · ${s.inspect_only ? '只读' : '可写'}`])];
       if (selected && !data.slots.some(s => s.slot_id === selected)) entries.push([selected, selected]);
       options(slot, entries, selected);
+      if (writesEnabled && selected) {
+        const result = await ctx.api('/api/trainer/write/rules?' + new URLSearchParams({target: selected}));
+        if (!disposed && slot.value === selected) activeRules = result.rules;
+      }
     };
     const refreshProcesses = async () => {
       const data = await ctx.api('/api/trainer/processes?' + new URLSearchParams({q: query.value, limit: '50'}));
@@ -194,11 +306,15 @@ export function activate(ctx) {
       const data = await ctx.api('/api/trainer/slots?discover=1');
       if (!disposed) raw.textContent = JSON.stringify(data, null, 2);
     }));
-    const offTarget = ctx.target.onChange(value => { if (!disposed) run(() => refreshSlots(value)); });
+    const offTarget = ctx.target.onChange(value => {
+      armToken = ''; activeRules = []; updateArm();
+      if (!disposed) run(() => refreshSlots(value));
+    });
     const offStream = ctx.subscribeSSE('trainer', (event, type) => {
       if (disposed) return;
       if (type === 'error' || event.kind === 'watch_error') error.textContent = event.error;
       if (event.kind === 'watch_tick') renderTick(event);
+      if (event.kind === 'panic') { armToken = ''; activeRules = []; updateArm(); }
       if (event.kind === 'watch_closed') {
         if (event.watch_id === watchSelect.value) { watchSelect.value = ''; watchRows.replaceChildren(); }
         run(() => refreshWatches());
@@ -209,7 +325,7 @@ export function activate(ctx) {
       }
     });
     run(async () => { await refreshSlots(); if (!disposed) await refreshWatches(); if (!disposed) await refreshProcesses(); });
-    return () => { disposed = true; offStream(); offTarget(); };
+    return () => { disposed = true; if (armTimer !== null) clearInterval(armTimer); offStream(); offTarget(); };
   }});
 
   ctx.registerPopout('memory-watch', {title: 'Memory Watch', mount(ctx, host) {

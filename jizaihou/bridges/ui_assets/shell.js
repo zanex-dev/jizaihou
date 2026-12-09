@@ -44,7 +44,12 @@ async function api(path, options = {}) {
   const headers = new Headers(options.headers);
   headers.set('Authorization', `Bearer ${token}`);
   const response = await fetch(url, {...options, headers});
-  if (!response.ok) throw new Error(`API ${response.status}: ${url.pathname}`);
+  if (!response.ok) {
+    const payload = await response.json();
+    const err = new Error(payload.error || `API ${response.status}: ${url.pathname}`);
+    err.status = response.status; err.code = payload.error;
+    throw err;
+  }
   return response.json();
 }
 
@@ -206,6 +211,11 @@ async function showView(id, isPopout = false) {
 
 async function boot() {
   manifest = await api('/api/ui/manifest');
+  registerTopbarWidget('token-role', {mount(ctx, host) {
+    const badge = document.createElement('strong'); badge.className = 'jz-badge';
+    badge.textContent = ctx.manifest.auth_role === 'read_only' || ctx.manifest.read_only ? 'READ-ONLY' : 'ADMIN';
+    host.append(badge);
+  }});
   for (const spec of manifest.themes) registerTheme(spec.id, spec);
   for (const plugin of manifest.plugins.filter(p => p.status === 'active' && p.module_url)) {
     const slots = [panels, popouts, themes, widgets];
