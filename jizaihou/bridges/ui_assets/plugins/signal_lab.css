@@ -1,0 +1,3 @@
+.jz-signal-lab label { display: inline-flex; flex-direction: column; gap: 4px; margin: 6px; }
+.jz-signal-lab pre { max-height: 24em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+.jz-signal-lab details { padding: 8px; border: 1px solid var(--grid); border-radius: var(--radius); }
