@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import base64
 import json
-import os
 import re
 import subprocess
 import sys
-import tempfile
 from typing import Protocol, runtime_checkable
 
 from jizaihou.channels.tier3_visual import CaptureBackend, RgbaFrame
@@ -17,13 +16,16 @@ _NUMBER_PATTERN = re.compile(r"(?<![A-Za-z0-9_])[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(
 
 _PS_WINRT_OCR_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $raw = [Console]::In.ReadToEnd()
 $req = ConvertFrom-Json -InputObject $raw
-$imgPath = [string]$req.path
+$pngBytes = [Convert]::FromBase64String([string]$req.png_b64)
 $langTag = [string]$req.lang
 
 Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null
-$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+$null = [Windows.Storage.Streams.DataWriter, Windows.Storage.Streams, ContentType = WindowsRuntime]
 $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
 $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
 $null = [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime]
@@ -38,9 +40,14 @@ function Await-WinRt([object]$WinRtTask, [Type]$ResultType) {
     return $netTask.Result
 }
 
-$file = Await-WinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
-$stream = Await-WinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$stream = [Windows.Storage.Streams.InMemoryRandomAccessStream]::new()
+$writer = $null
 try {
+    $writer = [Windows.Storage.Streams.DataWriter]::new($stream)
+    $writer.WriteBytes($pngBytes)
+    $null = Await-WinRt ($writer.StoreAsync()) ([uint32])
+    $null = Await-WinRt ($writer.FlushAsync()) ([bool])
+    $stream.Seek(0)
     $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
     $bitmap = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
     try {
@@ -63,7 +70,11 @@ try {
         if ($null -ne $bitmap) { $bitmap.Dispose() }
     }
 } finally {
-    if ($null -ne $stream) { $stream.Dispose() }
+    try {
+        if ($null -ne $writer) {
+            try { $null = $writer.DetachStream() } finally { $writer.Dispose() }
+        }
+    } finally { $stream.Dispose() }
 }
 """.strip()
 
@@ -82,7 +93,10 @@ def _extract_numbers(text: str) -> tuple[float, ...]:
 
 @runtime_checkable
 class OcrBackend(Protocol):
-    """Pluggable PNG-to-text OCR backend."""
+    """PNG-to-text backend; HTTP use requires explicit supports_in_memory=True.
+
+    Legacy local consumers need only recognize_png; HTTP also refuses requires_temp_file=True.
+    """
 
     def recognize_png(self, png_bytes: bytes, *, lang: str = "") -> str:
         """Recognize text from encoded PNG bytes."""
@@ -91,6 +105,9 @@ class OcrBackend(Protocol):
 
 class WinRtOcrBackend:
     """Zero-dependency Windows WinRT OCR backend via hidden PowerShell invocation."""
+
+    supports_in_memory = True
+    requires_temp_file = False
 
     def __init__(
         self,
@@ -117,53 +134,31 @@ class WinRtOcrBackend:
             raise RuntimeError(
                 f"WinRtOcrBackend is only supported on Windows (current: {self._platform})"
             )
+        if not isinstance(png_bytes, (bytes, bytearray)):
+            raise TypeError("png_bytes must be bytes")
+        if not isinstance(lang, str) or len(lang) > 64 or "\x00" in lang:
+            raise ValueError("invalid OCR language")
         if not png_bytes:
             return ""
 
-        tmp_path: str | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                prefix="jizai_roi_",
-                suffix=".png",
-                delete=False,
-            ) as tmp:
-                tmp.write(bytes(png_bytes))
-                tmp_path = tmp.name
-
-            payload = json.dumps(
-                {"path": tmp_path, "lang": str(lang or "")},
-                separators=(",", ":"),
-            )
-            creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            completed = subprocess.run(
-                self.build_command(),
-                input=payload,
-                shell=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self._timeout,
-                check=False,
-                creationflags=creationflags,
-            )
-            if completed.returncode != 0:
-                raise RuntimeError(
-                    f"WinRT OCR failed (rc={completed.returncode}): {completed.stderr.strip()}"
-                )
-            stdout = completed.stdout.strip()
-            if not stdout:
-                return ""
-            parsed = json.loads(stdout)
-            if isinstance(parsed, dict):
-                return str(parsed.get("text") or "").strip()
-            return str(parsed).strip()
-        finally:
-            if tmp_path:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+        payload = json.dumps(
+            {"png_b64": base64.b64encode(png_bytes).decode("ascii"), "lang": lang},
+            separators=(",", ":"),
+        )
+        completed = subprocess.run(
+            self.build_command(), input=payload, shell=False, capture_output=True,
+            text=True, encoding="utf-8", errors="strict", timeout=self._timeout,
+            check=False, creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
+        )
+        if completed.returncode != 0:
+            raise RuntimeError(f"WinRT OCR failed (rc={completed.returncode})")
+        stdout = completed.stdout.strip()
+        if not stdout:
+            return ""
+        parsed = json.loads(stdout)
+        if isinstance(parsed, dict):
+            return str(parsed.get("text") or "").strip()
+        return str(parsed).strip()
 
 
 @dataclass(frozen=True)

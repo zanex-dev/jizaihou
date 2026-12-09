@@ -4,3 +4,5 @@
 .jz-vision details { border: 1px solid var(--grid); border-radius: var(--radius); padding: 10px; }
 .jz-vision summary { cursor: pointer; color: var(--accent); }
 .jz-vision pre { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+.jz-vision-workflow select[multiple] { min-width: 12em; min-height: 5em; }
+.jz-vision-job { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 8px; border-bottom: 1px solid var(--grid); }
