@@ -7,7 +7,7 @@ export function activate(ctx) {
     host.classList.add('jz-runs');
     const admin = ctx.manifest.auth_role === 'admin' && !ctx.manifest.read_only;
     const controller = new AbortController(), error = node('p'); error.setAttribute('role', 'alert'); host.append(error);
-    let disposed = false, selected = '', selection = 0;
+    let disposed = false, selected = '', selection = 0, watchTimer = null, watching = false, pulling = false, watchVersion = 0;
     const api = (path, body) => ctx.api('/api/' + path, {signal: controller.signal, method: body ? 'POST' : 'GET',
       headers: {'Content-Type': 'application/json'}, ...(body ? {body: JSON.stringify(body)} : {})});
     const run = async fn => { try { error.textContent = ''; await fn(); } catch (e) { if (!disposed && e.name !== 'AbortError') error.textContent = e.message; } };
@@ -42,6 +42,17 @@ export function activate(ctx) {
     };
     button(toolbar, '刷新列表', refresh); filter.onchange = () => run(refresh);
     if (admin) {
+      const profile = node('details'); profile.append(node('summary', '受控 Profile 启动')); toolbar.append(profile);
+      const profileCwd = field(profile, '工作区内 Git 目录', '.'), profileFile = field(profile, '工作区内 profile_file'),
+        profileId = field(profile, '运行 ID（可选）'), frozen = field(profile, '工作区内 frozen_root', 'run-reviews'), armed = field(profile, '手输 start_profile 布防确认');
+      const launch = button(profile, '确认并启动 Profile', async () => {
+        launch.disabled = true;
+        try {
+          const result = await api('runs/start-profile', {cwd: profileCwd.value, profile_file: profileFile.value,
+            frozen_root: frozen.value, confirm: armed.value, ...(profileId.value ? {run_id: profileId.value} : {})});
+          armed.value = ''; if (!disposed) { await refresh(); await show(result.run_id); }
+        } finally { launch.disabled = false; }
+      });
       const start = node('details'); start.append(node('summary', '启动受控 Demo')); toolbar.append(start);
       const cwd = field(start, '空工作目录（可选）'), rid = field(start, '运行 ID（可选）'), confirm = field(start, '手输 start_demo 确认');
       button(start, '启动 Demo', async () => {
@@ -49,7 +60,31 @@ export function activate(ctx) {
         if (!disposed) { await refresh(); await show(result.run_id); }
       });
     }
+    const watch = node('section'); watch.className = 'jz-runs-watch'; watch.append(node('h2', '远程运行 Watch 事件流')); host.append(watch);
+    const endpoint = field(watch, 'loopback endpoint', '127.0.0.1:9000'), watchId = field(watch, '远程 run_id'), auth = field(watch, 'auth_token');
+    auth.type = 'password'; auth.autocomplete = 'off';
+    const epoch = field(watch, 'after_epoch'), seq = field(watch, 'after_seq', '0'); seq.type = 'number'; seq.min = '0';
+    const log = node('pre'); log.setAttribute('aria-label', '增量事件日志');
+    const stopWatch = () => { watching = false; if (watchTimer !== null) clearTimeout(watchTimer); watchTimer = null; poll.textContent = '开始轮询'; };
+    const pull = async () => {
+      if (pulling || disposed) return;
+      if (watchTimer !== null) clearTimeout(watchTimer); watchTimer = null;
+      pulling = true; const version = watchVersion;
+      try {
+        const result = await api('runs/watch', {endpoint: endpoint.value, run_id: watchId.value,
+          ...(auth.value ? {auth_token: auth.value} : {}), ...(epoch.value ? {after_epoch: epoch.value} : {}), after_seq: Number(seq.value), max_events: 100});
+        if (disposed || version !== watchVersion) return;
+        epoch.value = result.epoch; seq.value = String(result.seq);
+        log.textContent = (log.textContent + result.events.map(event => JSON.stringify(event) + '\n').join('')).slice(-65536);
+      } catch (e) { stopWatch(); throw e; }
+      finally { pulling = false; if (watching && !disposed) watchTimer = setTimeout(() => run(pull), 2000); }
+    };
+    button(watch, '手动拉取', pull);
+    const poll = button(watch, '开始轮询', async () => { if (watching) stopWatch(); else { watching = true; poll.textContent = '停止轮询'; await pull(); } });
+    for (const input of [endpoint, watchId, auth]) input.oninput = () => { watchVersion++; stopWatch(); epoch.value = ''; seq.value = '0'; log.textContent = ''; };
+    for (const input of [epoch, seq]) input.oninput = () => { watchVersion++; stopWatch(); };
+    watch.append(log);
     run(refresh);
-    return () => { disposed = true; selection++; controller.abort(); host.classList.remove('jz-runs'); host.replaceChildren(); };
+    return () => { disposed = true; selection++; stopWatch(); auth.value = ''; controller.abort(); host.classList.remove('jz-runs'); host.replaceChildren(); };
   }});
 }

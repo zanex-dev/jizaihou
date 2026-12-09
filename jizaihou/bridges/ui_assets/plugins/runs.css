@@ -3,3 +3,4 @@
 .jz-runs-pending { border-inline-start: 3px solid var(--warn); }
 .jz-runs pre { max-height: 24em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
 .jz-runs summary { cursor: pointer; color: var(--accent); }
+.jz-runs-watch { margin-block: 16px; padding: 12px; border: 1px solid var(--grid); }

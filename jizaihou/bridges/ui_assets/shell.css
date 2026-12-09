@@ -82,3 +82,8 @@ html[data-popout] .jz-main { padding: 20px; }
 .jz-palette input { width: 100%; color: var(--text); background: var(--elevated); padding: 12px; }
 .jz-palette [role=listbox] { display: grid; max-height: 60vh; overflow: auto; }
 .jz-palette [aria-selected=true] { border-color: var(--accent); }
+.jz-target-controls { display: inline-flex; gap: 4px; }
+.jz-target-dialog { width: min(560px, 90vw); max-height: 85vh; overflow: auto; color: var(--text); background: var(--surface); border: 1px solid var(--control-border); }
+.jz-target-dialog section { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.jz-target-dialog label { display: grid; gap: 4px; }
+.jz-target-dialog [hidden] { display: none; }

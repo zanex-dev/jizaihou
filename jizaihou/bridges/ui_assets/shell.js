@@ -265,9 +265,10 @@ async function boot() {
   theme.set({id: hash.get('theme') || localStorage.getItem(keys.id) || manifest.default_theme,
     preset: hash.get('preset') || localStorage.getItem(keys.preset) || manifest.default_preset,
     quiet: hash.get('quiet') ?? localStorage.getItem(keys.quiet) ?? 'false'});
-  const targets = await api('/api/targets');
-  registerBuiltinCommands(targets.targets);
-  options($('target'), [['', '未选择目标'], ...targets.targets.map(t => [t.target_id, t.app_name || t.target_id])], currentTarget);
+  registerBuiltinCommands();
+  if (canManageTargets()) mountTargetControls();
+  await refreshTargets();
+  subscribeSSE('targets', () => refreshTargets().catch(report));
   const groups = [
     ['核心观测', ['overview', 'signal', 'signal_lab', 'observe']],
     ['修改与逆向', ['trainer', 'ct_table', 'scan_lab', 'trainer_trace', 'analyzer']],
@@ -390,15 +391,16 @@ window.addEventListener('keydown', event => {
   if (spec && (!spec.when || spec.when(ctx))) { event.preventDefault(); executeCommand(id); }
 });
 
-function registerBuiltinCommands(targets) {
+function registerBuiltinCommands() {
   for (const [id, spec] of panels) registerCommand('panel:' + id, {title: spec.title, group: '面板', run: () => showView(id)});
   for (const [id, spec] of popouts) registerCommand('popout:' + id, {title: spec.title, group: '弹窗', run: () => openPopout(id)});
-  for (const item of targets) registerCommand('target:' + item.target_id, {title: item.app_name || item.target_id, group: '目标', run: () => target.set(item.target_id)});
   for (const [id, spec] of themes) for (const preset of spec.presets)
     registerCommand('preset:' + id + ':' + preset, {title: preset, group: '主题预设', run: () => theme.set({...theme.get(), id, preset})});
   registerCommand('theme:quiet', {title: '切换安静模式', group: '显示', run: () => theme.set({...theme.get(), quiet: !theme.get().quiet})});
   const active = id => manifest.plugins.some(p => p.id === id && p.status === 'active');
   const admin = () => manifest.auth_role === 'admin' && !manifest.read_only && active('trainer_write');
+  registerCommand('targets:register', {title: '+ 注册目标', group: '目标管理', when: canManageTargets, run: () => openTargetDialog(false)});
+  registerCommand('targets:close', {title: '× 关闭当前目标', group: '目标管理', when: () => canManageTargets() && Boolean(target.get()), run: () => openTargetDialog(true)});
   registerCommand('trainer:recover', {title: '查看 WAL 恢复预览', group: '运维',
     when: () => admin() && active('wal') && panels.has('audit'), run: () => showView('audit')});
   registerCommand('trainer:panic', {title: 'PANIC 停止冻结并撤防', group: '运维', confirm: true, when: admin,
@@ -412,6 +414,65 @@ function registerBuiltinCommands(targets) {
         body: JSON.stringify({target: selected, writable: false, confirm: sid})});
     }});
 
+}
+
+function canManageTargets() { return manifest?.auth_role === 'admin' && !manifest.read_only; }
+let targetRefresh = 0;
+async function refreshTargets(preferred) {
+  const version = ++targetRefresh;
+  const result = await api('/api/targets');
+  if (closed || version !== targetRefresh) return;
+  for (const [id, spec] of commands) if (id.startsWith('target:')) spec.dispose();
+  for (const item of result.targets) registerCommand('target:' + item.target_id, {
+    title: item.app_name || item.target_id, group: '目标', run: () => target.set(item.target_id)});
+  const wanted = preferred ?? target.get();
+  const selected = result.targets.some(item => item.target_id === wanted) ? wanted : '';
+  options($('target'), [['', '未选择目标'], ...result.targets.map(t => [t.target_id, t.app_name || t.target_id])], selected);
+  target.set(selected);
+}
+let targetDialog, targetFields, targetConfirm, targetError, closingTarget;
+function openTargetDialog(closing) {
+  if (!canManageTargets()) return;
+  closingTarget = closing ? target.get() : '';
+  if (closing && !closingTarget) throw new Error('请先选择目标');
+  targetDialog.dataset.action = closing ? 'close' : 'register';
+  targetFields.hidden = closing; targetConfirm.parentElement.hidden = !closing;
+  targetConfirm.value = ''; targetConfirm.placeholder = closingTarget;
+  targetError.textContent = closing ? '关闭目标：' + closingTarget + '；请输入目标 ID 确认' : '注册本机目标';
+  targetDialog.showModal();
+}
+function mountTargetControls() {
+  const controls = document.createElement('span'); controls.className = 'jz-target-controls';
+  for (const [title, closing] of [['+ 注册', false], ['× 关闭', true]]) {
+    const button = document.createElement('button'); button.textContent = title;
+    button.onclick = () => { try { openTargetDialog(closing); } catch (error) { report(error); } }; controls.append(button);
+  }
+  $('target').parentElement.after(controls);
+  targetDialog = document.createElement('dialog'); targetDialog.className = 'jz-target-dialog'; targetDialog.setAttribute('aria-label', '管理目标');
+  targetFields = document.createElement('section'); const inputs = {};
+  for (const [key, title] of Object.entries({target_id: '目标 ID（可选）', kind: '类型', app_name: '应用名', slot_id: '槽位 ID',
+    pid: 'PID', hwnd: 'HWND', endpoint: 'JRP loopback 端点', ws_url: 'CDP WebSocket URL', signal_session_id: '信号会话 ID'})) {
+    const label = document.createElement('label'), input = document.createElement('input');
+    label.textContent = title; input.name = key; if (key === 'kind') input.value = 'composite';
+    inputs[key] = input; label.append(input); targetFields.append(label);
+  }
+  const confirmLabel = document.createElement('label'); confirmLabel.textContent = '手输当前目标 ID';
+  targetConfirm = document.createElement('input'); confirmLabel.append(targetConfirm);
+  targetError = document.createElement('p'); targetError.setAttribute('role', 'status');
+  const submit = document.createElement('button'), cancel = document.createElement('button'); submit.textContent = '确认提交'; cancel.textContent = '取消';
+  cancel.onclick = () => targetDialog.close();
+  submit.onclick = async () => {
+    submit.disabled = true;
+    try {
+      const action = targetDialog.dataset.action, body = {};
+      if (action === 'close') { body.target_id = closingTarget; body.confirm = targetConfirm.value; }
+      else for (const [key, input] of Object.entries(inputs)) if (input.value) body[key] = ['pid', 'hwnd'].includes(key) ? Number(input.value) : input.value;
+      const result = await api('/api/targets/' + action, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      await refreshTargets(action === 'register' ? result.target.target_id : ''); targetDialog.close();
+    } catch (error) { targetError.textContent = error.message; }
+    finally { submit.disabled = false; }
+  };
+  targetDialog.append(targetError, targetFields, confirmLabel, submit, cancel); document.body.append(targetDialog);
 }
 
 boot().catch(report);
