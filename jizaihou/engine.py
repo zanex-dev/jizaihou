@@ -83,7 +83,8 @@ from jizaihou.security.taint_gate import (
     CapabilityScope,
     TaintPolicyGate,
 )
-from jizaihou.state import LiveStateSlot
+from jizaihou.backends.win32_memory import AntiCheatGuard
+from jizaihou.state import LiveStateSlot, NativeProcessSlot
 from jizaihou.vision import (
     AnchorCatalog,
     OcrBackend,
@@ -124,7 +125,8 @@ def _enumerate_win32_windows(probe: WindowProbe) -> list[dict[str, Any]]:
     for h in hwnds[:50]:
         geom = probe.get_window_geometry(h)
         if geom is not None:
-            results.append(geom.to_dict())
+            is_iconic = getattr(user32, "IsIconic", None)
+            results.append({**geom.to_dict(), "is_minimized": bool(is_iconic(h)) if callable(is_iconic) else False})
     return results
 
 
@@ -1164,17 +1166,17 @@ class JizaiEngine:
 
     def register_state_slot(
         self,
-        slot_id: str | LiveStateSlot,
+        slot_id: str | LiveStateSlot | NativeProcessSlot,
         root: Any = _STATE_ROOT_UNSET,
         *,
         app_name: str = "app",
         table: Any = None,
-    ) -> LiveStateSlot:
+    ) -> LiveStateSlot | NativeProcessSlot:
         """登记已有槽实例，或按原有 (slot_id, root) 形式构造新槽。"""
-        is_new_slot = not isinstance(slot_id, LiveStateSlot)
+        is_new_slot = not isinstance(slot_id, (LiveStateSlot, NativeProcessSlot))
         if not is_new_slot:
             if root is not _STATE_ROOT_UNSET:
-                raise TypeError("root must be omitted when registering an existing LiveStateSlot")
+                raise TypeError("root must be omitted when registering an existing state slot")
             slot = slot_id
             with self._provider_lock, self._target_lock:
                 if self._closed:
@@ -1372,6 +1374,73 @@ class JizaiEngine:
             orphan_cdps = self._pop_orphaned_retained_cdp_sessions_locked()
         self._close_retired_slots(retiring, extra_sessions=orphan_cdps)
         return result
+
+    def attach_native_pid(
+        self,
+        pid: int,
+        *,
+        slot_id: str | None = None,
+        app_name: str = "",
+        inspect_only: bool = True,
+        backend: Any = None,
+        guard: Any = _STATE_ROOT_UNSET,
+        max_undo: int = 128,
+    ) -> NativeProcessSlot:
+        """Attach a native OS process as a guarded NativeProcessSlot (defaults to inspect_only=True)."""
+        effective_slot_id = (slot_id or f"native:{pid}").strip()
+        effective_app = (app_name or f"pid_{pid}").strip()
+        effective_guard = AntiCheatGuard() if guard is _STATE_ROOT_UNSET else guard
+        slot = NativeProcessSlot(
+            slot_id=effective_slot_id,
+            pid=pid,
+            backend=backend,
+            app_name=effective_app,
+            inspect_only=inspect_only,
+            guard=effective_guard,
+            max_undo=max_undo,
+        )
+        try:
+            self.register_state_slot(slot)
+        except BaseException:
+            slot.close()
+            raise
+        self._sync_target(
+            slot.slot_id,
+            kind="native",
+            slot_id=slot.slot_id,
+            pid=pid,
+            app_name=slot.app_name,
+        )
+        return slot
+
+    def detach_native_pid(
+        self,
+        pid_or_slot_id: int | str,
+    ) -> dict[str, Any]:
+        """Detach and close mounted NativeProcessSlot instance(s) by PID or slot_id."""
+        with self._provider_lock, self._target_lock:
+            matched_ids: list[str] = []
+            for sid, slot in list(self.state_slots.items()):
+                if not isinstance(slot, NativeProcessSlot):
+                    continue
+                if isinstance(pid_or_slot_id, int) and not isinstance(pid_or_slot_id, bool):
+                    if slot.pid == pid_or_slot_id:
+                        matched_ids.append(sid)
+                elif sid == str(pid_or_slot_id):
+                    matched_ids.append(sid)
+            if not matched_ids:
+                return {"detached": False, "slot_ids": [], "target": pid_or_slot_id}
+            detached_slots = []
+            for sid in matched_ids:
+                slot = self.state_slots.pop(sid, None)
+                if slot is not None and all(reg is not slot for reg in self.state_slots.values()):
+                    detached_slots.append(slot)
+            retiring = self._begin_retire_slots_locked(detached_slots)
+            for sid in matched_ids:
+                self._unbind_targets(slot_id=sid)
+            orphan_cdps = self._pop_orphaned_retained_cdp_sessions_locked()
+        self._close_retired_slots(retiring, extra_sessions=orphan_cdps)
+        return {"detached": True, "slot_ids": matched_ids, "target": pid_or_slot_id}
 
     def discover_cdp_targets(
         self,

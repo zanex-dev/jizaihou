@@ -318,6 +318,11 @@ def _sanitize_table(table: JizaiTrainerTable) -> JizaiTrainerTable:
             language=entry.language,
             runtime_hint=_sanitize_free_text(entry.runtime_hint, raw_root),
             on_mutated=_sanitize_free_text(entry.on_mutated, raw_root),
+            slot_type=entry.slot_type,
+            value_type=entry.value_type,
+            pointer_chain=tuple(
+                _sanitize_free_text(step, raw_root) for step in entry.pointer_chain
+            ),
         )
         for entry in table.addresses
     )
@@ -811,15 +816,88 @@ def _probe_slot_paths(slot: Any, paths: Sequence[str]) -> set[str]:
     return found
 
 
+def _build_native_probe_path(entry: StateAddressEntry) -> str:
+    if entry.pointer_chain:
+        base = entry.pointer_chain[0]
+        offsets = [
+            step if step.startswith("+") else f"+{step}"
+            for step in entry.pointer_chain[1:]
+        ]
+        path = f"[{base}]{''.join(offsets)}" if offsets else base
+    else:
+        path = entry.runtime_hint or entry.address
+    if entry.value_type and ":" not in path:
+        return f"{path}:{entry.value_type}"
+    return path
+
+
 def rebind_bundle_to_slot(
     bundle: JctBundle,
     slot: Any,
     *,
     min_confidence: float = 0.65,
 ) -> tuple[JizaiTrainerTable, RebindReport]:
-    """Rebind a JctBundle against a live LiveStateSlot using read-only inspect probes."""
+    """Rebind a JctBundle against a live LiveStateSlot or NativeProcessSlot using read-only inspect probes."""
     if not isinstance(bundle, JctBundle):
         raise TypeError("bundle must be a JctBundle instance")
+
+    if getattr(slot, "slot_type", "") == "native":
+        rebound_addresses: list[StateAddressEntry] = []
+        matches: list[RebindMatch] = []
+        unresolved: list[str] = []
+        exact_count = 0
+        for entry in bundle.table.addresses:
+            probe_path = _build_native_probe_path(entry)
+            try:
+                res = slot.inspect(probe_path)
+                resolved = str(res.get("path") or probe_path)
+            except Exception:
+                unresolved.append(entry.address)
+                continue
+            exact_count += 1
+            rebound_addresses.append(
+                StateAddressEntry(
+                    address=entry.address,
+                    kind=entry.kind,
+                    source_file=entry.source_file,
+                    lineno=entry.lineno,
+                    writable=entry.writable,
+                    summary=entry.summary,
+                    language=entry.language,
+                    runtime_hint=resolved,
+                    on_mutated=entry.on_mutated,
+                    slot_type=entry.slot_type or "native",
+                    value_type=entry.value_type or str(res.get("value_type", "")),
+                    pointer_chain=entry.pointer_chain,
+                )
+            )
+            matches.append(
+                RebindMatch(
+                    entry_type="address",
+                    source_key=entry.address,
+                    target_key=resolved,
+                    confidence=1.0,
+                    strategy="exact",
+                    reason="native memory path resolved via read-only inspect",
+                )
+            )
+        rebound_table = JizaiTrainerTable(
+            app_name=bundle.table.app_name,
+            root_hint=bundle.table.root_hint,
+            version=bundle.table.version,
+            repo_fingerprint=bundle.table.repo_fingerprint,
+            addresses=tuple(rebound_addresses),
+            commands=bundle.table.commands,
+        )
+        report = RebindReport(
+            matches=tuple(matches),
+            unresolved=tuple(unresolved),
+            exact_count=exact_count,
+            fuzzy_count=0,
+            unresolved_count=len(unresolved),
+            min_confidence=min_confidence,
+        )
+        return rebound_table, report
 
     addr_paths = [e.address for e in bundle.table.addresses]
     exact_hits = _probe_slot_paths(slot, addr_paths)

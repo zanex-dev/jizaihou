@@ -233,16 +233,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_emit.add_argument("--app-name", default="app")
     p_tr_emit.add_argument("--port", type=int, default=0)
 
-    p_tr_att = trainer_sub.add_parser("attach", help="Hot-attach JRP/1.0 to a live Python PID via sys.remote_exec")
+    p_tr_att = trainer_sub.add_parser("attach", help="Hot-attach JRP/1.0 to a live Python PID or attach a native OS PID")
     p_tr_att.add_argument("--pid", type=int, required=True)
+    p_tr_att.add_argument("--native", action="store_true", help="Attach via NativeProcessSlot (Win32 physical memory)")
+    p_tr_att.add_argument("--slot-id", default=None)
     p_tr_att.add_argument("--app-name", default=None)
     p_tr_att.add_argument("--root-expr", default="")
     p_tr_att.add_argument("--auth-token", default=None)
-    p_tr_att.add_argument("--access-mode", choices=("mutable", "inspect_only"), default="mutable")
+    p_tr_att.add_argument("--access-mode", choices=("mutable", "inspect_only"), default=None)
     p_tr_att.add_argument("--wait-timeout", type=float, default=5.0)
 
-    p_tr_det = trainer_sub.add_parser("detach", help="Detach JRP/1.0 from a live Python PID")
-    p_tr_det.add_argument("--pid", type=int, required=True)
+    p_tr_det = trainer_sub.add_parser("detach", help="Detach JRP/1.0 from a live Python PID or detach a native slot")
+    p_tr_det.add_argument("--pid", type=int, default=None)
+    p_tr_det.add_argument("--native", action="store_true", help="Detach a mounted NativeProcessSlot")
+    p_tr_det.add_argument("--slot-id", default=None)
     p_tr_det.add_argument("--wait-timeout", type=float, default=3.0)
 
     p_tr_cdp_m = trainer_sub.add_parser("cdp-mount", help="Mount a CDP WebSocket target as a virtual state slot")
@@ -309,6 +313,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_sf.add_argument("--mode", default="exact")
     p_tr_sf.add_argument("--min-value-json", default=None)
     p_tr_sf.add_argument("--max-value-json", default=None)
+    p_tr_sf.add_argument("--range-json", default=None)
+    p_tr_sf.add_argument("--value-type", default=None)
+    p_tr_sf.add_argument("--native", action="store_true")
+    p_tr_sf.add_argument("--pattern", default=None)
+    p_tr_sf.add_argument("--alignment", type=int, default=None)
+    p_tr_sf.add_argument("--all-regions", action="store_true")
     p_tr_sf.add_argument("--tolerance", type=float, default=1e-6)
     p_tr_sf.add_argument("--max-depth", type=int, default=5)
     p_tr_sf.add_argument("--max-candidates", type=int, default=500)
@@ -319,6 +329,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_sn.add_argument("--target", default=None)
     p_tr_sn.add_argument("--mode", default="exact")
     p_tr_sn.add_argument("--value-json", default=None)
+    p_tr_sn.add_argument("--min-value-json", default=None)
+    p_tr_sn.add_argument("--max-value-json", default=None)
+    p_tr_sn.add_argument("--range-json", default=None)
     p_tr_sn.add_argument("--tolerance", type=float, default=1e-6)
     p_tr_sn.add_argument("--auth-token", default=None)
 
@@ -846,17 +859,43 @@ def main(
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
                 return 0
             if args.trainer_cmd == "attach":
+                if args.native:
+                    effective_mode = args.access_mode or "inspect_only"
+                    slot = engine.attach_native_pid(
+                        args.pid,
+                        slot_id=args.slot_id,
+                        app_name=args.app_name or "",
+                        inspect_only=(effective_mode != "mutable"),
+                    )
+                    payload = {
+                        "slot_id": slot.slot_id,
+                        "pid": slot.pid,
+                        "app_name": slot.app_name,
+                        "slot_type": "native",
+                        "inspect_only": slot.inspect_only,
+                    }
+                    print(json.dumps(payload, ensure_ascii=False, indent=2))
+                    return 0
                 handle = engine.attach_python_pid(
                     args.pid,
                     app_name=args.app_name,
                     root_expr=args.root_expr,
                     auth_token=args.auth_token,
                     wait_timeout=args.wait_timeout,
-                    access_mode=args.access_mode,
+                    access_mode=args.access_mode or "mutable",
                 )
                 print(json.dumps(handle.to_dict(), ensure_ascii=False, indent=2))
                 return 0
             if args.trainer_cmd == "detach":
+                if args.native:
+                    target_key = args.slot_id if args.slot_id else args.pid
+                    if target_key is None:
+                        parser.error("Specify --pid or --slot-id when detaching a native slot")
+                    res = engine.detach_native_pid(target_key)
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    return 0 if res.get("detached", False) else 1
+                if args.pid is None:
+                    parser.error("--pid is required when detaching a Python slot")
                 res = engine.detach_python_pid(args.pid, wait_timeout=args.wait_timeout)
                 print(json.dumps(res, ensure_ascii=False, indent=2))
                 return 0 if res.get("detached", False) else 1
@@ -990,6 +1029,18 @@ def main(
                     params["min_value"] = json.loads(args.min_value_json)
                 if args.max_value_json is not None:
                     params["max_value"] = json.loads(args.max_value_json)
+                if args.range_json is not None:
+                    params["range"] = json.loads(args.range_json)
+                if args.value_type is not None:
+                    params["value_type"] = args.value_type
+                if args.native:
+                    params["native"] = True
+                if args.pattern is not None:
+                    params["pattern"] = args.pattern
+                if args.alignment is not None:
+                    params["alignment"] = args.alignment
+                if args.all_regions:
+                    params["writable_only"] = False
                 if args.endpoint:
                     params["endpoint"] = args.endpoint
                 if args.auth_token is not None:
@@ -1013,6 +1064,12 @@ def main(
                 }
                 if args.value_json is not None:
                     params["value"] = json.loads(args.value_json)
+                if args.min_value_json is not None:
+                    params["min_value"] = json.loads(args.min_value_json)
+                if args.max_value_json is not None:
+                    params["max_value"] = json.loads(args.max_value_json)
+                if args.range_json is not None:
+                    params["range"] = json.loads(args.range_json)
                 if args.endpoint:
                     params["endpoint"] = args.endpoint
                 if args.auth_token is not None:

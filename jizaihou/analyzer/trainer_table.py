@@ -489,6 +489,9 @@ class StateAddressEntry:
     language: str = "python"
     runtime_hint: str = ""
     on_mutated: str = ""
+    slot_type: str = ""
+    value_type: str = ""
+    pointer_chain: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.address, "address")
@@ -500,9 +503,15 @@ class StateAddressEntry:
         _require_non_empty_str(self.language, "language")
         _require_str(self.runtime_hint, "runtime_hint")
         _require_str(self.on_mutated, "on_mutated")
+        _require_str(self.slot_type, "slot_type")
+        _require_str(self.value_type, "value_type")
+        if not isinstance(self.pointer_chain, tuple) or not all(
+            isinstance(step, str) and step.strip() for step in self.pointer_chain
+        ):
+            raise TypeError("pointer_chain must be a tuple of non-empty strings")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "address": self.address,
             "kind": self.kind,
             "source_file": self.source_file,
@@ -513,11 +522,25 @@ class StateAddressEntry:
             "runtime_hint": self.runtime_hint,
             "on_mutated": self.on_mutated,
         }
+        if self.slot_type:
+            payload["slot_type"] = self.slot_type
+        if self.value_type:
+            payload["value_type"] = self.value_type
+        if self.pointer_chain:
+            payload["pointer_chain"] = list(self.pointer_chain)
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> StateAddressEntry:
         if not isinstance(data, Mapping):
             raise TypeError("StateAddressEntry data must be a mapping")
+        raw_chain = data.get("pointer_chain", ())
+        if isinstance(raw_chain, str):
+            chain = tuple(part.strip() for part in raw_chain.split(",") if part.strip())
+        elif isinstance(raw_chain, (list, tuple)):
+            chain = tuple(str(step).strip() for step in raw_chain if str(step).strip())
+        else:
+            raise TypeError("pointer_chain must be a sequence of strings")
         return cls(
             address=data["address"],
             kind=data["kind"],
@@ -528,6 +551,9 @@ class StateAddressEntry:
             language=data.get("language", "python"),
             runtime_hint=data.get("runtime_hint", ""),
             on_mutated=data.get("on_mutated", ""),
+            slot_type=str(data.get("slot_type", "") or ""),
+            value_type=str(data.get("value_type", "") or ""),
+            pointer_chain=chain,
         )
 
 

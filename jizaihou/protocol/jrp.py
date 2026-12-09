@@ -1405,9 +1405,34 @@ class Tier0RealityProtocolDriver:
                 mount_prefix=str(params.get("mount_prefix", "")),
             )
         if operation == "state_scan_first":
+            min_value = params.get("min_value")
+            max_value = params.get("max_value")
+            val_range = params.get("range")
+            if isinstance(val_range, (list, tuple)) and len(val_range) == 2:
+                if min_value is None:
+                    min_value = val_range[0]
+                if max_value is None:
+                    max_value = val_range[1]
+            if getattr(slot, "slot_type", "") == "native":
+                mode = str(
+                    params.get("mode")
+                    or ("range" if (min_value is not None or max_value is not None) else "exact")
+                )
+                native_kwargs: dict[str, Any] = {
+                    "value": params.get("value"),
+                    "value_type": str(params.get("value_type") or "i32"),
+                    "mode": mode,
+                    "min_value": min_value,
+                    "max_value": max_value,
+                    "pattern": params.get("pattern"),
+                    "alignment": params.get("alignment"),
+                    "max_results": int(params.get("max_results", params.get("max_candidates", 5000))),
+                    "writable_only": bool(params.get("writable_only", True)),
+                }
+                return slot.scan_first(**native_kwargs)
             scan_kwargs: dict[str, Any] = {
-                "min_value": params.get("min_value"),
-                "max_value": params.get("max_value"),
+                "min_value": min_value,
+                "max_value": max_value,
                 "value_type": params.get("value_type"),
                 "include_heap_class": str(params.get("include_heap_class", "")),
                 "module_filter": str(params.get("module_filter", "")),
@@ -1420,6 +1445,26 @@ class Tier0RealityProtocolDriver:
                 scan_kwargs["value"] = params["value"]
             return slot.scan_first(**scan_kwargs)
         if operation == "state_scan_next":
+            if getattr(slot, "slot_type", "") == "native":
+                min_value = params.get("min_value")
+                max_value = params.get("max_value")
+                val_range = params.get("range")
+                if isinstance(val_range, (list, tuple)) and len(val_range) == 2:
+                    if min_value is None:
+                        min_value = val_range[0]
+                    if max_value is None:
+                        max_value = val_range[1]
+                mode = str(
+                    params.get("mode")
+                    or ("range" if (min_value is not None or max_value is not None) else "exact")
+                )
+                return slot.scan_next(
+                    mode,
+                    value=params.get("value"),
+                    min_value=min_value,
+                    max_value=max_value,
+                    tolerance=float(params.get("tolerance", 1e-5)),
+                )
             next_kwargs: dict[str, Any] = {
                 "tolerance": float(params.get("tolerance", 1e-6)),
             }

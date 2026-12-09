@@ -415,7 +415,23 @@ def build_jizai_tool_specs(
 
     def _trainer_attach(args: Mapping[str, Any]) -> Any:
         action = str(args["action"]).strip().lower()
+        is_native = bool(args.get("native", False))
         if action == "attach_pid":
+            if is_native:
+                access_mode = str(args.get("access_mode") or "inspect_only")
+                slot = engine.attach_native_pid(
+                    int(args["pid"]),
+                    slot_id=str(args["slot_id"]) if args.get("slot_id") else None,
+                    app_name=str(args["app_name"]) if args.get("app_name") else "",
+                    inspect_only=(access_mode != "mutable"),
+                )
+                return {
+                    "slot_id": slot.slot_id,
+                    "pid": slot.pid,
+                    "app_name": slot.app_name,
+                    "slot_type": "native",
+                    "inspect_only": slot.inspect_only,
+                }
             handle = engine.attach_python_pid(
                 int(args["pid"]),
                 app_name=str(args["app_name"]) if args.get("app_name") else None,
@@ -426,6 +442,11 @@ def build_jizai_tool_specs(
             )
             return handle.to_dict()
         if action == "detach_pid":
+            if is_native:
+                target_key: int | str = (
+                    str(args["slot_id"]) if args.get("slot_id") else int(args["pid"])
+                )
+                return engine.detach_native_pid(target_key)
             return engine.detach_python_pid(
                 int(args["pid"]),
                 wait_timeout=float(args.get("wait_timeout", 3.0)),
@@ -533,6 +554,12 @@ def build_jizai_tool_specs(
             "mode",
             "min_value",
             "max_value",
+            "range",
+            "value_type",
+            "native",
+            "pattern",
+            "alignment",
+            "writable_only",
             "tolerance",
             "max_depth",
             "max_candidates",
@@ -969,6 +996,7 @@ def build_jizai_tool_specs(
                         "enum": ["attach_pid", "detach_pid", "mount_cdp"],
                     },
                     "pid": {"type": "integer"},
+                    "native": {"type": "boolean"},
                     "slot_id": {"type": "string"},
                     "ws_url": {"type": "string"},
                     "app_name": {"type": "string"},
@@ -1034,6 +1062,12 @@ def build_jizai_tool_specs(
                     "mode": {"type": "string"},
                     "min_value": {},
                     "max_value": {},
+                    "range": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                    "value_type": {"type": "string"},
+                    "native": {"type": "boolean"},
+                    "pattern": {"type": "string"},
+                    "alignment": {"type": "integer"},
+                    "writable_only": {"type": "boolean"},
                     "tolerance": {"type": "number"},
                     "max_depth": {"type": "integer"},
                     "max_candidates": {"type": "integer"},

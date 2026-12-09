@@ -15,6 +15,7 @@ from jizaihou.state.live_slot import (
     RevisionConflictError,
     VALID_COMMAND_EFFECTS,
 )
+from jizaihou.state.native_slot import NativeProcessSlot
 from jizaihou.state.scanner import (
     HeapInstanceMatch,
     HeapScannerEngine,
@@ -32,6 +33,7 @@ __all__ = [
     "HeapInstanceMatch",
     "HeapScannerEngine",
     "LiveStateSlot",
+    "NativeProcessSlot",
     "ObjectAddressError",
     "ObjectGraphResolver",
     "ReadOnlyAddressError",

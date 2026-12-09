@@ -106,10 +106,14 @@ _WRITE_OPERATIONS: frozenset[str] = frozenset(
         "state_heap_find",
         "state_trace_start",
         "state_trace_stop",
+        "state_attach_native",
+        "trainer_attach_native",
         "hotkey",
         "click",
         "type_text",
         "key_press",
+        "window_restore",
+        "window_focus",
         "speculative_batch",
         "visual_rule",
         "anchor_watch",
@@ -396,8 +400,14 @@ class TaintPolicyGate:
                 domain_l in _SHELL_DOMAINS
                 or op_l in _SHELL_OPERATIONS
                 or op_l in _WRITE_OPERATIONS
-                or (op_l == "state_scan_first"
-                    and str(intent.params.get("include_heap_class", "")))
+                or (
+                    op_l == "state_scan_first"
+                    and (
+                        bool(str(intent.params.get("include_heap_class", "")))
+                        or bool(intent.params.get("native"))
+                        or bool(intent.params.get("pattern"))
+                    )
+                )
                 or any(k in intent.params for k in _COMMAND_PARAM_KEYS)
             )
             if is_shell_or_write:
