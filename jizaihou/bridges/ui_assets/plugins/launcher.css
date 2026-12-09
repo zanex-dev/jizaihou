@@ -1,0 +1,5 @@
+.jz-launcher label { display: inline-flex; flex-direction: column; gap: 4px; margin: 6px; }
+.jz-launcher details { padding: 10px; border: 1px solid var(--grid); border-radius: var(--radius); }
+.jz-launcher summary { cursor: pointer; color: var(--accent); }
+.jz-launcher textarea { min-height: 6em; min-width: 20em; }
+.jz-launcher pre { max-height: 24em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
