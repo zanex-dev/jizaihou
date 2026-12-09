@@ -1,13 +1,23 @@
-function element(tag, text, className) {
+function element(tag, text = '', className) {
   const node = document.createElement(tag); node.textContent = text; if (className) node.className = className; return node;
 }
 export function activate(ctx) {
   ctx.registerPanel('overview', {title: '总览', icon: '◈', order: 0, async mount(ctx, host) {
-    host.innerHTML = `<div class="jz-intro"><small>LOCAL CONTROL / 01</small><h1>自在法工作台</h1><p class="jz-muted">只读观察，独立扩展。所有能力从插槽进入。</p></div>
-      <div class="jz-split"><section class="jz-card chamfer-md"><h2>引擎脉冲</h2><div class="jz-metrics"></div><p class="jz-muted" data-status></p><button class="jz-btn" data-popout>弹出实时诊断 ↗</button></section>
-      <section class="jz-card"><h2>当前目标</h2><div class="jz-stack" data-target></div></section></div>
-      <section class="jz-card"><h2>皮肤与预设</h2><div class="jz-controls" data-theme></div></section>
-      <section class="jz-card"><h2>插件插槽</h2><table class="jz-table"><thead><tr><th>插件</th><th>类型</th><th>状态</th></tr></thead><tbody></tbody></table></section>`;
+    const intro = element('div', '', 'jz-intro'), split = element('div', '', 'jz-split');
+    intro.append(element('small', 'LOCAL CONTROL / 01'), element('h1', '自在法工作台'),
+      element('p', '只读观察，独立扩展。所有能力从插槽进入。', 'jz-muted'));
+    const pulse = element('section', '', 'jz-card chamfer-md'), targetCard = element('section', '', 'jz-card');
+    const status = element('p', '', 'jz-muted'), popout = element('button', '弹出实时诊断 ↗', 'jz-btn');
+    status.dataset.status = ''; popout.dataset.popout = '';
+    pulse.append(element('h2', '引擎脉冲'), element('div', '', 'jz-metrics'), status, popout);
+    const targetHost = element('div', '', 'jz-stack'); targetHost.dataset.target = '';
+    targetCard.append(element('h2', '当前目标'), targetHost); split.append(pulse, targetCard);
+    const themeCard = element('section', '', 'jz-card'), themeHost = element('div', '', 'jz-controls'); themeHost.dataset.theme = '';
+    themeCard.append(element('h2', '皮肤与预设'), themeHost);
+    const pluginCard = element('section', '', 'jz-card');
+    pluginCard.append(element('h2', '插件插槽'), ctx.kit.table(['插件', '类型', '状态'],
+      ctx.manifest.plugins.map(p => [p.title || p.id, p.kind || 'extension', p.status])));
+    host.append(intro, split, themeCard, pluginCard);
     const renderStatus = snapshot => {
       const state = snapshot.status || {};
       host.querySelector('.jz-metrics').replaceChildren(...[
@@ -39,11 +49,6 @@ export function activate(ctx) {
     presetSelect.onchange = () => ctx.theme.set({...ctx.theme.get(), preset: presetSelect.value});
     host.querySelector('[data-theme]').append(themeSelect, presetSelect);
     const offTheme = ctx.theme.onChange(renderTheme);
-    for (const p of ctx.manifest.plugins) {
-      const row = document.createElement('tr');
-      row.append(element('td', p.title || p.id), element('td', p.kind || 'extension'), element('td', p.status));
-      host.querySelector('tbody').append(row);
-    }
     const offStream = ctx.subscribeSSE('system', (payload, event) => { if (event === 'hello' || payload.status) renderStatus(payload); });
     const timer = setInterval(() => ctx.api('/api/status').then(renderStatus).catch(error => {
       host.querySelector('[data-status]').textContent = error.message;
@@ -54,7 +59,9 @@ export function activate(ctx) {
     host.append(element('span', ctx.manifest.plugins_disabled ? 'READ ONLY / BARE' : 'READ ONLY / LOCAL', 'jz-badge'));
   }});
   ctx.registerPopout('live-pulse', {title: '实时诊断', mount(ctx, host) {
-    host.innerHTML = '<div class="jz-controls"><h2>系统诊断流</h2><span class="jz-badge"></span><button class="jz-btn">暂停</button></div><pre class="jz-log-stream" aria-live="polite"></pre>';
+    const controls = element('div', '', 'jz-controls'), log = element('pre', '', 'jz-log-stream');
+    controls.append(element('h2', '系统诊断流'), element('span', '', 'jz-badge'), element('button', '暂停', 'jz-btn'));
+    log.setAttribute('aria-live', 'polite'); host.append(controls, log);
     const stream = host.querySelector('pre'), button = host.querySelector('button'), badge = host.querySelector('.jz-badge');
     const updateTarget = value => { badge.textContent = value || '未选择目标'; };
     updateTarget(ctx.target.get());

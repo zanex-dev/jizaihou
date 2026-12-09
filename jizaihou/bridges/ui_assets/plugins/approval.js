@@ -3,7 +3,7 @@ export function activate(ctx) {
   ctx.registerPanel('approval', {title: '审批台', order: 45, icon: '审', mount(ctx, host) {
     let disposed = false, armToken = '', armTarget = '';
     const controller = new AbortController(), error = node('p'), board = node('div'), rules = node('div'), loops = node('div');
-    error.setAttribute('role', 'alert'); board.className = 'jz-metrics';
+    error.setAttribute('role', 'alert'); board.className = 'jz-approval-board';
     const admin = ctx.manifest.auth_role === 'admin' && !ctx.manifest.read_only;
     const reason = node('input'); reason.placeholder = '决定原因（必填 ≤500）'; reason.maxLength = 500;
     host.append(error); if (admin) host.append(reason); host.append(board, node('h2', '信号规则'), rules, node('h2', 'OODA 循环'), loops);
