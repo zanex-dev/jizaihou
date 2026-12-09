@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
 import json
 from pathlib import Path
@@ -51,6 +51,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--ui-plugin-dir", action="append", default=[])
     p_ui.add_argument("--suite-home", default=None)
     p_ui.add_argument("--no-browser", action="store_true")
+    p_ui.add_argument("--with-mcp", action="store_true")
+    p_ui.add_argument("--mcp-read-only", action="store_true")
+    p_ui.add_argument("--mcp-framing", choices=("auto", "ndjson", "content-length"), default="auto")
+    p_ui.add_argument("--attach-daemon", nargs="?", const="", default=None)
+    p_ui.add_argument("--daemon-token", default=None)
+
+    p_daemon = sub.add_parser("daemon", help="Run a single shared loopback engine")
+    p_daemon.add_argument("--host", default="127.0.0.1")
+    p_daemon.add_argument("--port", type=int, default=0)
+    p_daemon.add_argument("--token", default=None)
+    p_daemon.add_argument("--with-ui", action="store_true")
 
     p_run = sub.add_parser('run', help='Controlled CLI implementation/review and cached run card')
     run_sub = p_run.add_subparsers(dest='run_cmd', required=True)
@@ -140,6 +151,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp = sub.add_parser("mcp", help="Run Stdio MCP server")
     p_mcp.add_argument("--read-only", action="store_true", help="Expose read-only tools only")
     p_mcp.add_argument("--framing", choices=("auto", "ndjson", "content-length"), default="auto")
+    p_mcp.add_argument("--attach-daemon", nargs="?", const="", default=None)
+    p_mcp.add_argument("--daemon-token", default=None)
 
     p_trainer = sub.add_parser("trainer", help="Reality trainer & JRP/1.0 live state utilities")
     trainer_sub = p_trainer.add_subparsers(dest="trainer_cmd")
@@ -569,9 +582,34 @@ def main(
         return run_cli(args)
 
     owns_engine = engine is None
-    engine_ctx = nullcontext(engine) if engine is not None else JizaiEngine(home=args.home)
+    if getattr(args, "attach_daemon", None) is not None:
+        if engine is not None:
+            parser.error("--attach-daemon cannot be combined with an injected engine")
+        from jizaihou.bridges.engine_daemon import DaemonEngineClient
+        engine_ctx = DaemonEngineClient(args.attach_daemon or None, home=args.home, token=args.daemon_token)
+    else:
+        engine_ctx = nullcontext(engine) if engine is not None else JizaiEngine(home=args.home)
     with engine_ctx as active_engine:
         engine = active_engine
+        if args.command == "daemon":
+            if remainder:
+                parser.error("unrecognized arguments: " + " ".join(remainder))
+            from jizaihou.bridges.engine_daemon import JizaiEngineDaemon
+            from jizaihou.bridges.web_ui import JizaiWebWorkbench
+
+            with ExitStack() as stack:
+                daemon = stack.enter_context(JizaiEngineDaemon(engine, host=args.host, port=args.port, token=args.token))
+                info = {"daemon": daemon.url, "discovery": str(daemon.discovery_path)}
+                if args.with_ui:
+                    workbench = stack.enter_context(JizaiWebWorkbench(engine))
+                    info["ui"] = workbench.url + "#token=" + workbench.token
+                print(json.dumps(info), flush=True)
+                try:
+                    daemon.wait()
+                except KeyboardInterrupt:
+                    return 0
+            return 0
+
         if args.command == "ui":
             from urllib.parse import urlencode
             from jizaihou.bridges.web_ui import JizaiWebWorkbench
@@ -581,12 +619,17 @@ def main(
             with JizaiWebWorkbench(engine, host=args.host, port=args.port, token=args.token,
                                    plugin_dirs=args.ui_plugin_dir, suite_home=args.suite_home) as workbench:
                 url = workbench.url + "#" + urlencode(dict(token=workbench.token, theme=args.theme, preset=args.preset))
-                print(url, flush=True)
+                import sys
+                print(url, file=sys.stderr if args.with_mcp else sys.stdout, flush=True)
                 if not args.no_browser:
                     import webbrowser
                     webbrowser.open(url)
                 try:
-                    workbench.wait()
+                    if args.with_mcp:
+                        from jizaihou.bridges.mcp_stdio import JizaiMcpServer
+                        JizaiMcpServer(engine, read_only=args.mcp_read_only, framing=args.mcp_framing).serve_stdio()
+                    else:
+                        workbench.wait()
                 except KeyboardInterrupt:
                     return 0
             return 0

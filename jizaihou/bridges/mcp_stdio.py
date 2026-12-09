@@ -331,9 +331,15 @@ def build_jizai_tool_specs(
             raise ValueError("Unsupported slots action")
         app_name = str(args["app_name"]) if args.get("app_name") else None
         probe = bool(args.get("probe_handshake", False))
-        return {
-            "slots": engine.list_live_slots(app_name=app_name, probe_handshake=probe),
-        }
+        slots = engine.list_live_slots(app_name=app_name, probe_handshake=probe)
+        known = {item["slot_id"] for item in slots}
+        with engine._provider_lock:
+            for sid, slot in engine.state_slots.items():
+                if sid not in known and (app_name is None or slot.app_name == app_name):
+                    slots.append(dict(slot_id=sid, app_name=slot.app_name, rev=slot.rev,
+                                      slot_type=getattr(slot, "slot_type", "python"),
+                                      inspect_only=getattr(slot, "inspect_only", False), mounted=True))
+        return {"slots": slots}
 
     def _trainer_ct(args: Mapping[str, Any]) -> Any:
         action = str(args["action"]).strip().lower()
@@ -1323,6 +1329,10 @@ class JizaiMcpServer:
                     "error": {"code": -32601, "message": f"Unknown tool: {name}"},
                 }
             try:
+                from jizaihou.bridges.engine_daemon import DaemonEngineClient
+
+                if isinstance(self._engine, DaemonEngineClient):
+                    return self._engine.mcp_request(message, read_only=self._read_only)
                 result = spec.handler(arguments)
                 return {
                     "jsonrpc": "2.0",
