@@ -29,22 +29,22 @@
 - `jizaihou/analyzer/jct_bundle.py` (`1180L`): `export_jct_bundle` L366, `rebind_bundle_to_slot` L854.
 - `jizaihou/analyzer/polyglot.py` (`1219L`): `PolyglotSymbolBlock` L145, `PolyglotScanner` L338.
 - `jizaihou/analyzer/trainer_table.py` (`1332L`): `QuickTableBuilder` L761, `AsyncDeepMiner` L1096.
-- `jizaihou/backends/win32_actuation.py` (`1052L`): `Win32TargetStateError` L74, `HotkeyChord` L305, `Win32CaptureBackend` L619, `Win32InputBackend` L715.
+- `jizaihou/backends/win32_actuation.py` (`1090L`): `Win32TargetStateError` L77, `HotkeyChord` L308, `Win32CaptureBackend` L622, `Win32InputBackend` L718.
 - `jizaihou/backends/win32_uia.py` (`711L`): `GUID` L27, `Win32NativeUiaBackend` L190, `Win32ComUiaBackend` L407, `Win32HybridUiaBackend` L643.
-- `jizaihou/bridges/mcp_stdio.py` (`1441L`): `build_jizai_tool_specs` L28, `JizaiMcpServer` L1264.
+- `jizaihou/bridges/mcp_stdio.py` (`1443L`): `build_jizai_tool_specs` L28, `JizaiMcpServer` L1266.
 - `jizaihou/bridges/rasen.py` (`830L`): `JizaiRasenPlugin` L737.
-- `jizaihou/bridges/web_ui.py` (`708L`): `HttpJsonError` L70, `JizaiWebWorkbench` L165.
+- `jizaihou/bridges/web_ui.py` (`709L`): `HttpJsonError` L70, `JizaiWebWorkbench` L165.
 - `jizaihou/bridges/web_ui_trainer.py` (`556L`): `_jrp_endpoint` L18, `register_trainer_plugin` L53.
-- `jizaihou/channels/tier3_visual.py` (`798L`): `RgbaFrame` L79, `CaptureBackend` L130, `InputBackend` L139, `VisualGrounder` L153, `Tier3VisualFallbackDriver` L193.
+- `jizaihou/channels/tier3_visual.py` (`837L`): `RgbaFrame` L79, `CaptureBackend` L130, `InputBackend` L139, `VisualGrounder` L153, `Tier3VisualFallbackDriver` L193.
 - `jizaihou/cli.py` (`1333L`): `build_parser` L36, `main` L562.
 - `jizaihou/compiler/ooda_loop.py` (`547L`): `OodaStepOutcome` L18, `OodaController` L124.
 - `jizaihou/core/contracts.py` (`645L`): `ActionIntent` L328, `ActionReceipt` L505, `EscalationPacket` L392.
 - `jizaihou/core/kernel.py` (`660L`): `ProviderRegistry` L173, `JizaiKernel` L427.
 - `jizaihou/core/storage.py` (`1197L`): `JizaiSQLiteHub` L131.
-- `jizaihou/engine.py` (`2055L`): `JizaiEngine` L133, `list_native_wal` L1420, `recover_native_wal` L1426, `execute` L1995.
+- `jizaihou/engine.py` (`2060L`): `JizaiEngine` L133, `list_native_wal` L1422, `recover_native_wal` L1428, `execute` L2000.
 - `jizaihou/launcher/adapter_emitter.py` (`966L`): `JrpAdapterEmitter` L932.
 - `jizaihou/launcher/bootstrap_python.py` (`638L`): `RuntimeRootSniffer` L150, `ManagedTargetProcess` L327, `PythonZeroPatchLauncher` L434.
-- `jizaihou/protocol/cdp_bridge.py` (`1480L`): `PersistentCdpSession` L61, `CdpVirtualStateSlot` L288.
+- `jizaihou/protocol/cdp_bridge.py` (`1527L`): `PersistentCdpSession` L63, `CdpVirtualStateSlot` L335.
 - `jizaihou/protocol/jrp.py` (`1570L`): `JrpSlotServer` L425, `JrpLoopbackClient` L880, `Tier0RealityProtocolDriver` L1293.
 - `jizaihou/router.py` (`590L`): `PostConditionVerifier` L49, `ChannelWaterfallRouter` L152.
 - `jizaihou/security/taint_gate.py` (`726L`): `CapabilityScope` L304, `TaintPolicyGate` L342, `AuditChainLedger` L595.
@@ -59,7 +59,7 @@
 
 ## Verification Entry Points
 
-- Dual-mode full suite (959 tests discovered at Wave 5 assembly; both modes must pass with zero `ResourceWarning`):
+- Dual-mode full suite (975 tests discovered at Wave 6 assembly; both modes must pass with zero `ResourceWarning`):
   - `JIZAIHOU_DISABLE_PLUGINS=1 python -B -W error::ResourceWarning -m unittest discover -s tests -v`
   - `JIZAIHOU_DISABLE_PLUGINS=0 python -B -W error::ResourceWarning -m unittest discover -s tests -v`
 - Signal corpus clean-room audit & benchmark:
@@ -85,3 +85,12 @@
 - Coverage: memory-only WinRT OCR; visual rules/watch/offset; JRP attach/watch/watch_diff and explicit read_write; native unknown/text scans and heap discovery; full JCT/CT controls; skill/macro/candidate staging; seven-domain act; UIA/COM controls; signal extract/collect; target lifecycle; profile runs and remote watch.
 - Browser verification: headless Chrome with `PersistentCdpSession`, four shipped presets × all 15 panels, controlled mock backends, reader 403 gates, no console/page/CSP errors.
 - Existing T01 Arm/Audit/WAL, clean-room, signal kernel and native overlapping-WAL refusal gates remain authoritative. Fast targets retain `-S` startup and the 25-target `<8s` test.
+
+## Wave 6 Contracts
+
+- CDP discovery prefers `/json/list`, then uses explicit `devtools_active_port` or `LOCALAPPDATA` candidates with a bounded local file and loopback `Target.getTargets`; fallback targets carry `discovery=browser_ws`, refusal records are diagnostics. Browser debugging consent remains manual.
+- Desktop single actions accept integer `params.await_user_focus_ms=0..30000` (default 0). Wait for foreground, then >=0.8s idle in one budget; check corner/cancel, then full unchanged human/live guards before dispatch. Grounding precedes final checks. Refused focus adds `needs_user_focus`, `hwnd`; waits add `waited_ms`/`phase` (`focus`, `idle`, `ready`, `guards`). No security-module edits or foreground-lock bypass.
+- The existing tier-sorted router prefers supported CDP operations; desktop physical coordinates are not automatically translated into CDP CSS coordinates.
+- Workbench uses ledger `count` for overview audit totals, shared text-only `kit.emptyState`, labelled empty vision selectors and responsive layouts. Static `_versions` routes remain unchanged by explicit scope withdrawal; existing backup assets may return 200. Preserve the backups and record this limitation.
+- Wave 6 main verification: 975 tests pass in each plugin mode with zero `ResourceWarning`; signal audit/bench use 73 episodes, with schema/clean-room valid and benchmark `within_budget=true`.
+- Headless Chrome: four presets × 15 panels × 1280/900px = 120 cases, plus bare/reader = 60; all 180 pass with zero console/page/CSP errors, no page overflow or anchor/OCR overlap, matching ledger counts and no mock input events.

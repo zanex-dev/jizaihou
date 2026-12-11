@@ -8,6 +8,12 @@
 
 ---
 
+## Wave 6 - 2026-12-11
+
+- CDP 在 `/json/list` 不可用时，通过回环 `DevToolsActivePort` / 浏览器 WebSocket 回退发现，提供明确拒绝诊断并沿用虚拟槽挂载。
+- Desktop 单步新增有界 `await_user_focus_ms`：等待用户聚焦、输入静止 0.8 秒，再执行完整 human/live 守卫；默认行为与前台锁约束不变。
+- 工作台审计计数统一取 ledger，增加纯文本空态、视觉空下拉标签、响应式导航/顶栏、表格局部滚动及激活态/间距修缮；不新增主题、预设、依赖或修改 CSP。
+
 ## [0.9.0] - 2026-12-07 — 公开首发版：双轨 0-Token 信号微内核、JRP/1.1 事件交棒、纯 ctypes COM UIA、候选隔离晋升与全栈加固
 
 **`jizaihou`（自在法）** 基于 Python `>= 3.15` 纯标准库（`dependencies = []`）的首个公开源码版本，完整贯通四级桌面执行瀑布流、冻结双轨 0-Token 信号微内核、`JRP/1.1` 事件驱动受控 CLI 闭环、纯 `ctypes` COM STA `IUIAutomation` 以及 `CandidateStagingGate` 候选隔离晋升门禁（裸核与全插件双模式 **`654/654` 项单测在 `-W error::ResourceWarning` 下全绿通过**）。

@@ -648,6 +648,14 @@ Trainer 扫描与 Scan Lab session 暴露 `unknown`、`utf8`、`utf16le`、`case
 
 编译默认隔离至 Approval（`pending_review`）；`stage_candidate=false` 显式直接保存技能，仍须 skills 布防及确认。七域单步 act 经既有引擎策略、层级上限与 live guard，拒绝 `expect` 重试、匹配宏及目标绑定覆盖。Observe 使用独立布防与有界 COM 成员/参数校验。Signal A 使用固定命令或显式授权日志，B 默认本地官方数据集文件，下载另需两项明确布尔确认，C 使用内置受控目标；worker 错误仅暴露异常类型。目标管理发布 `targets` 事件（`target_id, kind=registered|closed`），不含凭据，客户端刷新目标快照。Profile 路由不接受 HTTP argv，命令来自 home 内已校验 profile。
 
+### 8.9 Wave 6：浏览器回退发现与用户辅助聚焦
+
+CDP 发现仍优先 `/json/list`。失败或为空时，`CdpPortScanner.scan()` 与 `engine.discover_cdp_targets()` 接受显式 `devtools_active_port`；否则仅从 `LOCALAPPDATA` 派生 Chrome、Edge、Chromium 候选。只读本地文件最多读取 4097 字节，超过 4096 字节即拒绝；文件端口须匹配被探端口，浏览器路径须为 `/devtools/browser/<id>`。回环 `PersistentCdpSession` 调用 `Target.getTargets`；普通目标保留 `id/type/title/url/webSocketDebuggerUrl/host/port`，增加 `discovery="browser_ws"`，页面端点为 `/devtools/page/<targetId>`，可沿用虚拟槽挂载。诊断记录使用 `reason_code=cdp_active_port_invalid|cdp_browser_ws_refused` 与 `host_hint`，不作为可挂载目标；Launcher 单独返回 `diagnostics`。调试确认必须由用户批准，发现流程不点击或绕过提示。
+
+Desktop 单步动作接受 `params.await_user_focus_ms`：整数 0..30000，默认 0，拒绝布尔值。正值的同一预算覆盖两个等待阶段：先以不超过 100ms 的间隔轮询目标 HWND 是否前台，每轮检查 corner failsafe/取消，不调用 `check_safe_to_act`；再等待输入静止至少 0.8 秒，期间保持目标前台。前台离开、corner 或取消立即中止。继续前照常执行完整 `HumanYieldGuard` 与 `PreDispatchLiveGuard`，阈值不变。默认 0 保持立即返回。聚焦被拒含 `needs_user_focus=true`、`hwnd`、`reason_code`、`host_hint`；有界等待另含 `waited_ms`、`phase`（`focus`、`idle` 或 `ready`），超时为 `foreground_lock` 或 `human_input_active`。MCP `jizai_act` 描述此参数，Web automation 沿原作用域 `params` 接线透传；不绕过前台锁，不修改 security 或增设守卫例外。
+
+最终守卫检查耗尽预算时，回执使用 `phase="guards"` 并拒绝派发；其他最终守卫拒绝保留既有回执格式。现有 router 已按层级优先尝试受支持的 CDP 操作，再到 Tier 3。Desktop 物理坐标不自动翻译为 CDP CSS 视口坐标；调用方显式使用受支持的 CDP 操作及绑定。
+
 ## 9. 前端上下文、主题与 SSE
 
 侧栏采用原生可折叠分组：核心观测（`overview`、`signal`、`signal_lab`、`observe`），修改与逆向（`trainer`、`ct_table`、`scan_lab`、`trainer_trace`、`analyzer`），视觉与运行（`runs`、`vision`、`launcher`），审计与自动化（`audit`、`approval`、`automation`）。组内保留面板 order，外部面板进入独立扩展组；命令面板切换会展开目标组并更新唯一的 `aria-current=page` 按钮。390px 下导航变为工作区上方的双列区块，宽表局部滚动。只读角色还隐藏 Analyzer 已禁用的保存/导出控件和 CT 冻结输入。
@@ -676,5 +684,7 @@ API token 由 URL fragment 进入 sessionStorage，立即通过 history.replaceS
 `ctx.subscribeSSE` 在断网、服务重启或 EOF 后按 500/1000/2000/4000/5000ms 重连（封顶 5000），成功连接重置退避并清除对应断连提示；HTTP 401/403、disposer 及 pagehide 中止连接并清除重连计时器。重连后无需刷新页面即可重新接收 hello/事件。
 
 ## 10. 验证基线
+
+Wave 6 main 两种插件模式各通过 975 项测试，`ResourceWarning` 为 0。signal audit 校验 73 个 episode，schema 与 clean-room 全有效；joint benchmark 的 `within_budget=true`。聚焦测试注入输入/窗口探针与虚拟时钟，发现测试使用回环假浏览器 WS 并验证虚拟槽挂载。无头 Chrome 四预设 × 15 面板 × 1280/900px 共 120 组，加裸皮/只读 60 组，全部通过；无页面溢出、锚点/OCR 重叠或 console/page/CSP 错误，审计数一致，mock 输入为空。既有断言、工具数量、CSP 与冻结路径保持不变。
 
 Wave 5 装配分别设置 `JIZAIHOU_DISABLE_PLUGINS=0`、`=1` 运行 `python -B -W error::ResourceWarning -m unittest discover -s tests -v`，另执行 `python -B -m jizaihou.cli signal audit`（ok/schema_valid/clean_room_valid 全 true）。两种模式各发现 959 项测试，当前总数记录在 `AGENTS.md`。单测注入模拟后端，绝不发送真实主机鼠键或截取主机窗口。T01 的 11 条布防写入黑盒契约保持有效。Wave 5 无头 Chrome 验证覆盖 15 面板 × 四套既有预设共 60 组、全部 Wave 5 能力的前端控件与鉴权接口、只读 403、严格 CSP 和资源回收。Wave 4 另已覆盖 1440/390px、quiet/减少动效、计时器、favicon 及 SSE 停服恢复。

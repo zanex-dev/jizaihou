@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## Wave 6 - 2026-12-11
+
+- Added loopback `DevToolsActivePort` / browser-WebSocket CDP discovery when `/json/list` is unavailable, with explicit refusal diagnostics and existing virtual-slot mounting.
+- Added bounded `await_user_focus_ms` for desktop single actions: user focus, 0.8s input idle, then complete human/live guard checks. Default behavior and foreground-lock restrictions remain unchanged.
+- Unified workbench audit counts with the ledger; added shared text-only empty states, labelled empty vision selectors, responsive navigation/topbar, local table scrolling and active-state/spacing fixes. No new theme, preset, dependency or CSP change.
+
 ## [0.9.0] - 2026-12-07 — Public Launch: Dual-Track 0-Token Signal Microkernel, JRP/1.1 Event Handoffs, Pure-ctypes COM UIA, Staging Gate & Full-Stack Hardening
 
 First public source-available release of **`jizaihou` (自在法)** on Python `>= 3.15` pure standard library (`dependencies = []`), unifying the 4-tier desktop actuation waterfall, the frozen 0-token dual-track signal microkernel, `JRP/1.1` event-driven CLI handoffs, pure-`ctypes` COM STA `IUIAutomation`, and `CandidateStagingGate` quarantine promotion (**654/654 dual-mode tests passing with `-W error::ResourceWarning`**).

@@ -83,6 +83,16 @@ ES module 导出 `activate(ctx)`，通过以下插槽注册：
 | `openPopout(id, params?)` | 打开 manifest 声明的弹窗，token 由壳管理 |
 | `manifest` | 能力与插件状态快照，先探测能力再调用 |
 
+Wave 6 新增 `ctx.kit.emptyState(title, detail='')`：返回带 `jz-empty` 类及
+`role="status"` 的 div，标题与说明均经 `textContent` 写入，不解释 HTML，
+不写内联样式。CT 无表、追踪/堆雷达、审批、运行列表与只读自动化使用该函数；
+异步刷新仍须检查原有 disposed/generation 身份，清理后不得让晚到响应重建内容。
+空窗口/锚点 select 保留占位 option；900px 以上页面不产生横向滚动，宽表只在
+容器内滚动，481–1100px 使用图标侧栏。导航仅当前项携带 `aria-current="page"`。
+总览审计计数与审计面板统一使用 ledger 校验的 `count`，不从 receipt 数推断。
+`_versions` 静态路由本波按裁决不改：不存在文件的 403 不代表目录隔离，存在的
+旧文件仍可能被访问，不能将该目录视为已隔离。
+
 ## CSP 与测试
 
 默认响应策略：
