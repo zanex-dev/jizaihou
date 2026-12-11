@@ -8,7 +8,7 @@ export function activate(ctx) {
     const admin = ctx.manifest.auth_role === 'admin' && !ctx.manifest.read_only;
     const controller = new AbortController(), error = node('p'), notice = node('p', '手动抓取单帧；完整帧仅驻内存，离开面板即清空。');
     const controls = node('section'), canvas = node('canvas'), coordinates = node('section'), tools = node('section'), output = node('pre');
-    controls.className = 'jz-card jz-controls'; coordinates.className = 'jz-controls'; tools.className = 'jz-card'; error.setAttribute('role', 'alert');
+    controls.className = 'jz-card jz-controls'; coordinates.className = 'jz-controls'; tools.className = 'jz-card jz-controls jz-vision-tools'; error.setAttribute('role', 'alert');
     canvas.width = 0; canvas.height = 0; canvas.tabIndex = 0; canvas.setAttribute('aria-label', '窗口预览：拖拽选 ROI，也可用数字输入框调整');
     host.append(error, notice, controls, canvas, coordinates, tools, output);
     let disposed = false, generation = 0, image = null, frame = null, hit = null, drag = null, armed = null, catalog = [];
@@ -18,7 +18,9 @@ export function activate(ctx) {
       headers: {'Content-Type': 'application/json', ...headers}, ...(body ? {body: JSON.stringify(body)} : {})});
     const button = (parent, title, fn) => { const el = node('button', title); el.onclick = () => run(fn); parent.append(el); return el; };
     const field = (parent, title, value = '', type = 'text') => { const label = node('label', title), input = node('input'); input.type = type; input.value = value; label.append(input); parent.append(label); return input; };
-    const windows = node('select'), anchors = node('select'); windows.setAttribute('aria-label', '目标窗口'); anchors.setAttribute('aria-label', '锚点'); controls.append(windows);
+    const windows = node('select'), anchors = node('select'); windows.setAttribute('aria-label', '目标窗口'); anchors.setAttribute('aria-label', '锚点');
+    windows.append(new Option('暂无窗口', '')); anchors.append(new Option('暂无锚点', ''));
+    const windowLabel = node('label', '目标窗口'); windowLabel.append(windows); controls.append(windowLabel);
     const maximum = field(controls, '预览最大边 240–960', '960', 'number'); maximum.min = '240'; maximum.max = '960'; maximum.step = '1';
     const roiInputs = ['x', 'y', 'w', 'h'].map((label, i) => { const input = field(coordinates, label, '0', 'number'); input.min = i < 2 ? '0' : '1'; input.step = '1'; return input; });
     const selection = () => {
@@ -83,6 +85,7 @@ export function activate(ctx) {
     button(controls, '刷新窗口列表', async () => {
       const selected = windows.value, result = await api('/api/observe/windows?limit=300&visible_only=1'); if (disposed) return;
       windows.replaceChildren(); for (const item of result.windows) windows.append(new Option((item.title || '窗口') + ' · ' + item.hwnd, String(item.hwnd)));
+      if (!result.windows.length) windows.append(new Option('暂无窗口', ''));
       if (result.windows.some(item => String(item.hwnd) === selected)) windows.value = selected;
       if (windows.value !== selected) clear();
     });
@@ -104,7 +107,7 @@ export function activate(ctx) {
       const result = await api('/api/vision/roi-text', {hwnd: frame.hwnd, roi, lang: lang.value});
       if (!disposed && stamp === generation) output.textContent = result.text + '\n数值：' + JSON.stringify(result.numbers);
     });
-    tools.append(anchors, anchorInfo);
+    const anchorLabel = node('label', '锚点'); anchorLabel.append(anchors); tools.append(anchorLabel, anchorInfo);
     const workflow = node('section'), jobs = node('section'), jobList = node('div');
     workflow.className = 'jz-card jz-vision-workflow'; jobs.className = 'jz-card';
     workflow.append(node('h3', '视觉条件连招 & 盯防作业')); jobs.append(node('h3', '盯防作业列表'));
@@ -125,6 +128,7 @@ export function activate(ctx) {
         const selectedIds = Array.from(select.selectedOptions, option => option.value);
         select.replaceChildren();
         if (select === targetAnchor) select.append(new Option('无目标点击', ''));
+        else if (!catalog.length) select.append(new Option('暂无锚点', ''));
         for (const item of catalog) {
           const option = new Option(item.anchor_id + ' · ' + item.width + '×' + item.height + ' · offset [' + item.offset.join(', ') + ']', item.anchor_id);
           option.selected = selectedIds.includes(item.anchor_id); select.append(option);

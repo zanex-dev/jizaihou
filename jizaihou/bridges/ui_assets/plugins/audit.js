@@ -16,7 +16,8 @@ function field(host, title, values) {
 function table(host, headers) {
   const el = node('table', '', 'jz-table'), head = node('thead'), row = node('tr'), body = node('tbody');
   for (const title of headers) row.append(node('th', title));
-  head.append(row); el.append(head, body); host.append(el); return body;
+  const scroll = node('div', '', 'jz-audit-scroll');
+  head.append(row); el.append(head, body); scroll.append(el); host.append(scroll); return body;
 }
 function hash(value, run) {
   const host = node('span', '', 'jz-audit-hash');

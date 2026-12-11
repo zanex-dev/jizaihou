@@ -291,7 +291,7 @@ const click = async (el, title) => { const b = all(el).find(n => n.tagName === '
 const panels = new Map(), calls = []; let targetChanged, role = 'admin';
 const ctx = {manifest: {auth_role: role, read_only: false}, registerPanel: (id, spec) => panels.set(id, spec),
   target: {get: () => 'window', onChange: fn => { targetChanged = fn; return () => { targetChanged = null; }; }},
-  kit: {confirm: (title, fn) => { const b = new Element('button'); b.textContent = title; b.onclick = fn; return b; },
+  kit: {emptyState: () => new Element('div'), confirm: (title, fn) => { const b = new Element('button'); b.textContent = title; b.onclick = fn; return b; },
     tree: (title, data) => { const el = new Element('pre'); el.textContent = title + JSON.stringify(data); return el; },
     badge: value => { const el = new Element('span'); el.textContent = value; return el; }, table: () => new Element('table')},
   api: async (path, options = {}) => {

@@ -6,7 +6,9 @@ export function activate(ctx) {
     error.setAttribute('role', 'alert'); board.className = 'jz-approval-board';
     const admin = ctx.manifest.auth_role === 'admin' && !ctx.manifest.read_only;
     const reason = node('input'); reason.placeholder = '决定原因（必填 ≤500）'; reason.maxLength = 500;
-    host.append(error); if (admin) host.append(reason); host.append(board, node('h2', '信号规则'), rules, node('h2', 'OODA 循环'), loops);
+    const ruleCard = node('section'), loopCard = node('section'); ruleCard.className = loopCard.className = 'jz-card';
+    ruleCard.append(node('h2', '信号规则'), rules); loopCard.append(node('h2', 'OODA 循环'), loops);
+    host.append(error); if (admin) host.append(reason); host.append(board, ruleCard, loopCard);
     const run = async fn => { try { error.textContent = ''; await fn(); } catch (e) { if (!disposed && e.name !== 'AbortError') error.textContent = e.message; } };
     const request = (path, body, method = 'POST') => ctx.api('/api/approval/' + path, {method, signal: controller.signal,
       headers: {'Content-Type': 'application/json', 'X-Jizai-Arm': armTarget === ctx.target.get() ? armToken : ''}, body: JSON.stringify(body)});
@@ -35,7 +37,9 @@ export function activate(ctx) {
           });
         }
       }
+      for (const column of columns) if (column.children.length === 1) column.append(ctx.kit.emptyState('暂无候选项', '录制或编译的候选项将在此进入审批。'));
       rules.replaceChildren();
+      if (!ruleData.rules.length) rules.append(ctx.kit.emptyState('暂无信号规则', '管理员可展开高级设置添加声明式规则。'));
       for (const item of ruleData.rules) {
         const details = node('details'); details.append(node('summary', item.rule_id + (item.breaker_blocked ? ' · outcome_unknown 熔断，只读' : '')), node('pre', JSON.stringify(item, null, 2)));
         rules.append(details);
@@ -49,6 +53,7 @@ export function activate(ctx) {
         }
       }
       loops.replaceChildren();
+      if (!ooda.loops.length) loops.append(ctx.kit.emptyState('暂无 OODA 循环', '在自动化面板启动受控观察循环后查看状态。'));
       for (const item of ooda.loops) {
         const row = node('p', item.loop_id + ' · ' + item.status); loops.append(row);
         if (admin) button(row, '停止循环', async () => { await request('ooda/stop', {loop_id: item.loop_id}); await refresh(); });
