@@ -15,7 +15,10 @@ export function activate(ctx) {
         headers: {'Content-Type': 'application/json', 'X-Jizai-Arm': current}, ...(body ? {body: JSON.stringify(body)} : {})});
     };
     const run = async fn => { try { error.textContent = ''; await fn(); } catch (e) { if (!disposed && e.name !== 'AbortError') error.textContent = e.message; } };
-    if (!admin) { host.append(node('p', '只读锁定：示范、技能启停、OODA 和动作试探均需要管理员权限与布防。'));
+    if (!admin) {
+      for (const [title, detail] of [['示范与候选', '录入点击样本、编译宏与技能，并提交审批隔离区。'], ['技能与 OODA', '查看技能启停与受控观察循环；操作需要对应作用域布防。'], ['单步受控试探', '支持 desktop、UIA、visual、CDP、trainer、JRP 与 COM 七个域。']]) {
+        const card = node('section'); card.className = 'jz-card'; card.append(ctx.kit.emptyState(title, detail + ' 当前只读；执行需要管理员权限。')); host.append(card);
+      }
       return () => { disposed = true; controller.abort(); host.classList.remove('jz-automation'); host.replaceChildren(); }; }
     const section = (title, folded = false) => {
       const el = node(folded ? 'details' : 'section'); el.className = 'jz-card'; el.append(node(folded ? 'summary' : 'h2', title)); host.append(el); return el;

@@ -416,6 +416,7 @@ class JizaiWebWorkbench:
 
     def snapshot(self):
         status = _redact(self.engine.status())
+        status["audit_entries"] = self.engine.verify_audit()["count"]
         return {"status": status, "slots": [{"slot_id": key} for key in status["state_slots"]]}
 
     def publish_event(self, topic, payload):

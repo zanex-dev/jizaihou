@@ -19,6 +19,10 @@ export function tree(title, value) {
 export function notice(text) {
   const result = node('p', text); result.setAttribute('role', 'status'); return result;
 }
+export function emptyState(title, detail = '') {
+  const result = node('div', '', 'jz-empty'); result.setAttribute('role', 'status');
+  result.append(node('h3', title), node('p', detail)); return result;
+}
 export function confirm(text, run) {
   const button = node('button', text);
   button.onclick = () => { if (window.confirm(text)) return run(); };

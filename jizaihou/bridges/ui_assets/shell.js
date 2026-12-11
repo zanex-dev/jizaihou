@@ -228,7 +228,8 @@ async function showView(id, isPopout = false) {
   $('view-title').textContent = spec.title;
   document.title = `${spec.title} · 自在法`;
   for (const button of $('panels').querySelectorAll('button[data-panel]')) {
-    button.setAttribute('aria-current', button.dataset.panel === id ? 'page' : 'false');
+    if (button.dataset.panel === id) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
     if (button.dataset.panel === id) button.closest('details').open = true;
   }
   const cleanup = await spec.mount(ctx, container);

@@ -1,5 +1,7 @@
 .jz-vision canvas { display: block; max-width: 100%; height: auto; touch-action: none; cursor: crosshair; border: 1px solid var(--grid); background: var(--surface); }
-.jz-vision label { display: inline-flex; flex-direction: column; gap: 4px; margin: 6px; }
+.jz-vision label { display: inline-flex; flex-direction: column; gap: 4px; margin: 0; max-width: 100%; }
+.jz-vision-tools > p, .jz-vision-tools > details { flex-basis: 100%; }
+.jz-vision-tools select { min-width: min(12em, 100%); }
 .jz-vision input[type="number"] { width: 7em; }
 .jz-vision details { border: 1px solid var(--grid); border-radius: var(--radius); padding: 10px; }
 .jz-vision summary { cursor: pointer; color: var(--accent); }

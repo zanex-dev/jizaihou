@@ -16,6 +16,7 @@ export function activate(ctx) {
     const toolbar = node('section'), filter = field(toolbar, '只看待决策'); filter.type = 'checkbox'; host.append(toolbar);
     const columns = node('div'); columns.className = 'jz-runs-columns';
     const cards = node('section'), detail = node('section'); cards.setAttribute('aria-label', '运行列表'); detail.setAttribute('aria-label', '运行详情'); columns.append(cards, detail); host.append(columns);
+    detail.append(ctx.kit.emptyState('尚未选择运行', '在运行列表中选择卡片查看详情。'));
     const show = async id => {
       selected = id; const version = ++selection;
       const result = await api('runs/detail?' + new URLSearchParams({run_id: id})); if (disposed || version !== selection) return;
@@ -39,6 +40,7 @@ export function activate(ctx) {
         card.append(node('h3', item.run_id), ...[item.state, item.stage, item.signal_phase, item.needs_user ? '等待决策' : '无需操作'].map(v => ctx.kit.badge(v)), node('p', item.progress));
         button(card, '查看详情', () => show(item.run_id)); cards.append(card);
       }
+      if (!cards.children.length) cards.append(ctx.kit.emptyState('暂无运行卡片', filter.checked ? '当前没有待决策运行。' : '运行启动后，进度与交接信息会显示在这里。'));
     };
     button(toolbar, '刷新列表', refresh); filter.onchange = () => run(refresh);
     if (admin) {

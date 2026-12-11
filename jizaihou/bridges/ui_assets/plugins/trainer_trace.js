@@ -7,7 +7,12 @@ export function activate(ctx) {
     const admin = ctx.manifest.auth_role === 'admin' && !ctx.manifest.read_only;
     const field = (title, value = '') => { const label = node('label', title), input = node('input'); input.value = value; label.append(input); controls.append(label); return input; };
     const path = field('路径 / CDP 对象', 'x'), hits = field('最多命中 1–500', '200'), duration = field('持续秒数 ≤60', '5'), type = field('堆实例类型', 'Demo');
-    const timeline = node('div'), aggregate = node('pre'), radar = node('div'); host.append(node('h2', '时间线 · 调用栈帧'), timeline, node('h3', '调用点 Top-N'), aggregate, node('h2', '堆实例'), radar);
+    const timeline = node('div'), aggregate = node('pre'), radar = node('div'), traceCard = node('section'), radarCard = node('section');
+    traceCard.className = radarCard.className = 'jz-card';
+    traceCard.append(node('h2', '时间线 · 调用栈帧'), timeline, node('h3', '调用点 Top-N'), aggregate);
+    radarCard.append(node('h2', '堆实例'), radar); host.append(traceCard, radarCard);
+    timeline.append(ctx.kit.emptyState('暂无追踪命中', '选择 Python/CDP 目标，布防并开始追踪。'));
+    radar.append(ctx.kit.emptyState('暂无堆实例', '填写实例类型后查找；发现操作需要管理员布防。'));
     const buttons = [];
     const run = async fn => { try { error.textContent = ''; await fn(); } catch (e) { if (!disposed && e.name !== 'AbortError') error.textContent = e.message; } };
     const post = (action, data) => {
@@ -22,6 +27,7 @@ export function activate(ctx) {
     };
     const render = result => {
       timeline.replaceChildren(); const counts = new Map();
+      if (!result.events.length) timeline.append(ctx.kit.emptyState('暂无追踪命中', '执行目标动作后刷新追踪命中。'));
       for (const item of result.events) {
         const call = item.call_path || item.command || item.method || '', details = node('details');
         details.append(node('summary', String(item.timestamp ?? item.sequence) + ' → ' + call), node('pre', JSON.stringify(item, null, 2)));
@@ -49,6 +55,7 @@ export function activate(ctx) {
         const current = generation, result = await post('radar/find', {type_name: type.value, limit: 200});
         if (disposed || current !== generation) return;
         radar.replaceChildren();
+        if (!result.matches?.length) radar.append(ctx.kit.emptyState('未发现堆实例', '检查实例类型，或在目标创建实例后重试。'));
         for (const item of result.matches || []) {
           const row = node('details'); row.append(node('summary', item.mount_path || item.class_name || item.type_name || '实例'), node('pre', JSON.stringify(item, null, 2))); radar.append(row);
           const watchPath = item.mount_path;
@@ -73,7 +80,9 @@ export function activate(ctx) {
       notice.textContent = supported ? '仅追踪 Python/CDP；需管理员布防' : 'native 原生槽不支持追踪，请选择 Python/CDP';
       buttons.forEach(el => { el.disabled = !supported; });
     };
-    const offTarget = ctx.target.onChange(() => { generation++; arm = ''; armedTarget = ''; timeline.replaceChildren(); radar.replaceChildren(); run(refreshSlot); });
+    const offTarget = ctx.target.onChange(() => { generation++; arm = ''; armedTarget = ''; aggregate.textContent = '';
+      timeline.replaceChildren(ctx.kit.emptyState('目标已切换', '开始追踪以查看当前目标的命中。'));
+      radar.replaceChildren(ctx.kit.emptyState('暂无堆实例', '重新查找当前目标的实例。')); run(refreshSlot); });
     const off = ctx.subscribeSSE('trainer', event => { if (event.kind === 'trace_stopped' && event.target === sid) run(refreshHits); });
     run(refreshSlot);
     return () => { disposed = true; offTarget(); off(); controller.abort(); host.replaceChildren(); };

@@ -219,7 +219,7 @@ const flush=async()=>{for(let i=0;i<20;i++)await Promise.resolve();};
 for(const admin of [false,true]){
  const calls=[];let panel;
  const ctx={manifest:{auth_role:admin?'admin':'read_only',read_only:!admin},registerPanel:(id,spec)=>panel=spec,
-  kit:{badge:()=>new E('span'),tree:()=>new E('pre'),table:()=>new E('table')},
+  kit:{badge:()=>new E('span'),tree:()=>new E('pre'),table:()=>new E('table'),emptyState:()=>new E('div')},
   api:async(path,options)=>{calls.push({path,options});
    if(path.includes('start-profile'))return {run_id:'profile'};
    if(path.includes('/detail'))return {run:{run_id:'profile',state:'running',result:{},last_response:{}},handoffs:[]};

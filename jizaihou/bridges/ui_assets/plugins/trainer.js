@@ -83,7 +83,7 @@ export function activate(ctx) {
         } else error.textContent = e.message;
       }
     };
-    const source = node('section', '', 'jz-card jz-stack'), sourceControls = node('div', '', 'jz-controls');
+    const source = node('section', '', 'jz-card jz-stack jz-memory-source'), sourceControls = node('div', '', 'jz-controls');
     source.append(node('h2', 'Step 1 · 选择进程 / 槽位'), sourceControls); host.append(source);
     const slot = node('select'); slot.setAttribute('aria-label', '槽位'); sourceControls.append(slot);
     const query = field(sourceControls, '进程名 / PID / 窗口标题');

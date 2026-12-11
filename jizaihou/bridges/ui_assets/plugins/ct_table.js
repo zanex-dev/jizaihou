@@ -20,6 +20,7 @@ export function activate(ctx) {
     name.readOnly = !admin;
     const render = () => {
       rows.replaceChildren();
+      if (!entries.length) rows.append(ctx.kit.emptyState('暂无 CT 条目', admin ? '新建表并添加路径，或从分析器保存地址表。' : '选择已保存的 CT 表后查看条目。'));
       for (const group of [...new Set(entries.map(item => item.group || '未分组'))]) {
         if (filter.value && group !== filter.value) continue;
         const detail = node('details'), table = node('table'), head = node('tr'); detail.open = true;
