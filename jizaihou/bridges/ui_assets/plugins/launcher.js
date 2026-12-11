@@ -22,6 +22,7 @@ export function activate(ctx) {
     button(cdp, '扫描本地 CDP', async () => {
       const result = await api('launcher/cdp/targets?' + new URLSearchParams({ports: ports.value, timeout: '0.5'})); if (disposed) return;
       targets.replaceChildren();
+      for (const item of result.diagnostics || []) targets.append(node('p', item.reason_code + ' · ' + item.host_hint));
       for (const item of result.targets) {
         const row = node('p', (item.title || 'CDP') + ' · ' + item.ws_url); targets.append(row);
         if (admin) button(row, '挂为虚拟槽位', async () => {

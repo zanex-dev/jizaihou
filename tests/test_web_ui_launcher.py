@@ -90,6 +90,14 @@ class LauncherTests(unittest.TestCase):
             for query in ("ports=0", "timeout=nan", "timeout=2", "ports=" + ",".join(["9222"] * 17)):
                 self.assertEqual(self.call("launcher/cdp/targets?" + query)[0], 400)
 
+    def test_discovery_refusal_is_diagnostic_and_cannot_be_mounted(self):
+        diagnostic = dict(reason_code='cdp_browser_ws_refused', host_hint='Approve debugging in browser', port=9222)
+        with patch.object(self.engine, 'discover_cdp_targets', return_value=[diagnostic]):
+            code, result = self.call('launcher/cdp/targets', reader=True)
+        self.assertEqual(code, 200)
+        self.assertEqual(result['targets'], [])
+        self.assertEqual(result['diagnostics'], [diagnostic])
+
     def test_eval_arm_confirmation_type_and_redaction_limit(self):
         body = dict(target="cdp", expression="1+1", confirm="cdp")
         self.assertEqual(self.call("launcher/cdp/eval", body)[0], 409)

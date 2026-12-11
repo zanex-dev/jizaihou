@@ -784,7 +784,9 @@ def build_jizai_tool_specs(
                     "domain": {"type": "string"},
                     "operation": {"type": "string"},
                     "target": {"type": "string"},
-                    "params": {"type": "object"},
+                    "params": {"type": "object", "properties": {
+                        "await_user_focus_ms": {"type": "integer", "minimum": 0, "maximum": 30000, "default": 0,
+                            "description": "Desktop single action: wait for user focus and >=0.8s idle within one budget, then recheck all guards; foreground_lock returns needs_user_focus/hwnd/waited_ms/phase."}}},
                 },
                 "required": ["domain", "operation"],
             },

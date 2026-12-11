@@ -262,6 +262,8 @@ class JizaiEngine:
                     grounder=self.grounder,
                     guard=self.human_guard,
                     runner=self.visual_runner,
+                    live_guard=self.live_guard,
+                    probe=self.probe,
                 ),
             )
         )
@@ -1466,7 +1468,10 @@ class JizaiEngine:
         ports: Sequence[int] | None = None,
         *,
         timeout: float = 0.5,
+        devtools_active_port: str | Path | None = None,
     ) -> list[dict[str, Any]]:
+        if devtools_active_port is not None:
+            return self.cdp_scanner.scan(ports=ports, timeout=timeout, devtools_active_port=devtools_active_port)
         if ports is None:
             return self.cdp_scanner.scan(timeout=timeout)
         return self.cdp_scanner.scan(ports=ports, timeout=timeout)

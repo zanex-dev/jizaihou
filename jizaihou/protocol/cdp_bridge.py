@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+from pathlib import Path
 import re
 import socket
 import threading
@@ -241,6 +243,7 @@ class CdpPortScanner:
         ports: Sequence[int] | None = None,
         *,
         timeout: float | None = None,
+        devtools_active_port: str | Path | None = None,
     ) -> list[dict[str, Any]]:
         """Probe configured (or overridden) loopback ports and return discovered CDP targets."""
         target_ports = (
@@ -249,24 +252,68 @@ class CdpPortScanner:
         target_timeout = (
             self._timeout if timeout is None else _validate_positive_timeout(timeout)
         )
+        if devtools_active_port is not None:
+            if not isinstance(devtools_active_port, (str, Path)) or str(devtools_active_port).startswith("\\\\") or "://" in str(devtools_active_port) or "\x00" in str(devtools_active_port):
+                raise ValueError("devtools_active_port must be a local file path")
         discovered: list[dict[str, Any]] = []
         for port in target_ports:
+            items = []
             url = f"http://{_format_host_header(self._host, port)}/json/list"
             req = urllib.request.Request(url, method="GET")
             try:
                 with urllib.request.urlopen(req, timeout=target_timeout) as resp:
-                    if getattr(resp, "status", 200) != 200:
-                        continue
-                    raw = resp.read()
+                    if getattr(resp, "status", 200) == 200:
+                        items = json.loads(resp.read().decode("utf-8"))
             except (urllib.error.URLError, TimeoutError, OSError):
-                continue
-
-            try:
-                items = json.loads(raw.decode("utf-8"))
+                items = []
             except (UnicodeDecodeError, json.JSONDecodeError):
-                continue
+                items = []
             if not isinstance(items, list):
-                continue
+                items = []
+            if not items:
+                candidates = ([Path(devtools_active_port)] if devtools_active_port is not None else [
+                    Path(os.environ["LOCALAPPDATA"]) / vendor / "User Data" / "DevToolsActivePort"
+                    for vendor in ("Google/Chrome", "Microsoft/Edge", "Chromium") if os.environ.get("LOCALAPPDATA")])
+                for path in candidates:
+                    try:
+                        if str(path).startswith("\\\\") or "://" in str(path):
+                            raise ValueError("DevToolsActivePort must be a local file")
+                        with path.open("rb") as stream:
+                            data = stream.read(4097)
+                        lines = data.decode("utf-8").splitlines()
+                        if len(data) > 4096 or len(lines) != 2 or not lines[0].isdigit():
+                            raise ValueError("Invalid DevToolsActivePort contents (maximum 4096 bytes)")
+                        file_port = _validate_port(int(lines[0]))
+                        if file_port != port:
+                            if devtools_active_port is None:
+                                continue
+                            raise ValueError("DevToolsActivePort port does not match requested port")
+                        if not re.fullmatch(r"/devtools/browser/[A-Za-z0-9_-]+", lines[1]):
+                            raise ValueError("Invalid browser WebSocket path in DevToolsActivePort")
+                    except FileNotFoundError as exc:
+                        if devtools_active_port is None:
+                            continue
+                        discovered.append({"port": port, "reason_code": "cdp_active_port_invalid", "host_hint": str(exc)})
+                        break
+                    except (OSError, ValueError, UnicodeDecodeError) as exc:
+                        discovered.append({"port": port, "reason_code": "cdp_active_port_invalid", "host_hint": str(exc)})
+                        break
+                    try:
+                        with PersistentCdpSession(f"ws://{_format_host_header(self._host, port)}{lines[1]}", timeout=target_timeout) as session:
+                            infos = session.call("Target.getTargets").get("targetInfos", [])
+                        if not isinstance(infos, list):
+                            raise CdpProtocolError("Invalid Target.getTargets response")
+                        for info in infos:
+                            if not isinstance(info, dict) or not isinstance(info.get("targetId"), str) or not re.fullmatch(r"[A-Za-z0-9_-]+", info["targetId"]):
+                                continue
+                            items.append({"id": info["targetId"], "type": info.get("type", ""),
+                                          "title": info.get("title", ""), "url": info.get("url", ""),
+                                          "webSocketDebuggerUrl": f"ws://{_format_host_header(self._host, port)}/devtools/page/{info['targetId']}",
+                                          "discovery": "browser_ws"})
+                    except (OSError, CdpProtocolError) as exc:
+                        discovered.append({"port": port, "reason_code": "cdp_browser_ws_refused",
+                                           "host_hint": f"Browser debugging connection refused; approve debugging in the browser if prompted, then retry: {exc}"})
+                    break
 
             for item in items:
                 if not isinstance(item, dict):
