@@ -185,6 +185,7 @@ export function activate(ctx) {
       const hotkey = field(workflow, '热键（如 CTRL+A）'), typed = field(workflow, '输入文本');
       const timeout = field(workflow, '等待秒数 0–15（单次）', '0', 'number'), drift = field(workflow, '最大漂移 px', '12', 'number');
       const idle = field(workflow, '最小空闲秒数', '0.35', 'number'), scales = field(workflow, '缩放（逗号分隔）', '1');
+      const ignoreYield = field(workflow, '免微动干扰（可能抢鼠标；甩屏幕四角仍可急停）', '', 'checkbox');
       const jobId = field(workflow, '作业 ID'), interval = field(workflow, '轮询间隔秒 0.1–3600', '1', 'number'), maxRuns = field(workflow, '最多触发次数（空为持续）', '1', 'number');
       confirmation = field(workflow, '确认向所选窗口执行真实鼠标/键盘动作', '', 'checkbox');
       button(workflow, '为所选窗口布防 60 秒', async () => {
@@ -199,6 +200,7 @@ export function activate(ctx) {
         forbid_anchors: Array.from(forbidAnchors.selectedOptions, option => option.value), target_anchor: targetAnchor.value || null,
         button: mouse.value, double: double.checked, hotkey: hotkey.value, type_text: typed.value,
         max_drift_px: Number(drift.value), require_foreground: foreground.checked, min_idle_sec: Number(idle.value),
+        ignore_human_yield: ignoreYield.checked,
         scales: scales.value.split(',').map(value => Number(value.trim()))});
       button(workflow, '单次执行连招', () => mutate('act', {...rule(), wait_timeout_sec: Number(timeout.value)}));
       button(workflow, '启动循环盯防', async () => {

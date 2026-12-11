@@ -17,13 +17,28 @@ export function activate(ctx) {
     const pluginCard = element('section', '', 'jz-card');
     pluginCard.append(element('h2', '插件插槽'), ctx.kit.table(['插件', '类型', '状态'],
       ctx.manifest.plugins.map(p => [p.title || p.id, p.kind || 'extension', p.status])));
-    host.append(intro, split, themeCard, pluginCard);
+    const driverCard = element('section', '', 'jz-card'), drivers = element('div');
+    driverCard.append(element('h2', '四级驱动状态（Tier 0–3）'), drivers);
+    if (ctx.manifest.auth_role === 'admin' && !ctx.manifest.read_only) {
+      const refresh = element('button', '刷新 Provider', 'jz-btn');
+      refresh.onclick = async () => {
+        refresh.disabled = true;
+        try { renderStatus(await ctx.api('/api/providers/refresh', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'})); }
+        catch (error) { status.textContent = error.message; }
+        finally { refresh.disabled = false; }
+      };
+      driverCard.append(refresh);
+    }
+    host.append(intro, split, driverCard, themeCard, pluginCard);
     const renderStatus = snapshot => {
       const state = snapshot.status || {};
       host.querySelector('.jz-metrics').replaceChildren(...[
         ['挂载槽', snapshot.slots?.length || 0], ['目标', state.targets || 0], ['审计记录', state.audit_entries || 0]
       ].map(([title, value]) => { const node = element('div', title, 'jz-muted'); node.prepend(element('strong', String(value))); return node; }));
       host.querySelector('[data-status]').textContent = `${state.audit_ok ? '审计链完整' : '审计待检查'} · ${ctx.manifest.plugins_disabled ? '裸核模式' : '插件模式'}`;
+      drivers.replaceChildren(ctx.kit.table(['层级', '已注册驱动'], [0, 1, 2, 3].map(tier => [
+        'Tier ' + tier, (state.drivers || []).filter(driver => driver.tier === 'tier' + tier).map(driver => driver.name).join('、') || '未注册'
+      ])));
     };
     const [snapshot, targets] = await Promise.all([ctx.api('/api/status'), ctx.api('/api/targets')]);
     renderStatus(snapshot);

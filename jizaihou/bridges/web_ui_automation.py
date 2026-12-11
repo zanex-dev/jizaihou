@@ -226,6 +226,9 @@ def register_automation_plugin(workbench, *, ooda_factory=None):
         params = body.get("params", {})
         if not isinstance(params, dict): raise HttpJsonError(400, "invalid_params")
         params = dict(params)
+        if type(params.get("ignore_human_yield", False)) is not bool:
+            raise HttpJsonError(400, "invalid_ignore_human_yield")
+        if "await_user_focus_ms" in params: integer(params["await_user_focus_ms"], 0, 30000)
         if "expect" in params: raise HttpJsonError(400, "single_step_required")
         if operation.startswith("com_"):
             prog_id = text(params.get("prog_id", target))

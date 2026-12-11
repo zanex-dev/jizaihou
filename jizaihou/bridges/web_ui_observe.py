@@ -182,7 +182,9 @@ def register_observe_plugin(workbench):
             if not 0.1 <= timeout <= 1.0:
                 raise HttpJsonError(400, "invalid_timeout")
             targets = []
-            for target in engine.discover_cdp_targets(ports=ports, timeout=timeout) if supported else []:
+            found = engine.discover_cdp_targets(ports=ports, timeout=timeout) if supported else []
+            diagnostics = [target for target in found if target.get("reason_code")]
+            for target in found:
                 websocket = target.get("webSocketDebuggerUrl", "")
                 try:
                     ws = urlsplit(websocket) if isinstance(websocket, str) else urlsplit("")
@@ -193,8 +195,9 @@ def register_observe_plugin(workbench):
                     local = False
                 targets.append({**{k: _redact(target[k]) if isinstance(target.get(k), str) else ""
                                    for k in ("id", "type", "title", "url")},
-                                "has_websocket_debugger_url": local})
-            return {"targets": targets, "platform_supported": supported}
+                                "has_websocket_debugger_url": local,
+                                **({"discovery": _redact(target["discovery"])} if isinstance(target.get("discovery"), str) else {})})
+            return {"targets": targets, "platform_supported": supported, "diagnostics": _redact(redact_audit(diagnostics))}
         windows = engine.list_windows() if supported else []
         return {"supported": any("is_foreground" in row for row in windows), "platform_supported": supported,
                 "window": _redact(next((row for row in windows if row.get("is_foreground")), None))}

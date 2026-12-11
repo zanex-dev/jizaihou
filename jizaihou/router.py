@@ -511,6 +511,7 @@ class ChannelWaterfallRouter:
                                 else None
                             ),
                             "ok": final_receipt.ok,
+                            **({"ignore_human_yield": True} if (final_receipt.post_diff or {}).get("ignore_human_yield") is True else {}),
                         },
                     )
                     return final_receipt
@@ -550,6 +551,7 @@ class ChannelWaterfallRouter:
                             else None
                         ),
                         "ok": False,
+                        **({"ignore_human_yield": True} if (final_receipt.post_diff or {}).get("ignore_human_yield") is True else {}),
                     },
                 )
                 return final_receipt
@@ -566,6 +568,7 @@ class ChannelWaterfallRouter:
                         else None
                     ),
                     "ok": False,
+                    **({"ignore_human_yield": True} if (last_failed_receipt.post_diff or {}).get("ignore_human_yield") is True else {}),
                 },
             )
             return last_failed_receipt

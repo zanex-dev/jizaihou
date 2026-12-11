@@ -94,12 +94,15 @@ def build_jizai_tool_specs(
         return engine.execute(intent).to_dict()
 
     def _act(args: Mapping[str, Any]) -> Any:
+        params = dict(args.get("params") or {})
+        if type(params.get("ignore_human_yield", False)) is not bool:
+            raise ValueError("ignore_human_yield must be a boolean")
         intent = ActionIntent(
             intent_id=f"mcp-act-{uuid.uuid4().hex[:8]}",
             domain=str(args["domain"]),
             operation=str(args["operation"]),
             target=str(args.get("target", "")),
-            params=dict(args.get("params") or {}),
+            params=params,
         )
         return engine.execute(intent).to_dict()
 
@@ -243,6 +246,9 @@ def build_jizai_tool_specs(
         return engine.locate_anchor(hwnd, anchor_id, roi=roi)
 
     def _visual_act(args: Mapping[str, Any]) -> Any:
+        ignore_human_yield = args.get("ignore_human_yield", False)
+        if type(ignore_human_yield) is not bool:
+            raise ValueError("ignore_human_yield must be a boolean")
         mode = str(args.get("mode", "once")).strip().lower()
         if mode == "once":
             hwnd = int(args["hwnd"])
@@ -258,6 +264,7 @@ def build_jizai_tool_specs(
                 "max_drift_px": int(args.get("max_drift_px", 12)),
                 "wait_timeout_sec": float(args.get("wait_timeout_sec", 0.0)),
                 "poll_interval_sec": float(args.get("poll_interval_sec", 0.1)),
+                "ignore_human_yield": ignore_human_yield,
             }
             if "require_foreground" in args:
                 params["require_foreground"] = bool(args["require_foreground"])
@@ -287,6 +294,7 @@ def build_jizai_tool_specs(
                         "hwnd": hwnd,
                         "job_id": job_id,
                         "interval_sec": float(args.get("interval_sec", 1.0)),
+                        "ignore_human_yield": ignore_human_yield,
                         "require_anchors": list(args.get("require_anchors") or ()),
                         "forbid_anchors": list(args.get("forbid_anchors") or ()),
                         "target_anchor": args.get("target_anchor"),
@@ -785,6 +793,8 @@ def build_jizai_tool_specs(
                     "operation": {"type": "string"},
                     "target": {"type": "string"},
                     "params": {"type": "object", "properties": {
+                        "ignore_human_yield": {"type": "boolean", "default": False,
+                            "description": "Skip human idle yield; may take over the mouse. Screen-corner emergency stop remains active."},
                         "await_user_focus_ms": {"type": "integer", "minimum": 0, "maximum": 30000, "default": 0,
                             "description": "Desktop single action: wait for user focus and >=0.8s idle within one budget, then recheck all guards; foreground_lock returns needs_user_focus/hwnd/waited_ms/phase."}}},
                 },
@@ -951,6 +961,8 @@ def build_jizai_tool_specs(
                     "max_drift_px": {"type": "integer"},
                     "wait_timeout_sec": {"type": "number"},
                     "poll_interval_sec": {"type": "number"},
+                    "ignore_human_yield": {"type": "boolean", "default": False,
+                        "description": "Skip human idle yield; may take over the mouse. Screen-corner emergency stop remains active."},
                     "job_id": {"type": "string"},
                     "interval_sec": {"type": "number"},
                     "max_runs": {"type": "integer"},

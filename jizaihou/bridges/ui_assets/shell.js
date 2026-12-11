@@ -48,7 +48,7 @@ async function api(path, options = {}) {
   if (!response.ok) {
     const payload = await response.json();
     const err = new Error(payload.error || `API ${response.status}: ${url.pathname}`);
-    err.status = response.status; err.code = payload.error;
+    err.status = response.status; err.code = payload.error; err.receipt = payload.receipt;
     throw err;
   }
   return response.json();

@@ -114,6 +114,14 @@ export function activate(ctx) {
     };
     domain.append(...Object.keys(operations).map(v => new Option(v, v))); domain.value = 'uia';
     const target = field(act, '已登记目标', ctx.target.get()), params = field(act, '参数（JSON 对象）', '{}', 'textarea'), tier = field(act, '最高层级 0–3', '3');
+    const focusWait = field(act, '等待点击目标窗口（毫秒 0–30000）', '0');
+    focusWait.type = 'number'; focusWait.min = '0'; focusWait.max = '30000'; focusWait.step = '1';
+    const ignoreYield = field(act, '免微动干扰（可能抢鼠标；甩屏幕四角仍可急停）'); ignoreYield.type = 'checkbox';
+    const focusHint = node('p'); focusHint.className = 'jz-danger'; focusHint.setAttribute('role', 'alert'); act.append(focusHint);
+    const showFocus = result => {
+      const detail = result?.post_diff || result?.output?.result || {};
+      focusHint.textContent = detail.needs_user_focus ? `请点击目标窗口 HWND ${detail.hwnd} 后重试；已等待 ${Math.round(detail.waited_ms || 0)} ms；阶段 ${detail.phase || 'focus'}` : '';
+    };
     const actReason = field(act, '执行原因（1–500 字）'), confirm = field(act, '手输 域:操作:目标 确认'), receipt = node('div'); actReason.maxLength = 500; act.append(receipt);
     const assisted = node('div'), expectedLabel = node('p'); assisted.className = 'automation-params'; act.append(assisted, expectedLabel);
     let paramFields = [];
@@ -148,8 +156,18 @@ export function activate(ctx) {
     confirmed(act, '确认执行一次动作试探', async () => {
       const expected = `${domain.value}:${operation.value}:${target.value}`;
       if (confirm.value !== expected) throw new Error('确认字符串必须精确匹配：' + expected);
-      const result = await api('automation/act', {domain: domain.value, operation: operation.value, target: target.value, params: JSON.parse(params.value), max_tier: Number(tier.value), reason: actReason.value, confirm: confirm.value}, 'act:' + target.value);
-      if (!disposed) receipt.replaceChildren(ctx.kit.tree('ActionReceipt', result.receipt));
+      const actionParams = JSON.parse(params.value);
+      if (!actionParams || Array.isArray(actionParams) || typeof actionParams !== 'object') throw new Error('参数必须是 JSON 对象');
+      const wait = Number(focusWait.value);
+      if (!Number.isInteger(wait) || wait < 0 || wait > 30000) throw new Error('聚焦等待必须为 0–30000 的整数');
+      focusHint.textContent = '';
+      let result;
+      try {
+        result = await api('automation/act', {domain: domain.value, operation: operation.value, target: target.value,
+          params: {...actionParams, await_user_focus_ms: wait, ignore_human_yield: ignoreYield.checked},
+          max_tier: Number(tier.value), reason: actReason.value, confirm: confirm.value}, 'act:' + target.value);
+      } catch (err) { if (!disposed) showFocus(err.receipt); throw err; }
+      if (!disposed) { receipt.replaceChildren(ctx.kit.tree('ActionReceipt', result.receipt)); showFocus(result.receipt); }
     });
     const offTarget = ctx.target.onChange(() => { clear(); target.value = ctx.target.get(); updateExpected(); });
     run(refresh);

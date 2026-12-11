@@ -91,8 +91,11 @@ class VisualStepRule:
     require_foreground: bool = False
     min_idle_sec: float = 0.35
     scales: tuple[float, ...] = (1.0,)
+    ignore_human_yield: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.ignore_human_yield) is not bool:
+            raise TypeError("ignore_human_yield must be a boolean")
         if isinstance(self.hwnd, bool) or not isinstance(self.hwnd, int) or self.hwnd <= 0:
             raise ValueError("hwnd must be a positive integer")
         req = _normalize_anchor_tuple(self.require_anchors, "require_anchors")
@@ -168,6 +171,7 @@ class VisualStepRule:
             require_foreground=bool(data.get("require_foreground", False)),
             min_idle_sec=float(data.get("min_idle_sec", 0.35)),
             scales=tuple(data.get("scales", (1.0,))),
+            ignore_human_yield=data.get("ignore_human_yield", False),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -184,6 +188,7 @@ class VisualStepRule:
             "require_foreground": self.require_foreground,
             "min_idle_sec": self.min_idle_sec,
             "scales": list(self.scales),
+            "ignore_human_yield": self.ignore_human_yield,
         }
 
 
@@ -208,6 +213,7 @@ class ScheduledWatchJob:
         return {
             "job_id": self.job_id,
             "rule": self.rule.to_dict(),
+            **({"ignore_human_yield": True} if self.rule.ignore_human_yield else {}),
             "interval_sec": self.interval_sec,
             "max_runs": self.max_runs,
             "created_at": self.created_at,
@@ -324,10 +330,11 @@ class VisualAnchorRunner:
             return cap_probe(hwnd)
         return None
 
-    def _check_human_yield(self, min_idle_sec: float) -> tuple[bool, str | None]:
+    def _check_human_yield(self, min_idle_sec: float, ignore_human_yield: bool = False) -> tuple[bool, str | None]:
         if self._human_guard is None:
             return (True, None)
-        safe, reason = self._human_guard.check_safe_to_act(min_idle_sec=min_idle_sec)
+        safe, reason = self._human_guard.check_safe_to_act(min_idle_sec=min_idle_sec,
+            **({"ignore_idle": True} if ignore_human_yield else {}))
         return (safe, None if safe else reason)
 
     def execute_rule(
@@ -356,11 +363,13 @@ class VisualAnchorRunner:
         deadline = time.monotonic() + timeout_val
         attempts = 0
         actions: list[dict[str, Any]] = []
+        metadata = {"ignore_human_yield": True} if rule.ignore_human_yield else {}
 
         def _cancelled_result() -> dict[str, Any] | None:
             if self._global_stop.is_set() or (cancel_event is not None and cancel_event.is_set()):
                 return {"ok": False, "triggered": bool(actions), "status": "cancelled",
                         "hwnd": rule.hwnd, "pre_guard_passed": False,
+                        **metadata,
                         "error": "Visual execution cancelled", "actions": actions}
             return None
 
@@ -377,7 +386,7 @@ class VisualAnchorRunner:
             attempts += 1
 
             # 0ms fast human-yield guard before burning CPU on capture/matching
-            safe, yield_reason = self._check_human_yield(rule.min_idle_sec)
+            safe, yield_reason = self._check_human_yield(rule.min_idle_sec, rule.ignore_human_yield)
             if not safe:
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
                 return {
@@ -385,6 +394,7 @@ class VisualAnchorRunner:
                     "triggered": False,
                     "status": "aborted_human_yield",
                     "hwnd": rule.hwnd,
+                    **metadata,
                     "pre_guard_passed": False,
                     "guard_blocked": "human_yield",
                     "error": yield_reason or "Human intervention detected",
@@ -409,6 +419,7 @@ class VisualAnchorRunner:
                         "triggered": False,
                         "status": "aborted_live_guard",
                         "hwnd": rule.hwnd,
+                        **metadata,
                         "pre_guard_passed": False,
                         "guard_blocked": "live_guard",
                         "error": f"Target window hwnd={rule.hwnd} not found or closed",
@@ -488,6 +499,7 @@ class VisualAnchorRunner:
                     "triggered": False,
                     "status": last_status,
                     "hwnd": rule.hwnd,
+                    **metadata,
                     "pre_guard_passed": True,
                     "guard_blocked": None,
                     "error": last_error,
@@ -502,7 +514,7 @@ class VisualAnchorRunner:
                 }
 
             # Re-verify 0ms human-yield guard immediately before dispatch
-            safe, yield_reason = self._check_human_yield(rule.min_idle_sec)
+            safe, yield_reason = self._check_human_yield(rule.min_idle_sec, rule.ignore_human_yield)
             if not safe:
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
                 return {
@@ -510,6 +522,7 @@ class VisualAnchorRunner:
                     "triggered": False,
                     "status": "aborted_human_yield",
                     "hwnd": rule.hwnd,
+                    **metadata,
                     "pre_guard_passed": False,
                     "guard_blocked": "human_yield",
                     "error": yield_reason or "Human intervention detected",
@@ -541,6 +554,7 @@ class VisualAnchorRunner:
                         "triggered": False,
                         "status": "aborted_live_guard",
                         "hwnd": rule.hwnd,
+                        **metadata,
                         "pre_guard_passed": False,
                         "guard_blocked": "live_guard",
                         "error": live_reason,
@@ -597,7 +611,7 @@ class VisualAnchorRunner:
                 )
 
             if rule.hotkey:
-                safe, yield_reason = self._check_human_yield(rule.min_idle_sec)
+                safe, yield_reason = self._check_human_yield(rule.min_idle_sec, rule.ignore_human_yield)
                 if not safe:
                     elapsed_ms = (time.perf_counter() - started) * 1000.0
                     return {
@@ -605,6 +619,7 @@ class VisualAnchorRunner:
                         "triggered": False,
                         "status": "aborted_human_yield",
                         "hwnd": rule.hwnd,
+                        **metadata,
                         "pre_guard_passed": False,
                         "guard_blocked": "human_yield",
                         "error": yield_reason or "Human intervention detected before hotkey",
@@ -629,7 +644,7 @@ class VisualAnchorRunner:
                 )
 
             if rule.type_text:
-                safe, yield_reason = self._check_human_yield(rule.min_idle_sec)
+                safe, yield_reason = self._check_human_yield(rule.min_idle_sec, rule.ignore_human_yield)
                 if not safe:
                     elapsed_ms = (time.perf_counter() - started) * 1000.0
                     return {
@@ -637,6 +652,7 @@ class VisualAnchorRunner:
                         "triggered": False,
                         "status": "aborted_human_yield",
                         "hwnd": rule.hwnd,
+                        **metadata,
                         "pre_guard_passed": False,
                         "guard_blocked": "human_yield",
                         "error": yield_reason or "Human intervention detected before type_text",
@@ -666,6 +682,7 @@ class VisualAnchorRunner:
                 "triggered": True,
                 "status": "triggered",
                 "hwnd": rule.hwnd,
+                **metadata,
                 "pre_guard_passed": True,
                 "guard_blocked": None,
                 "error": None,
@@ -734,6 +751,7 @@ class VisualAnchorRunner:
                     try:
                         cb("visual_watch_trigger", {
                             "job_id": cleaned_id, "rule_id": cleaned_id, "hwnd": rule.hwnd,
+                            **({"ignore_human_yield": True} if rule.ignore_human_yield else {}),
                             "ok": bool(result.get("ok")),
                             "matched": bool(result.get("matched", result.get("triggered"))),
                             "error": "execution_failed" if result.get("error") else None,

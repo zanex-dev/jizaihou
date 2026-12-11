@@ -93,7 +93,8 @@ export function activate(ctx) {
     table.append(thead, body);
     const rawDetails = node('details'), raw = node('pre');
     rawDetails.append(node('summary', '原始 JSON（已脱敏）'), raw);
-    extra.append(node('summary', 'CDP 目标与 JSON'), cdpTools, table, rawDetails);
+    const diagnostics = node('p', '', 'jz-danger'); diagnostics.setAttribute('role', 'status');
+    extra.append(node('summary', 'CDP 目标与 JSON'), cdpTools, diagnostics, table, rawDetails);
     inspector.append(title, tools, tree);
     split.append(list, inspector);
     host.append(controls, error, focus, split, extra);
@@ -215,10 +216,11 @@ export function activate(ctx) {
         body.replaceChildren();
         for (const item of fact.targets) {
           const row = node('tr');
-          for (const value of [item.id, item.type, item.title, item.url, item.has_websocket_debugger_url ? '有' : '无']) row.append(node('td', value));
+          for (const value of [item.id, item.type, item.title, item.url, (item.has_websocket_debugger_url ? '有' : '无') + (item.discovery ? ' · ' + item.discovery : '')]) row.append(node('td', value));
           body.append(row);
         }
         raw.textContent = JSON.stringify(fact, null, 2);
+        diagnostics.textContent = (fact.diagnostics || []).map(item => `${item.reason_code || ''} · ${item.host_hint || ''}`).join('\n');
         error.textContent = '';
       } catch (err) { if (!closed) error.textContent = err.message; }
       finally { cdpBusy = false; }

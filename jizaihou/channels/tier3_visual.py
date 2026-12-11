@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import struct
 import time
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -228,6 +228,9 @@ class Tier3VisualFallbackDriver:
 
     def execute(self, intent: ActionIntent) -> ActionReceipt:
         started = time.perf_counter()
+        ignore_human_yield = intent.params.get("ignore_human_yield", False)
+        if type(ignore_human_yield) is not bool:
+            raise ValueError("ignore_human_yield must be a boolean")
         budget = intent.params.get("await_user_focus_ms", 0)
         if type(budget) is not int or not 0 <= budget <= 30000:
             raise ValueError("await_user_focus_ms must be an integer between 0 and 30000")
@@ -244,7 +247,8 @@ class Tier3VisualFallbackDriver:
         guard = self._guard if param_guard is None else param_guard
 
         if intent.operation == "anchor_watch":
-            return self._exec_anchor_watch(intent, guard, started)
+            receipt = self._exec_anchor_watch(intent, guard, started)
+            return replace(receipt, post_diff={**(receipt.post_diff or {}), "ignore_human_yield": True}) if ignore_human_yield else receipt
 
         hwnd = intent.params.get("hwnd")
         if isinstance(hwnd, bool) or not isinstance(hwnd, int) or hwnd <= 0:
@@ -261,10 +265,12 @@ class Tier3VisualFallbackDriver:
         if intent.operation == "capture":
             return self._exec_capture(intent, hwnd, started)
         if intent.operation == "visual_rule":
-            return self._exec_visual_rule(intent, hwnd, guard, started)
-        if intent.operation == "speculative_batch":
-            return self._exec_speculative_batch(intent, hwnd, guard, started)
-        return self._exec_single_input(intent, hwnd, guard, started)
+            receipt = self._exec_visual_rule(intent, hwnd, guard, started)
+        elif intent.operation == "speculative_batch":
+            receipt = self._exec_speculative_batch(intent, hwnd, guard, started)
+        else:
+            receipt = self._exec_single_input(intent, hwnd, guard, started)
+        return replace(receipt, post_diff={**(receipt.post_diff or {}), "ignore_human_yield": True}) if ignore_human_yield else receipt
 
     def _window_state_failure(self, intent: ActionIntent, exc: Any, started: float, output: Any = None, *, executed_steps: int = 0) -> ActionReceipt:
         return ActionReceipt(
@@ -334,7 +340,7 @@ class Tier3VisualFallbackDriver:
         safe_fn = getattr(guard, "check_safe_to_act", None)
         if callable(safe_fn):
             try:
-                res = safe_fn()
+                res = safe_fn(**({"ignore_idle": True} if action.get("ignore_human_yield", False) else {}))
             except Exception as exc:  # noqa: BLE001
                 return (False, f"check_safe_to_act failed: {exc}")
             passed, reason = _interpret_guard_result(res, "human intervention detected")
@@ -350,6 +356,11 @@ class Tier3VisualFallbackDriver:
         hwnd: int,
         action: Mapping[str, Any],
     ) -> tuple[bool, str | None]:
+        if type(action.get("ignore_human_yield", False)) is not bool:
+            raise ValueError("ignore_human_yield must be a boolean")
+        stop = getattr(self._runner, "_global_stop", None)
+        if stop is not None and stop.is_set():
+            return False, "Visual execution cancelled"
         guards: list[Any] = []
         if self._guard is not None:
             guards.append(self._guard)
@@ -483,19 +494,6 @@ class Tier3VisualFallbackDriver:
                 operation="visual_rule",
             )
 
-        action_spec = {"operation": intent.operation, "target": intent.target, **intent.params}
-        passed, reason = self._check_guard(guard, hwnd=hwnd, action=action_spec)
-        if not passed:
-            elapsed_ms = (time.perf_counter() - started) * 1000.0
-            return ActionReceipt(
-                intent_id=intent.intent_id,
-                ok=False,
-                channel_used=self.tier,
-                pre_guard_passed=False,
-                error=reason,
-                elapsed_ms=elapsed_ms,
-            )
-
         from jizaihou.vision.workflow_runner import VisualStepRule
 
         raw_rule = intent.params.get("rule")
@@ -505,6 +503,22 @@ class Tier3VisualFallbackDriver:
             rule = VisualStepRule.from_mapping(raw_rule, default_hwnd=hwnd)
         else:
             rule = VisualStepRule.from_mapping(intent.params, default_hwnd=hwnd)
+        if "ignore_human_yield" in intent.params:
+            rule = replace(rule, ignore_human_yield=intent.params["ignore_human_yield"])
+
+        action_spec = {"operation": intent.operation, "target": intent.target, **intent.params, "ignore_human_yield": rule.ignore_human_yield}
+        passed, reason = self._check_guard(guard, hwnd=hwnd, action=action_spec)
+        if not passed:
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            return ActionReceipt(
+                intent_id=intent.intent_id,
+                ok=False,
+                channel_used=self.tier,
+                pre_guard_passed=False,
+                post_diff={"ignore_human_yield": True} if rule.ignore_human_yield else None,
+                error=reason,
+                elapsed_ms=elapsed_ms,
+            )
 
         wait_timeout_sec = float(intent.params.get("wait_timeout_sec", 0.0))
         poll_interval_sec = float(intent.params.get("poll_interval_sec", 0.1))
@@ -522,6 +536,7 @@ class Tier3VisualFallbackDriver:
             channel_used=self.tier,
             pre_guard_passed=pre_guard_passed,
             output={"hwnd": hwnd, "operation": "visual_rule", "result": summarize_binary(result)},
+            post_diff={"ignore_human_yield": True} if rule.ignore_human_yield else None,
             error=None if ok else str(result.get("error") or "visual_rule did not trigger"),
             elapsed_ms=elapsed_ms,
         )
@@ -607,19 +622,6 @@ class Tier3VisualFallbackDriver:
                     elapsed_ms=elapsed_ms,
                 )
 
-            action_spec = {"operation": intent.operation, "target": intent.target, **intent.params}
-            passed, reason = self._check_guard(guard, hwnd=hwnd, action=action_spec)
-            if not passed:
-                elapsed_ms = (time.perf_counter() - started) * 1000.0
-                return ActionReceipt(
-                    intent_id=intent.intent_id,
-                    ok=False,
-                    channel_used=self.tier,
-                    pre_guard_passed=False,
-                    error=reason,
-                    elapsed_ms=elapsed_ms,
-                )
-
             from jizaihou.vision.workflow_runner import VisualStepRule
 
             raw_rule = intent.params.get("rule")
@@ -629,6 +631,22 @@ class Tier3VisualFallbackDriver:
                 rule = VisualStepRule.from_mapping(raw_rule, default_hwnd=hwnd)
             else:
                 rule = VisualStepRule.from_mapping(intent.params, default_hwnd=hwnd)
+            if "ignore_human_yield" in intent.params:
+                rule = replace(rule, ignore_human_yield=intent.params["ignore_human_yield"])
+
+            action_spec = {"operation": intent.operation, "target": intent.target, **intent.params, "ignore_human_yield": rule.ignore_human_yield}
+            passed, reason = self._check_guard(guard, hwnd=hwnd, action=action_spec)
+            if not passed:
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                return ActionReceipt(
+                    intent_id=intent.intent_id,
+                    ok=False,
+                    channel_used=self.tier,
+                    pre_guard_passed=False,
+                    post_diff={"ignore_human_yield": True} if rule.ignore_human_yield else None,
+                    error=reason,
+                    elapsed_ms=elapsed_ms,
+                )
 
             job_id = str(intent.params.get("job_id") or intent.target or f"watch-{intent.intent_id}").strip()
             interval_sec = float(intent.params.get("interval_sec", 1.0))
@@ -650,7 +668,9 @@ class Tier3VisualFallbackDriver:
                     "operation": "anchor_watch",
                     "watch_action": "start",
                     "job": summarize_binary(job),
+                    **({"ignore_human_yield": True} if rule.ignore_human_yield else {}),
                 },
+                post_diff={"ignore_human_yield": True} if rule.ignore_human_yield else None,
                 elapsed_ms=elapsed_ms,
             )
 
@@ -675,16 +695,20 @@ class Tier3VisualFallbackDriver:
         wait_result = None
         click_coords = None
         budget = intent.params.get("await_user_focus_ms", 0)
+        ignore_human_yield = intent.params.get("ignore_human_yield", False)
         if budget:
             wait_deadline = time.monotonic() + budget / 1000
+        if budget or ignore_human_yield:
             if self._live_guard is None or self._probe is None:
-                raise ValueError("await_user_focus_ms requires a live guard and window probe")
+                raise ValueError("Focus wait or ignore_human_yield requires a live guard and window probe")
             expected = self._probe.get_window_geometry(hwnd)
             if expected is None:
                 return ActionReceipt(intent.intent_id, False, channel_used=self.tier, pre_guard_passed=False, error="Target window not found")
+        if budget or (ignore_human_yield and intent.operation == "window_focus"):
             try:
                 wait_result = self._input_backend.focus_window(hwnd, await_user_focus_ms=budget,
-                    human_guard=self._guard if self._guard is not None else guard, cancel_event=getattr(self._runner, "_global_stop", None))
+                    human_guard=self._guard if self._guard is not None else guard, cancel_event=getattr(self._runner, "_global_stop", None),
+                    **({"ignore_human_yield": True} if ignore_human_yield else {}))
                 if not wait_result.get("focused"):
                     return ActionReceipt(intent.intent_id, False, channel_used=self.tier, pre_guard_passed=False,
                         post_diff=wait_result, error=wait_result["host_hint"], elapsed_ms=(time.perf_counter() - started) * 1000)
@@ -692,13 +716,16 @@ class Tier3VisualFallbackDriver:
                     click_coords = self._resolve_click_coords(hwnd, intent.params, default_query=intent.target)
             except Win32TargetStateError as exc:
                 return self._window_state_failure(intent, exc, started)
+        elif ignore_human_yield and intent.operation == "click":
+            click_coords = self._resolve_click_coords(hwnd, intent.params, default_query=intent.target)
         passed, reason = self._check_guard(guard, hwnd=hwnd, action=action_spec)
-        if passed and budget:
-            passed, reason, _ = self._live_guard.verify_before_dispatch(expected, require_foreground=True)
+        if passed and (budget or ignore_human_yield):
+            passed, reason, _ = self._live_guard.verify_before_dispatch(expected,
+                require_foreground=bool(budget) or intent.operation == "window_focus")
             stop_event = getattr(self._runner, "_global_stop", None)
             if passed and stop_event is not None and stop_event.is_set():
                 passed, reason = False, "Focus wait cancelled"
-            if passed and time.monotonic() >= wait_deadline:
+            if passed and budget and time.monotonic() >= wait_deadline:
                 wait_result.update(focused=False, needs_user_focus=True, reason_code="human_input_active", phase="guards",
                                    waited_ms=budget, retryable=False, fallback_allowed=False)
                 return ActionReceipt(intent.intent_id, False, channel_used=self.tier, pre_guard_passed=False,
@@ -749,6 +776,10 @@ class Tier3VisualFallbackDriver:
                 elapsed_ms=elapsed_ms,
             )
 
+        if intent.params.get("ignore_human_yield", False) or any(
+            isinstance(step, Mapping) and step.get("ignore_human_yield", False) is not False for step in steps
+        ):
+            raise ValueError("ignore_human_yield is unsupported for speculative_batch; use a visual rule")
         results: list[dict[str, Any]] = []
         for idx, step in enumerate(steps):
             if not isinstance(step, Mapping):

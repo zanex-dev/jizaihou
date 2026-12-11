@@ -33,7 +33,7 @@ _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 _MIME = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
          ".json": "application/json; charset=utf-8", ".html": "text/html; charset=utf-8",
          ".svg": "image/svg+xml"}
-_CORE = {"/api/ui/manifest", "/api/status", "/api/targets", "/api/events", "/api/mystes/pulse"}
+_CORE = {"/api/ui/manifest", "/api/status", "/api/targets", "/api/events", "/api/mystes/pulse", "/api/providers/refresh"}
 _RESERVED = {"api", "v1", "health", "state", "events", "chat", "sleep", "mcp", "ui"}
 _SLUG = re.compile(r"[a-z0-9][a-z0-9_-]*\Z")
 _BUILTIN_UI_PLUGINS = (
@@ -195,7 +195,9 @@ class JizaiWebWorkbench:
                         ("GET", "/api/status"): (None, lambda request: self.snapshot()),
                         ("GET", "/api/targets"): (None, lambda request: self.targets()),
                         ("GET", "/api/events"): (None, None),
-                        ("GET", "/api/mystes/pulse"): (None, lambda request: self._pulse())}
+                        ("GET", "/api/mystes/pulse"): (None, lambda request: self._pulse()),
+                        ("POST", "/api/providers/refresh"): ("builtin",
+                            engine.web_request if self._attached_daemon else self._refresh_providers, False)}
         if not self._attached_daemon or self.plugins_disabled:
             if self._attached_daemon:
                 engine.open_web_client()
@@ -415,6 +417,15 @@ class JizaiWebWorkbench:
             ledger.append("target_closed" if closing else "target_registered", {"target_id": target_id})
         self.publish_event("targets", {"target_id": target_id, "kind": "closed" if closing else "registered"})
         return result
+
+    def _refresh_providers(self, request):
+        if request.token_role != "admin":
+            raise HttpJsonError(403, "readonly_token")
+        body = read_json_body(request)
+        if body:
+            raise HttpJsonError(400, "unknown_field")
+        self.engine.refresh_providers()
+        return self.snapshot()
 
     def snapshot(self):
         status = _redact(self.engine.status())

@@ -287,12 +287,16 @@ class HumanYieldGuard:
         near_bottom = y >= (height - 1 - m)
         return (near_left or near_right) and (near_top or near_bottom)
 
-    def check_safe_to_act(self, *, min_idle_sec: float = 0.35) -> tuple[bool, str]:
+    def check_safe_to_act(self, *, min_idle_sec: float = 0.35, ignore_idle: bool = False) -> tuple[bool, str]:
         """Check corner failsafe and human idle threshold before any actuation."""
-        if min_idle_sec < 0.0:
-            raise ValueError("min_idle_sec must be >= 0.0")
         if self.is_corner_failsafe():
             return False, "Corner failsafe triggered: cursor is in screen corner"
+        if type(ignore_idle) is not bool:
+            raise TypeError("ignore_idle must be a boolean")
+        if min_idle_sec < 0.0:
+            raise ValueError("min_idle_sec must be >= 0.0")
+        if ignore_idle:
+            return True, "Safe to act (human idle check explicitly ignored; corner failsafe active)"
         idle = self.get_idle_seconds()
         if idle < min_idle_sec:
             return (

@@ -63,7 +63,8 @@ def register_vision_plugin(workbench):
         if engine.visual_runner is None: raise HttpJsonError(503, "visual_runner_unavailable")
         # Rules and last_result can contain typed text, backend errors or image bytes.
         return [dict(**{key: job.get(key) for key in ("job_id", "interval_sec", "max_runs", "created_at", "status",
-                     "checks", "runs", "last_checked_at", "last_triggered_at")}, hwnd=job["rule"]["hwnd"])
+                     "checks", "runs", "last_checked_at", "last_triggered_at")}, hwnd=job["rule"]["hwnd"],
+                     ignore_human_yield=job["rule"].get("ignore_human_yield", False))
                 for job in engine.visual_runner.list_jobs()]
 
     def rule_params(body, hwnd):
@@ -76,7 +77,7 @@ def register_vision_plugin(workbench):
         params["target_anchor"] = None if target is None else anchor_id(target)
         for aid in [*params["require_anchors"], *params["forbid_anchors"], *([target] if target is not None else [])]:
             engine.anchor_catalog.get(aid)
-        for key, default in (("double", False), ("require_foreground", True)):
+        for key, default in (("double", False), ("require_foreground", True), ("ignore_human_yield", False)):
             params[key] = body.get(key, default)
             if type(params[key]) is not bool: raise HttpJsonError(400, "invalid_" + key)
         for key, default, limit in (("button", "left", 16), ("hotkey", "", 128), ("type_text", "", 4096)):
@@ -126,7 +127,8 @@ def register_vision_plugin(workbench):
                     maximum = body.get("max_runs")
                     params["max_runs"] = None if maximum is None else integer(maximum, 1, 100000, "max_runs")
             arm = None  # One-shot, including failed dispatches.
-            engine.audit_ledger.append("vision_" + action.replace("/", "_"), dict(hwnd=hwnd, operation=operation))
+            metadata = {"ignore_human_yield": True} if params.get("ignore_human_yield", False) else {}
+            engine.audit_ledger.append("vision_" + action.replace("/", "_"), dict(hwnd=hwnd, operation=operation, **metadata))
             scope = CapabilityScope(allowed_paths=(str(Path(engine.kernel.home).resolve()),), allowed_operations=(operation,),
                                     max_tier=ChannelTier.TIER_3_VISUAL_GUI)
             receipt = engine.execute(ActionIntent("vision-" + secrets.token_hex(8), "desktop", operation, str(hwnd), params), scope=scope)
@@ -134,7 +136,7 @@ def register_vision_plugin(workbench):
                 runner = engine.visual_runner
                 with runner._lock: owned_jobs[params["job_id"]] = runner._jobs[params["job_id"]]
             result = receipt.to_dict()
-            return _redact({key: result.get(key) for key in ("ok", "intent_id", "channel_used", "pre_guard_passed", "error")})
+            return _redact({key: result.get(key) for key in ("ok", "intent_id", "channel_used", "pre_guard_passed", "error")} | metadata)
         if action == "frame":
             maximum = integer(body.get("max_dim", 960), 240, 960, "max_dim")
             frame = capture(hwnd)
@@ -193,7 +195,7 @@ def register_vision_plugin(workbench):
     allowed = {"anchors": set(), "frame": {"hwnd", "max_dim"}, "roi-text": {"hwnd", "roi", "lang"},
                "locate": {"hwnd", "anchor_id", "roi"}, "anchors/register": {"hwnd", "anchor_id", "roi", "threshold", "offset"}}
     rule_fields = {"require_anchors", "forbid_anchors", "target_anchor", "button", "double", "hotkey", "type_text",
-                   "max_drift_px", "require_foreground", "min_idle_sec", "scales", "hwnd", "confirm"}
+                   "max_drift_px", "require_foreground", "min_idle_sec", "scales", "hwnd", "confirm", "ignore_human_yield"}
     allowed.update({"watch": set(), "arm": {"hwnd"}, "act": rule_fields | {"wait_timeout_sec"},
                     "watch/start": rule_fields | {"job_id", "interval_sec", "max_runs"}, "watch/cancel": {"hwnd", "job_id", "confirm"}})
 
