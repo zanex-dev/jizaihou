@@ -34,6 +34,18 @@ class Wave6UiTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_static_versions_dir_is_not_served(self):
+        from jizaihou.bridges.web_ui import _safe_file
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "_versions").mkdir()
+            (root / "_versions" / "shell_v1.js").write_text("x", encoding="utf-8")
+            (root / "shell.js").write_text("y", encoding="utf-8")
+            self.assertEqual(_safe_file(root, "shell.js").name, "shell.js")
+            for rel in ("_versions/shell_v1.js", "%5Fversions/shell_v1.js", "plugins/_versions/a.js"):
+                with self.assertRaises(ValueError):
+                    _safe_file(root, rel)
+
     def test_overview_uses_ledger_count_including_broken_chain(self):
         for _ in range(3):
             self.engine.audit_ledger.append("wave6_probe", {})

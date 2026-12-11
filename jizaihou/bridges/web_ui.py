@@ -108,7 +108,9 @@ def _safe_file(root, relative):
     if not isinstance(relative, str):
         raise ValueError("static path must be a string")
     relative = unquote(relative)
-    if not relative or any(p in {"", ".", ".."} for p in relative.split("/")) or "\\" in relative or ":" in relative:
+    # `_versions/` 为留底冷备目录，禁止经静态路由外泄
+    if (not relative or any(p in {"", ".", "..", "_versions"} for p in relative.split("/"))
+            or "\\" in relative or ":" in relative):
         raise ValueError("unsafe static path")
     path = (root / relative).resolve()
     if not path.is_relative_to(root.resolve()) or not path.is_file() or path.suffix.lower() not in _MIME:
