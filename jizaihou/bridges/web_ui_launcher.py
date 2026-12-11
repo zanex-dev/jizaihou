@@ -101,13 +101,14 @@ def register_launcher_plugin(workbench):
                 raise HttpJsonError(400, "invalid_scan")
             found = engine.discover_cdp_targets(ports, timeout=timeout)
             targets = []
+            diagnostics = [target for target in found if target.get("reason_code")]
             for target in found:
                 value = target.get("webSocketDebuggerUrl") or target.get("ws_url")
                 try: url = ws_url(value)
                 except HttpJsonError: continue  # Discovery may include remote or non-page entries.
                 if urlsplit(url).query: continue  # Credential-bearing URLs are never echoed to the browser.
                 targets.append(dict(title=_redact(redact_audit(target.get("title", ""))), ws_url=url))
-            return dict(targets=targets)
+            return dict(targets=targets, diagnostics=_redact(redact_audit(diagnostics)))
         if action == "cdp/mount":
             sid = text(body.get("slot_id"), limit=128)
             if not re.fullmatch(r"[\w.-]+", sid): raise HttpJsonError(400, "invalid_slot_id")

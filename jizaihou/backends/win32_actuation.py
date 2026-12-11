@@ -8,9 +8,12 @@ from ctypes import wintypes
 from dataclasses import dataclass
 import struct
 import sys
+import time
 from typing import Any
 
 from jizaihou.channels.tier3_visual import RgbaFrame
+
+_USER_FOCUS_IDLE_SECONDS = 0.8
 
 # Virtual desktop system metrics (multi-monitor, may include negative left/top)
 SM_XVIRTUALSCREEN = 76
@@ -771,12 +774,20 @@ class Win32InputBackend:
         show(hwnd_arg, 9)  # SW_RESTORE; return value reports prior visibility, not success.
         return {"hwnd": hwnd_val, "restored": not is_window_minimized(hwnd_val, user32)}
 
-    def focus_window(self, hwnd: int) -> dict[str, Any]:
+    def focus_window(self, hwnd: int, *, await_user_focus_ms: int = 0, human_guard: Any = None, cancel_event: Any = None) -> dict[str, Any]:
+        if type(await_user_focus_ms) is not int or not 0 <= await_user_focus_ms <= 30000:
+            raise ValueError("await_user_focus_ms must be an integer between 0 and 30000")
+        if await_user_focus_ms and not all(callable(getattr(human_guard, name, None)) for name in ("is_corner_failsafe", "get_idle_seconds")):
+            raise ValueError("await_user_focus_ms requires a human-input guard")
+        started = time.monotonic()
         hwnd_val = _validate_hwnd(hwnd)
         user32, _ = _load_win32_user32_gdi32()
         hwnd_arg = wintypes.HWND(hwnd_val)
         if not user32.IsWindow(hwnd_arg):
             raise ValueError(f"Window handle does not exist: {hwnd_val}")
+        if await_user_focus_ms and ((cancel_event is not None and cancel_event.is_set()) or human_guard.is_corner_failsafe()):
+            return {"hwnd": hwnd_val, "focused": False, "needs_user_focus": True, "reason_code": "human_yield",
+                    "host_hint": "Focus wait cancelled or corner failsafe triggered", "waited_ms": 0, "phase": "focus"}
         if is_window_minimized(hwnd_val, user32):
             self.restore_window(hwnd_val)
         focus = getattr(user32, "SetForegroundWindow", None)
@@ -784,8 +795,35 @@ class Win32InputBackend:
             focus(hwnd_arg)
         foreground = user32.GetForegroundWindow()
         focused = int(getattr(foreground, "value", foreground) or 0) == hwnd_val
+        if await_user_focus_ms:
+            phase, reason = "focus", "foreground_lock"
+            deadline = started + await_user_focus_ms / 1000
+            while True:
+                if (cancel_event is not None and cancel_event.is_set()) or human_guard.is_corner_failsafe():
+                    reason = "human_yield"
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    reason = "human_input_active" if phase == "idle" else "foreground_lock"
+                    break
+                foreground = user32.GetForegroundWindow()
+                focused = int(getattr(foreground, "value", foreground) or 0) == hwnd_val
+                if phase == "idle" and not focused:
+                    reason = "foreground_lock"
+                    break
+                if focused:
+                    phase = "idle"
+                    if human_guard.get_idle_seconds() >= _USER_FOCUS_IDLE_SECONDS and time.monotonic() < deadline:
+                        return {"hwnd": hwnd_val, "focused": True, "waited_ms": (time.monotonic() - started) * 1000, "phase": "ready"}
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(0.1, remaining))
+            return {"hwnd": hwnd_val, "focused": False, "needs_user_focus": True, "reason_code": reason,
+                    "host_hint": "Focus wait stopped; bring the target to the foreground and leave input idle, then retry",
+                    "waited_ms": min(await_user_focus_ms, (time.monotonic() - started) * 1000), "phase": phase,
+                    "retryable": False, "fallback_allowed": False}
         return {"hwnd": hwnd_val, "focused": focused, **({} if focused else {
-            "reason_code": "foreground_lock", "host_hint": "Windows OS foreground lock blocked focus; manually bring the target to the foreground."})}
+            "reason_code": "foreground_lock", "needs_user_focus": True, "host_hint": "Windows OS foreground lock blocked focus; manually bring the target to the foreground."})}
 
     def _dispatch_inputs(self, user32: Any, inputs: list[_INPUT]) -> int:
         if not inputs:

@@ -201,12 +201,15 @@ class Tier3VisualFallbackDriver:
         *,
         guard: Any = None,
         runner: VisualAnchorRunner | None = None,
+        live_guard: Any = None,
+        probe: Any = None,
     ) -> None:
         self._capture_backend = capture_backend
         self._input_backend = input_backend
         self._grounder = grounder
         self._guard = guard
         self._runner = runner
+        self._live_guard, self._probe = live_guard, probe
 
     @property
     def runner(self) -> VisualAnchorRunner | None:
@@ -225,6 +228,11 @@ class Tier3VisualFallbackDriver:
 
     def execute(self, intent: ActionIntent) -> ActionReceipt:
         started = time.perf_counter()
+        budget = intent.params.get("await_user_focus_ms", 0)
+        if type(budget) is not int or not 0 <= budget <= 30000:
+            raise ValueError("await_user_focus_ms must be an integer between 0 and 30000")
+        if budget and intent.operation not in ("window_focus", "click", "type_text", "key_press", "hotkey"):
+            raise ValueError("await_user_focus_ms requires a single foreground action")
         if not self.supports(intent):
             raise UnsupportedChannelError(
                 f"Tier3VisualFallbackDriver does not support operation {intent.operation!r}",
@@ -391,6 +399,7 @@ class Tier3VisualFallbackDriver:
         action_name: str,
         step: Mapping[str, Any],
         default_query: str = "",
+        *, click_coords: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
         if self._input_backend is None:
             raise UnsupportedChannelError(
@@ -420,7 +429,7 @@ class Tier3VisualFallbackDriver:
                 raise UnsupportedChannelError("Backend does not support background_message", tier=self.tier, operation=action_name) from exc
 
         if action_name == "click":
-            x, y = self._resolve_click_coords(hwnd, step, default_query=default_query)
+            x, y = click_coords if click_coords is not None else self._resolve_click_coords(hwnd, step, default_query=default_query)
             button = str(step.get("button", "left"))
             res = dict(self._input_backend.click(hwnd, x, y, button=button, **kwargs))
             res.setdefault("x", x)
@@ -662,7 +671,38 @@ class Tier3VisualFallbackDriver:
         started: float,
     ) -> ActionReceipt:
         action_spec = {**intent.params, "operation": intent.operation, "target": intent.target}
+        from jizaihou.backends.win32_actuation import Win32TargetStateError
+        wait_result = None
+        click_coords = None
+        budget = intent.params.get("await_user_focus_ms", 0)
+        if budget:
+            wait_deadline = time.monotonic() + budget / 1000
+            if self._live_guard is None or self._probe is None:
+                raise ValueError("await_user_focus_ms requires a live guard and window probe")
+            expected = self._probe.get_window_geometry(hwnd)
+            if expected is None:
+                return ActionReceipt(intent.intent_id, False, channel_used=self.tier, pre_guard_passed=False, error="Target window not found")
+            try:
+                wait_result = self._input_backend.focus_window(hwnd, await_user_focus_ms=budget,
+                    human_guard=self._guard if self._guard is not None else guard, cancel_event=getattr(self._runner, "_global_stop", None))
+                if not wait_result.get("focused"):
+                    return ActionReceipt(intent.intent_id, False, channel_used=self.tier, pre_guard_passed=False,
+                        post_diff=wait_result, error=wait_result["host_hint"], elapsed_ms=(time.perf_counter() - started) * 1000)
+                if intent.operation == "click":
+                    click_coords = self._resolve_click_coords(hwnd, intent.params, default_query=intent.target)
+            except Win32TargetStateError as exc:
+                return self._window_state_failure(intent, exc, started)
         passed, reason = self._check_guard(guard, hwnd=hwnd, action=action_spec)
+        if passed and budget:
+            passed, reason, _ = self._live_guard.verify_before_dispatch(expected, require_foreground=True)
+            stop_event = getattr(self._runner, "_global_stop", None)
+            if passed and stop_event is not None and stop_event.is_set():
+                passed, reason = False, "Focus wait cancelled"
+            if passed and time.monotonic() >= wait_deadline:
+                wait_result.update(focused=False, needs_user_focus=True, reason_code="human_input_active", phase="guards",
+                                   waited_ms=budget, retryable=False, fallback_allowed=False)
+                return ActionReceipt(intent.intent_id, False, channel_used=self.tier, pre_guard_passed=False,
+                    post_diff=wait_result, error="Focus wait budget exhausted before dispatch", elapsed_ms=(time.perf_counter() - started) * 1000)
         if not passed:
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             return ActionReceipt(
@@ -674,9 +714,8 @@ class Tier3VisualFallbackDriver:
                 elapsed_ms=elapsed_ms,
             )
 
-        from jizaihou.backends.win32_actuation import Win32TargetStateError
         try:
-            result = self._dispatch_action(hwnd, intent.operation, intent.params, default_query=intent.target)
+            result = wait_result if wait_result is not None and intent.operation == "window_focus" else self._dispatch_action(hwnd, intent.operation, intent.params, default_query=intent.target, click_coords=click_coords)
         except Win32TargetStateError as exc:
             return self._window_state_failure(intent, exc, started)
         ok = result.get("focused", result.get("restored", True)) is not False
@@ -686,7 +725,7 @@ class Tier3VisualFallbackDriver:
             ok=ok,
             channel_used=self.tier,
             output={"hwnd": hwnd, "operation": intent.operation, "result": summarize_binary(result)},
-            post_diff=result if not ok else None,
+            post_diff=result if not ok else wait_result,
             error=str(result.get("host_hint") or "Window state change failed") if not ok else None,
             elapsed_ms=elapsed_ms,
         )
