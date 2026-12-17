@@ -20,7 +20,7 @@ from jizaihou.protocol.run_events import RunEventBridge
 class RunsTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True); self.addCleanup(temp.cleanup)
-        self.home = Path(temp.name)
+        self.home = Path(temp.name).resolve()
         self.engine = JizaiEngine(home=self.home, load_plugins=False, drivers=[]); self.addCleanup(self.engine.close)
         self.bridge = RunEventBridge(self.engine.kernel.storage, recover_on_init=False)
         self.runner = Mock(); self.runner._jobs = {}; self.runner.bridge = self.bridge; self.runner._lock = threading.RLock()

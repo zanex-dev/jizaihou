@@ -55,7 +55,8 @@ def register_analyzer_plugin(workbench):
     def relative(value, root):
         path = Path(value)
         if path.is_absolute():
-            return path.relative_to(root).as_posix() if path.is_relative_to(root) else "[external]"
+            resolved = path.resolve()
+            return resolved.relative_to(root).as_posix() if resolved.is_relative_to(root) else "[external]"
         return value if ".." not in path.parts else "[external]"
 
     def dispatch(request, action, body):

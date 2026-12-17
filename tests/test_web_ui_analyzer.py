@@ -16,7 +16,7 @@ class AnalyzerTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.repo = self.root / "repo"; self.repo.mkdir()
         (self.repo / "game.py").write_text("raise RuntimeError('source must never execute')\nhealth = 100\ndef heal(amount):\n    return amount + health\n", encoding="utf-8")
         self.engine = JizaiEngine(home=self.root / "home", load_plugins=False, drivers=[])

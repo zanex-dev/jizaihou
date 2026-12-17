@@ -21,7 +21,7 @@ from jizaihou.signal.recorder import ScopeFlightRecorder
 class SignalLabTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True); self.addCleanup(temp.cleanup)
-        self.home = Path(temp.name)
+        self.home = Path(temp.name).resolve()
         self.engine = JizaiEngine(home=self.home, load_plugins=False, drivers=[]); self.addCleanup(self.engine.close)
         with patch("jizaihou.bridges.web_ui._BUILTIN_UI_PLUGINS", ()):
             self.ui = JizaiWebWorkbench(self.engine, token="admin", read_only_token="reader")

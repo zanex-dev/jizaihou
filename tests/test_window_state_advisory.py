@@ -174,7 +174,11 @@ class WindowStateAdvisoryTests(unittest.TestCase):
         self.api.IsWindowVisible = lambda hwnd: True
         self.api.GetWindowTextLengthW = lambda hwnd: 1
         self.api.EnumWindows = lambda callback, _: callback(7, 0)
-        with patch('jizaihou.engine.sys.platform', 'win32'), patch.object(ctypes, 'windll', SimpleNamespace(user32=self.api), create=True):
+        with (
+            patch('jizaihou.engine.sys.platform', 'win32'),
+            patch.object(ctypes, 'windll', SimpleNamespace(user32=self.api), create=True),
+            patch.object(ctypes, 'WINFUNCTYPE', lambda *args: (lambda fn: fn), create=True),
+        ):
             for minimized in (True, False, None):
                 self.api.IsIconic = (lambda hwnd: minimized) if minimized is not None else None
                 self.assertIs(engine.list_windows()[0]['is_minimized'], bool(minimized))

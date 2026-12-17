@@ -16,6 +16,8 @@ from jizaihou.bridges.web_ui import JizaiWebWorkbench
 from jizaihou.bridges.web_ui_observe import register_observe_plugin
 from jizaihou.core.contracts import ActionReceipt, ChannelTier, OriginTrust, SemanticNode
 
+_NODE_EXE = shutil.which("node")
+
 
 class ObserveUiTests(unittest.TestCase):
     def setUp(self):
@@ -268,7 +270,7 @@ class ObserveUiTests(unittest.TestCase):
         for term in ("registerPanel", "registerPopout", "window-inspector", "textContent", "document.hidden", "clearInterval"):
             self.assertIn(term, self.request("/plugins/observe.js")[1])
 
-    @unittest.skipUnless(shutil.which("node"), "Node required for DOM runtime probe")
+    @unittest.skipUnless(_NODE_EXE, "Node required for DOM runtime probe")
     def test_frontend_xss_diff_filters_timers_and_late_responses(self):
         module = (Path(__file__).resolve().parents[1] / "jizaihou/bridges/ui_assets/plugins/observe.js").read_text(encoding="utf-8")
         script = r'''
@@ -430,7 +432,7 @@ const countActions = actions.length;
 await find(admin, 'button', '执行 COM 探测').onclick(); await flush(); assert.equal(actions.length, countActions);
 assert(admin.textContent.includes('请先布防')); cleanAdmin(); assert.equal(timers.size, 0);
 '''.replace('MODULE', json.dumps(module))
-        result = subprocess.run([shutil.which("node"), "--input-type=module", "-"],
+        result = subprocess.run([_NODE_EXE, "--input-type=module", "-"],
                                 input=script, text=True, encoding="utf-8", capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
