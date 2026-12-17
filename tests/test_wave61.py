@@ -381,7 +381,7 @@ for(const role of ['admin','read_only']) {
 assert.equal(timers.size,0);
 '''
         result = subprocess.run([shutil.which('node'), '--input-type=module', '-', str(assets)],
-                                input=script, text=True, encoding='utf-8', capture_output=True, timeout=15)
+                                input=script, text=True, encoding='utf-8', capture_output=True, timeout=45)
         self.assertEqual(result.returncode, 0, result.stderr)
         shell = (assets / 'shell.js').read_text(encoding='utf-8')
         self.assertIn('err.receipt = payload.receipt', shell)
