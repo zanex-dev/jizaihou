@@ -8,6 +8,15 @@
 
 ---
 
+## [Unreleased]
+
+### 修复与 CI
+- **跨平台 CI 与单测确定性加固（`jizaihou/bridges/web_ui.py`、`tests/`）**：
+  - 修复 Windows 8.3 短临时目录路径解析与 Linux 平台/`WINFUNCTYPE` 测试桩兼容问题。
+  - 放宽 Windows CI 环境下 `test_wave61` 的 Node ESM 冷启动超时阈值，并在 `trainer_write` 速率限制契约测试中冻结单调时钟，消除云端 runner 调度抖动。
+
+---
+
 ## [0.10.0] - 2026-12-17 — 15 面板回环 Web 工作台、原生进程内存槽与 WAL 恢复、共享引擎 Daemon、`mcp-desktop` 与「映界」壳层
 
 基于 Python `>= 3.15` 纯标准库（`dependencies = []`）的重大演进版本：将 **`jizaihou`（自在法）** 从纯桥接微内核全面扩展为完整的本机操作工作台，集成守卫式原生进程内存扫描、写前 WAL 恢复、鉴权共享引擎 Daemon、桌面专属 MCP 档位（`jizai mcp-desktop`）、实机宿主发现/让权增强与 **Between（映界 / 两个窗口之间）** 界面壳层（裸核与全插件双模式 **`1,006/1,006` 项单测在 `-W error::ResourceWarning` 下全绿通过**）。
@@ -35,7 +44,7 @@
 - **Tier 2 UIA 默认切换混合后端并禁止静默降级（`engine.py`、`channels/tier2_uia.py`、`backends/win32_uia.py`）**：默认切换为 `Win32HybridUiaBackend`（COM STA 优先），遇 `fallback_allowed=False` 或 `execution_state="outcome_unknown"` 时严格上抛，不再静默回落原生句柄。
 - **`JRP/1.1` 动态握手方法宣告与 Web Trainer 远程能力感知（`protocol/jrp.py`、`bridges/web_ui_trainer.py`、`ui_assets/plugins/trainer.js`）**：`jrp.handshake` 按实际 `event_bridge` 挂载与 `readonly` 状态动态宣告 `jrp.listen` / `jrp.snapshot` / `jrp.respond`；Web Trainer 以白名单缓存净化后的能力摘要（不泄令牌与端点）、按能力启禁用控件，并重构双栏舞台、支持批量路径读取、浮点容差、一键锁回只读与 IME 输入保护。
 
-### 修复与验证
+### 修复、安全与验证
 - **阻断静态路由暴露 `_versions/` 备份（`bridges/web_ui.py`）**：工作台静态资产路由硬拒绝任何 `_versions/` 历史留底路径访问（`45834b6`）。
 - **全量回归验证**：`JIZAIHOU_DISABLE_PLUGINS=1` 与 `JIZAIHOU_DISABLE_PLUGINS=0` 双模式 **`1,006/1,006` 项单测全绿**（零 `ResourceWarning`），`jizai signal audit`（73 组 / 36,343 行零泄露）与 `jizai signal bench`（`within_budget=true`）全部通过。
 

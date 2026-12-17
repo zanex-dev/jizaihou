@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [Unreleased]
+
+### Fixed & CI
+- **Cross-Platform CI & Deterministic Test Stability (`jizaihou/bridges/web_ui.py`, `tests/`)**:
+  - Resolved Windows 8.3 short temp paths and Linux platform/`WINFUNCTYPE` mocks in web/CI tests.
+  - Raised Node ESM cold-start timeout in `test_wave61` for Windows CI runners and froze the monotonic clock in the `trainer_write` rate-limit contract test to eliminate runner jitter.
+
+---
+
 ## [0.10.0] - 2026-12-17 — Loopback 15-Panel Web Workbench, Native Memory Slot & WAL, Shared Engine Daemon, `mcp-desktop` & Between Shell
 
 Major capability release on Python `>= 3.15` pure standard library (`dependencies = []`), expanding **`jizaihou` (自在法)** from a core bridge microkernel into a complete local operator workbench with guarded native process memory scanning, write-ahead WAL recovery, authenticated shared-engine daemon RPC, desktop-scoped MCP (`jizai mcp-desktop`), real-host browser/focus ergonomics, and the **Between (映界)** shell (**1,006/1,006 dual-mode tests passing with `-W error::ResourceWarning`**).
@@ -35,7 +44,7 @@ Major capability release on Python `>= 3.15` pure standard library (`dependencie
 - **Tier 2 UIA Hybrid Default & Strict Fallback Guard (`engine.py`, `channels/tier2_uia.py`, `backends/win32_uia.py`)**: Switched default Tier 2 UIA backend to `Win32HybridUiaBackend` (COM STA first) and strictly re-raise when `fallback_allowed=False` or `execution_state="outcome_unknown"` instead of silently degrading to native handles.
 - **Dynamic `JRP/1.1` Handshake & Remote-Capability-Aware Trainer (`protocol/jrp.py`, `bridges/web_ui_trainer.py`, `ui_assets/plugins/trainer.js`)**: `jrp.handshake` now advertises `jrp.listen` / `jrp.snapshot` / `jrp.respond` dynamically based on actual `event_bridge` and `readonly` state; the Web Trainer caches sanitized capability summaries (never leaking tokens/endpoints), adapts controls dynamically, and adds two-column staging, batch path reads, float tolerance, quick relock, and IME composition protection.
 
-### Fixed & Security
+### Fixed, Security & Verification
 - **Static `_versions` Backup Route Denial (`bridges/web_ui.py`)**: Hard-refused serving `_versions/` historical backup directories from workbench static asset routes (`45834b6`).
 - **Verification**: Verified **1,006/1,006 tests passing** in both `JIZAIHOU_DISABLE_PLUGINS=1` and `JIZAIHOU_DISABLE_PLUGINS=0` modes under `-W error::ResourceWarning`, plus `jizai signal audit` (73 episodes / 36,343 lines, 0 clean-room leaks) and `jizai signal bench` (`within_budget=true`).
 
