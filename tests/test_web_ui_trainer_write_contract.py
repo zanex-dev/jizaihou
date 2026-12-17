@@ -478,33 +478,34 @@ class TrainerWriteContractTests(unittest.TestCase):
         slot_b = self.attach(456)
         self.make_writable(slot_a)
         self.make_writable(slot_b)
-        tok_a, _ = self.arm(slot_a)
-        tok_b, _ = self.arm(slot_b)
+        with patch("jizaihou.bridges.web_ui_trainer_write.time.monotonic", return_value=1000.0):
+            tok_a, _ = self.arm(slot_a)
+            tok_b, _ = self.arm(slot_b)
 
-        statuses = []
-        errors = []
-        for idx in range(25):
-            code, data = self.write_request(
+            statuses = []
+            errors = []
+            for idx in range(25):
+                code, data = self.write_request(
+                    "mutate",
+                    "POST",
+                    {"target": slot_a, "path": "0x1000:i32", "value": idx + 1, "value_type": "i32"},
+                    arm_token=tok_a,
+                )
+                statuses.append(code)
+                if code == 429:
+                    errors.append(data.get("error"))
+
+            self.assertIn(200, statuses)
+            self.assertIn(429, statuses)
+            self.assertTrue(all(err == "rate_limited" for err in errors), errors)
+
+            code_b, data_b = self.write_request(
                 "mutate",
                 "POST",
-                {"target": slot_a, "path": "0x1000:i32", "value": idx + 1, "value_type": "i32"},
-                arm_token=tok_a,
+                {"target": slot_b, "path": "0x2000:i32", "value": 777, "value_type": "i32"},
+                arm_token=tok_b,
             )
-            statuses.append(code)
-            if code == 429:
-                errors.append(data.get("error"))
-
-        self.assertIn(200, statuses)
-        self.assertIn(429, statuses)
-        self.assertTrue(all(err == "rate_limited" for err in errors), errors)
-
-        code_b, data_b = self.write_request(
-            "mutate",
-            "POST",
-            {"target": slot_b, "path": "0x2000:i32", "value": 777, "value_type": "i32"},
-            arm_token=tok_b,
-        )
-        self.assertEqual(code_b, 200, data_b)
+            self.assertEqual(code_b, 200, data_b)
 
     def test_08_audit_chain_records_successful_write(self):
         target = self.attach(123)
