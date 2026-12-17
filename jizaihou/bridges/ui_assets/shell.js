@@ -128,6 +128,7 @@ const target = {
     if (typeof value !== 'string' || currentTarget === value) return;
     currentTarget = value;
     $('target').value = value;
+    if (value && $('target').value !== value) refreshTargets(undefined, true).catch(report);
     targetListeners.forEach(listener => listener(value));
     if (broadcast) channel.postMessage({type: 'target', value});
   },
@@ -172,7 +173,14 @@ function openPopout(id, params = {}) {
   url.hash = new URLSearchParams({token, theme: themeState.id, preset: themeState.preset, quiet: themeState.quiet});
   return window.open(url.href, `jizai-${id}`, 'popup=yes,width=720,height=820');
 }
-const ctx = {api, subscribeSSE, target, theme, openPopout, registerPanel, registerPopout, registerCommand, kit,
+function hasPanel(id) {
+  return !popoutId && typeof id === 'string' && panels.has(id);
+}
+async function navigate(id, prefill) {
+  if (!hasPanel(id)) throw new Error('Unavailable panel: ' + id);
+  await showView(id, false, prefill);
+}
+const ctx = {navigate, hasPanel, api, subscribeSSE, target, theme, openPopout, registerPanel, registerPopout, registerCommand, kit,
   registerTheme, registerTopbarWidget, get manifest() { return manifest; }};
 
 channel.onmessage = ({data}) => {
@@ -208,23 +216,31 @@ function options(select, entries, value) {
   }));
   select.value = value;
 }
+const presetNames = new Map([
+  ['bare', '工程裸皮'], ['moss-tactical', '苔绿 · 战术'], ['endfield-paper', '终末地 · 纸白'],
+  ['monet-linen', '莫奈 · 亚麻'], ['phantom-crimson', '幻影 · 绯红'],
+  ['between-light', '映界 · 白昼'], ['between-night', '映界 · 曜夜']
+]);
 function updateThemeControls() {
   options($('theme'), [...themes].map(([id, spec]) => [id, spec.title]), themeState.id);
-  options($('preset'), (themes.get(themeState.id)?.presets || []).map(id => [id, id]), themeState.preset);
+  options($('preset'), (themes.get(themeState.id)?.presets || []).map(id => [id, presetNames.get(id) || id]), themeState.preset);
   $('quiet').checked = themeState.quiet;
 }
+$('appearance').onclick = () => $('appearance-dialog').showModal();
+$('spotlight').onclick = openPalette;
 $('theme').onchange = event => theme.set({...theme.get(), id: event.target.value});
 $('preset').onchange = event => theme.set({...theme.get(), preset: event.target.value});
 $('quiet').onchange = event => theme.set({...theme.get(), quiet: event.target.checked});
 $('target').onchange = event => target.set(event.target.value);
 
-async function showView(id, isPopout = false) {
+async function showView(id, isPopout = false, prefill) {
   const spec = (isPopout ? popouts : panels).get(id);
   if (!spec) throw new Error(`Unavailable ${isPopout ? 'popout' : 'panel'}: ${id}`);
   if (typeof viewCleanup === 'function') viewCleanup();
   viewCleanup = null;
   const container = document.createElement('div');
   $('main').replaceChildren(container);
+  $('main').scrollTop = 0;
   $('view-title').textContent = spec.title;
   document.title = `${spec.title} · 自在法`;
   for (const button of $('panels').querySelectorAll('button[data-panel]')) {
@@ -232,7 +248,7 @@ async function showView(id, isPopout = false) {
     else button.removeAttribute('aria-current');
     if (button.dataset.panel === id) button.closest('details').open = true;
   }
-  const cleanup = await spec.mount(ctx, container);
+  const cleanup = await spec.mount(ctx, container, prefill);
   if (!closed && $('main').firstElementChild === container) viewCleanup = cleanup;
   else if (typeof cleanup === 'function') cleanup();
 }
@@ -278,30 +294,36 @@ async function boot() {
     ['扩展面板', []]
   ];
   const sortedPanels = [...panels].sort((a, b) => (a[1].order ?? 100) - (b[1].order ?? 100));
-  for (const [title, ids] of groups) {
+  const shortNames = ['观测', '修改', '运行', '审计', '扩展'];
+  for (const [index, [title, ids]] of groups.entries()) {
     const entries = sortedPanels.filter(([id]) => ids.includes(id) ||
       (title === '扩展面板' && !groups.some(([, members]) => members.includes(id))));
     if (!entries.length) continue;
     const group = document.createElement('details'), summary = document.createElement('summary');
     const items = document.createElement('div');
-    group.className = 'jz-nav-group'; group.open = true;
-    summary.textContent = title; items.className = 'jz-nav-items';
+    group.className = 'jz-nav-group'; group.open = !popoutId && entries.some(([id]) => id === sortedPanels[0][0]);
+    const name = document.createElement('span'), short = document.createElement('span'), count = document.createElement('span');
+    name.textContent = title; short.textContent = shortNames[index]; count.textContent = String(entries.length);
+    summary.title = title; summary.append(name, short, count); items.className = 'jz-nav-items';
     group.append(summary, items); $('panels').append(group);
     for (const [id, spec] of entries) {
       const button = document.createElement('button');
       const icon = document.createElement('span'), label = document.createElement('span');
       icon.className = 'jz-nav-icon'; icon.setAttribute('aria-hidden', 'true');
-      icon.textContent = spec.icon?.length === 1 ? spec.icon : spec.title.slice(0, 1);
+      const glyph = $('nav-icons').content.getElementById('nav-' + id);
+      if (glyph) icon.append(glyph);
+      else icon.textContent = spec.icon?.length === 1 ? spec.icon : spec.title.slice(0, 1);
       label.textContent = spec.title; button.append(icon, label);
       button.title = spec.title;
       button.setAttribute('aria-label', spec.title);
       button.dataset.panel = id;
-      button.onclick = () => showView(id).catch(report);
+      button.onclick = () => navigate(id).catch(report);
       items.append(button);
     }
   }
-  for (const spec of widgets.values()) {
+  for (const [id, spec] of widgets) {
     const host = document.createElement('span');
+    host.dataset.widget = id;
     $('widgets').append(host);
     try {
       const cleanup = await spec.mount(ctx, host);
@@ -320,6 +342,7 @@ const commands = new Map(), hotkeys = new Map();
 const paletteDialog = document.createElement('dialog'), paletteInput = document.createElement('input');
 const paletteList = document.createElement('div');
 paletteDialog.className = 'jz-palette'; paletteDialog.setAttribute('aria-label', '命令面板');
+paletteInput.placeholder = '搜索命令、面板或目标';
 paletteInput.setAttribute('aria-label', '搜索命令'); paletteList.setAttribute('role', 'listbox');
 paletteDialog.append(paletteInput, paletteList); document.body.append(paletteDialog);
 let paletteIndex = 0, previousFocus = null, pendingCommand = '';
@@ -353,14 +376,25 @@ function renderPalette() {
   paletteIndex = Math.max(0, Math.min(paletteIndex, matches.length - 1));
   paletteList.replaceChildren(...matches.slice(0, 100).map(([id, spec], index) => {
     const button = document.createElement('button'); button.type = 'button';
-    button.textContent = (pendingCommand === id ? '再次回车确认 · ' : '') + spec.group + ' · ' + spec.title;
+    const group = document.createElement('span');
+    group.textContent = spec.group;
+    button.textContent = (pendingCommand === id ? '再次回车确认 · ' : '') + spec.title;
+    button.append(group);
     button.setAttribute('role', 'option'); button.setAttribute('aria-selected', String(index === paletteIndex));
     button.onclick = () => executeCommand(id); return button;
   }));
+  if (!matches.length) {
+    const empty = document.createElement('p');
+    empty.textContent = '没有匹配的命令，试试其他关键词';
+    paletteList.append(empty);
+  } else if (paletteDialog.open) {
+    paletteList.children[paletteIndex].scrollIntoView?.({block: 'nearest'});
+  }
 }
 function openPalette() {
   previousFocus = document.activeElement; paletteInput.value = ''; paletteIndex = 0; pendingCommand = '';
-  renderPalette(); if (!paletteDialog.open) paletteDialog.showModal(); paletteInput.focus();
+  if (!paletteDialog.open) paletteDialog.showModal();
+  renderPalette(); paletteInput.focus();
 }
 function closePalette() {
   paletteDialog.close(); pendingCommand = ''; previousFocus?.focus();
@@ -374,6 +408,7 @@ async function executeCommand(id) {
 }
 paletteInput.addEventListener('input', () => { paletteIndex = 0; pendingCommand = ''; renderPalette(); });
 paletteInput.addEventListener('keydown', event => {
+  if (event.isComposing) return;
   if (event.key === 'Escape') { event.preventDefault(); closePalette(); }
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
     event.preventDefault(); pendingCommand = ''; paletteIndex += event.key === 'ArrowDown' ? 1 : -1; renderPalette();
@@ -393,17 +428,17 @@ window.addEventListener('keydown', event => {
 });
 
 function registerBuiltinCommands() {
-  for (const [id, spec] of panels) registerCommand('panel:' + id, {title: spec.title, group: '面板', run: () => showView(id)});
+  for (const [id, spec] of panels) registerCommand('panel:' + id, {title: spec.title, group: '面板', when: () => hasPanel(id), run: () => navigate(id)});
   for (const [id, spec] of popouts) registerCommand('popout:' + id, {title: spec.title, group: '弹窗', run: () => openPopout(id)});
   for (const [id, spec] of themes) for (const preset of spec.presets)
-    registerCommand('preset:' + id + ':' + preset, {title: preset, group: '主题预设', run: () => theme.set({...theme.get(), id, preset})});
+    registerCommand('preset:' + id + ':' + preset, {title: presetNames.get(preset) || preset, group: '主题预设', run: () => theme.set({...theme.get(), id, preset})});
   registerCommand('theme:quiet', {title: '切换安静模式', group: '显示', run: () => theme.set({...theme.get(), quiet: !theme.get().quiet})});
   const active = id => manifest.plugins.some(p => p.id === id && p.status === 'active');
   const admin = () => manifest.auth_role === 'admin' && !manifest.read_only && active('trainer_write');
   registerCommand('targets:register', {title: '+ 注册目标', group: '目标管理', when: canManageTargets, run: () => openTargetDialog(false)});
   registerCommand('targets:close', {title: '× 关闭当前目标', group: '目标管理', when: () => canManageTargets() && Boolean(target.get()), run: () => openTargetDialog(true)});
   registerCommand('trainer:recover', {title: '查看 WAL 恢复预览', group: '运维',
-    when: () => admin() && active('wal') && panels.has('audit'), run: () => showView('audit')});
+    when: () => admin() && active('wal') && hasPanel('audit'), run: () => navigate('audit')});
   registerCommand('trainer:panic', {title: 'PANIC 停止冻结并撤防', group: '运维', confirm: true, when: admin,
     run: () => api('/api/trainer/write/panic', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'})});
   registerCommand('trainer:lock-readonly', {title: '当前槽位切回只读', group: '运维', when: () => admin() && Boolean(target.get()),
@@ -419,7 +454,7 @@ function registerBuiltinCommands() {
 
 function canManageTargets() { return manifest?.auth_role === 'admin' && !manifest.read_only; }
 let targetRefresh = 0;
-async function refreshTargets(preferred) {
+async function refreshTargets(preferred, keepUnknown = false) {
   const version = ++targetRefresh;
   const result = await api('/api/targets');
   if (closed || version !== targetRefresh) return;
@@ -429,7 +464,7 @@ async function refreshTargets(preferred) {
   const wanted = preferred ?? target.get();
   const selected = result.targets.some(item => item.target_id === wanted) ? wanted : '';
   options($('target'), [['', '未选择目标'], ...result.targets.map(t => [t.target_id, t.app_name || t.target_id])], selected);
-  target.set(selected);
+  if (selected || !keepUnknown) target.set(selected);
 }
 let targetDialog, targetFields, targetConfirm, targetError, closingTarget;
 function openTargetDialog(closing) {
@@ -444,8 +479,15 @@ function openTargetDialog(closing) {
 }
 function mountTargetControls() {
   const controls = document.createElement('span'); controls.className = 'jz-target-controls';
-  for (const [title, closing] of [['+ 注册', false], ['× 关闭', true]]) {
-    const button = document.createElement('button'); button.textContent = title;
+  for (const closing of [false, true]) {
+    const button = document.createElement('button'); button.textContent = closing ? '×' : '＋';
+    button.title = closing ? '关闭当前目标' : '注册目标';
+    button.setAttribute('aria-label', button.title);
+    if (closing) {
+      button.className = 'jz-danger';
+      button.disabled = !target.get();
+      disposers.add(target.onChange(value => { button.disabled = !value; }));
+    }
     button.onclick = () => { try { openTargetDialog(closing); } catch (error) { report(error); } }; controls.append(button);
   }
   $('target').parentElement.after(controls);

@@ -290,6 +290,26 @@ const before = listeners.length;
 const early = popouts.get('signal-stream').mount(ctx, new Element('main'));
 early(); await flush(); assert.equal(listeners.length, before);
 assert(reads > 0);
+const roiHost = new Element('main'), posts = [], api = ctx.api;
+ctx.api = async (path, options) => {
+  if (!options) return api(path);
+  posts.push(JSON.parse(options.body));
+  return {session_id:'s1'};
+};
+const region = {roi_hwnd:77, roi:[3,4,70,20], roi_lang:'en-US'};
+const closeRegion = panels.get('signal').mount(ctx,roiHost,region);
+await flush();
+const all = el => [el,...el.children.flatMap(all)];
+const start = all(roiHost).find(el=>el.textContent==='启动会话');
+await start.onclick();
+assert.equal(posts.length,0); assert(roiHost.textContent.includes('请先确认'));
+all(roiHost).find(el=>el.type==='checkbox').checked=true;
+await start.onclick();
+assert.deepEqual(posts[0],{...region,pid:null,target_id:null,log_paths:[],poll_interval_ms:500});
+targetListener('other'); await start.onclick();
+assert.equal(posts[1].target_id,'other');
+for (const key of Object.keys(region)) assert(!Object.hasOwn(posts[1],key));
+closeRegion();
 '''.replace('MODULE', json.dumps(module))
         result = subprocess.run([shutil.which("node"), "--input-type=module", "-"], input=script,
                                 text=True, encoding="utf-8", capture_output=True, timeout=10)

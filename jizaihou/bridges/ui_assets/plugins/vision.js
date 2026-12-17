@@ -101,6 +101,8 @@ export function activate(ctx) {
       canvas.width = result.width; canvas.height = result.height; draw(); notice.textContent = result.orig_width + ' × ' + result.orig_height + ' · ' + result.frame_sha256 + ' · 拖拽框选 ROI';
     });
     const lang = field(tools, 'OCR 语言（可选）');
+    if (ctx.hasPanel?.('signal')) button(tools, '将选区带到 Signal', () =>
+      ctx.navigate('signal', {roi: selection(), roi_hwnd: frame.hwnd, roi_lang: lang.value}));
     tools.append(node('p', 'WinRT OCR 通过内存流识别；预览帧与 OCR 图片不写临时文件。'));
     button(tools, 'OCR 读数', async () => {
       const roi = selection(), stamp = generation;

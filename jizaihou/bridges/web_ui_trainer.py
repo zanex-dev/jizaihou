@@ -2,6 +2,7 @@
 
 from collections import deque
 import math
+import re
 import secrets
 import struct
 import threading
@@ -11,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 from jizaihou.backends.win32_memory import AntiCheatBlockedError, MemoryBackendError, Win32ProcessMemoryBackend
 from jizaihou.bridges.web_ui import HttpJsonError, read_json_body, send_json
 from jizaihou.core.contracts import ActionIntent, ChannelTier
-from jizaihou.protocol.jrp import parse_loopback_endpoint, _redact_auth
+from jizaihou.protocol.jrp import JRP_METHODS, parse_loopback_endpoint, _redact_auth
 from jizaihou.security.taint_gate import CapabilityScope
 
 
@@ -38,6 +39,34 @@ def _jrp_params(workbench, target):
     if workbench.engine.get_target(target) is not handle or handle.endpoint != endpoint:
         raise HttpJsonError(409, "jrp_target_changed")
     return dict(endpoint=endpoint, auth_token=token)
+
+
+def _jrp_summary(handshake, token):
+    """Keep only known protocol fields. A missing methods list differs from an empty list."""
+    if not isinstance(handshake, dict):
+        return {}
+    peer = {}
+    version = handshake.get("version")
+    if isinstance(version, str) and re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}", version) and not (token and token in version):
+        peer["version"] = version
+    mode = handshake.get("access_mode")
+    if mode in ("inspect_only", "mutable"):
+        peer["access_mode"] = mode
+    elif type(handshake.get("inspect_only")) is bool:
+        peer["access_mode"] = "inspect_only" if handshake["inspect_only"] else "mutable"
+    methods = handshake.get("methods")
+    if isinstance(methods, list):
+        peer["methods"] = sorted({m for m in methods if isinstance(m, str) and m in JRP_METHODS})
+    flags = handshake.get("capabilities")
+    if isinstance(flags, dict):
+        peer["capabilities"] = {k: flags[k] for k in ("inspect_batch", "dry_run", "strict_expected_rev")
+                                if type(flags.get(k)) is bool}
+    return peer
+
+
+def _remote_capabilities(peer):
+    return [name for name in ("inspect", "inspect_batch", "scan_first", "scan_next", "scan_reset")
+            if "jrp." + name in peer.get("methods", ()) and peer.get("capabilities", {}).get(name) is not False]
 
 
 def _safe_values(value):
@@ -238,10 +267,12 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                 count = len(watches)
             result = dict(slots=[summary(sid, s, engine.get_target(sid)) for sid, s in slots().items()],
                           active_watches_count=count)
-            for sid, (target, _, _) in tuple(connections.items()):
-                if engine.get_target(sid) is target:
+            for sid, (target, endpoint, token) in tuple(connections.items()):
+                if engine.get_target(sid) is target and target.endpoint == endpoint:
+                    peer = _jrp_summary(target.metadata.get("jrp"), token)
                     result["slots"].append(dict(slot_id=sid, slot_type=target.kind, app_name=target.app_name,
-                                               inspect_only=target.metadata["inspect_only"], capabilities=["inspect", "scan_first", "scan_next"]))
+                                               inspect_only=target.metadata["inspect_only"], jrp=peer,
+                                               capabilities=_remote_capabilities(peer)))
             if query.get("discover") == ["1"]:
                 result.update(live_slots=engine.list_live_slots(), cdp_targets=engine.discover_cdp_targets())
             return result
@@ -266,10 +297,12 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                         raise HttpJsonError(400, "jrp_handshake_failed") from None
                     if handshake.get("inspect_only") is not True and not mutable:
                         raise HttpJsonError(403, "readonly_enforced")
+                    peer = _jrp_summary(handshake, token)
                     target = engine.register_target(target_id=sid, kind="jrp", app_name=app, slot_id=sid,
-                                                    endpoint=endpoint, metadata={"inspect_only": not mutable})
+                                                    endpoint=endpoint, metadata={"inspect_only": not mutable, "jrp": peer})
                     connections[sid] = (target, endpoint, token)
-                data = dict(slot_id=sid, slot_type="jrp", app_name=app, inspect_only=not mutable)
+                data = dict(slot_id=sid, slot_type="jrp", app_name=app, inspect_only=not mutable,
+                            jrp=peer, capabilities=_remote_capabilities(peer))
                 engine.audit_ledger.append("trainer_jrp_attached", dict(target=sid, inspect_only=not mutable))
                 send_json(request, 201, data)
                 return
@@ -298,12 +331,15 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                 handshake = engine.jrp_client.handshake(handle.endpoint, **credentials)
                 if handshake.get("inspect_only") is not (not mutable):
                     raise HttpJsonError(403, "readonly_enforced")
+                peer = _jrp_summary(handshake, token)
                 target = engine.get_target(handle.slot_id)
                 if target is not None:
                     target.metadata["inspect_only"] = not mutable
+                    target.metadata["jrp"] = peer
                     connections[handle.slot_id] = (target, handle.endpoint, token)
                 data = dict(slot_id=handle.slot_id, slot_type="python", pid=pid, app_name=handle.app_name,
-                            inspect_only=not mutable, rev=handshake.get("rev"), capabilities=["inspect", "scan_first", "scan_next", "scan_reset"])
+                            inspect_only=not mutable, rev=handshake.get("rev") if type(handshake.get("rev")) is int else None,
+                            jrp=peer, capabilities=_remote_capabilities(peer))
             if mutable:
                 engine.audit_ledger.append("trainer_read_write_enabled", dict(slot_id=data["slot_id"], mode=mode))
             send_json(request, 201, data)

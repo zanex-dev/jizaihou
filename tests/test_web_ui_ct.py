@@ -180,7 +180,13 @@ for(const name of ['ct_table','scan_lab','launcher']) {
         throw new Error('unexpected API '+path);
       }};
     activate(ctx); const host=new Element('main'), dispose=panels.get(name).mount(ctx,host); await flush();
+    if(name==='ct_table'&&role==='read_only') assert(!all(host).some(n=>n.className==='jz-ct-more'));
     if(name==='ct_table'&&role==='admin') {
+      const more=all(host).find(n=>n.className==='jz-ct-more');
+      assert.equal(more.tagName,'details'); assert(!more.open);
+      assert(button(more,'编辑') && button(more,'删除条目') && !button(more,'改值'));
+      assert(all(more).some(n=>n['aria-label']==='value_type'));
+      for(const title of ['interval_ms','rule_id','dry_run 预演','expected_rev（可选）']) assert(field(more,title));
       await button(host,'布防当前目标 60s').onclick();
       field(host,'JSON 值').value='20'; field(host,'dry_run 预演').checked=true; field(host,'expected_rev（可选）').value='7';
       all(host).find(n=>n['aria-label']==='value_type').value='i32';

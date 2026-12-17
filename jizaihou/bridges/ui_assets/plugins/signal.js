@@ -61,13 +61,21 @@ function diagnostics(host) {
 }
 
 export function activate(ctx) {
-  ctx.registerPanel('signal', {title: 'Signal', order: 20, icon: 'signal', mount(ctx, host) {
+  ctx.registerPanel('signal', {title: 'Signal', order: 20, icon: 'signal', mount(ctx, host, prefill) {
     const config = node('section', '', 'jz-card jz-stack'), controls = node('div', '', 'jz-controls');
     config.append(node('h2', '只读观测源'), controls);
-    const pid = field(controls, 'PID', 'number'), target = field(controls, '目标 ID', 'text', ctx.target.get());
+    const pid = field(controls, 'PID', 'number'), target = field(controls, '目标 ID', 'text', prefill ? '' : ctx.target.get());
     pid.min = '1';
     const interval = field(controls, '轮询间隔 ms', 'number', '500');
     interval.min = '250'; interval.max = '5000';
+    const region = node('div');
+    let confirmRegion;
+    if (prefill) {
+      const {roi_hwnd, roi, roi_lang} = prefill;
+      region.append(node('p', `视觉选区 · HWND ${roi_hwnd} · x / y / 宽 / 高：${roi.join(' / ')} · OCR：${roi_lang || '默认'}`));
+      confirmRegion = field(region, '确认使用以上选区进行快照或启动会话', 'checkbox');
+      config.append(region);
+    }
     const pathsLabel = node('label', '明文日志路径（每行一个，最多 4 个）'), paths = node('textarea');
     paths.rows = 3;
     pathsLabel.append(paths);
@@ -85,8 +93,12 @@ export function activate(ctx) {
       error.textContent = '';
       try { await task(); } catch (e) { if (!disposed) error.textContent = e.message; }
     };
-    const source = () => ({pid: pid.value ? Number(pid.value) : null, target_id: target.value || null,
-      log_paths: paths.value.split(/\r?\n/).map(p => p.trim()).filter(Boolean)});
+    const source = () => {
+      if (prefill && !confirmRegion.checked) throw new Error('请先确认视觉选区');
+      return {pid: pid.value ? Number(pid.value) : null, target_id: target.value || null,
+        log_paths: paths.value.split(/\r?\n/).map(p => p.trim()).filter(Boolean),
+        ...(prefill ? {roi_hwnd: prefill.roi_hwnd, roi: prefill.roi, roi_lang: prefill.roi_lang} : {})};
+    };
     const sessionId = () => {
       if (!select.value) throw new Error('请先选择会话');
       return select.value;
@@ -117,8 +129,14 @@ export function activate(ctx) {
       if (!disposed) await refresh('');
     }));
     select.onchange = () => run(() => refresh());
-    const offTarget = ctx.target.onChange(value => { target.value = value; });
-    target.onchange = () => ctx.target.set(target.value);
+    const clearRegion = () => {
+      if (!prefill) return;
+      prefill = null;
+      region.replaceChildren(node('p', '目标已更改，已清除视觉选区。'));
+    };
+    const offTarget = ctx.target.onChange(value => { clearRegion(); target.value = value; });
+    target.oninput = clearRegion;
+    target.onchange = () => { clearRegion(); ctx.target.set(target.value); };
     const offStream = ctx.subscribeSSE('signal', (event, type) => {
       if (disposed) return;
       if (type === 'error') error.textContent = event.error;

@@ -8,11 +8,38 @@
 
 ---
 
-## Wave 6 - 2026-12-11
+## [0.10.0] - 2026-12-17 — 15 面板回环 Web 工作台、原生进程内存槽与 WAL 恢复、共享引擎 Daemon、`mcp-desktop` 与「映界」壳层
 
-- CDP 在 `/json/list` 不可用时，通过回环 `DevToolsActivePort` / 浏览器 WebSocket 回退发现，提供明确拒绝诊断并沿用虚拟槽挂载。
-- Desktop 单步新增有界 `await_user_focus_ms`：等待用户聚焦、输入静止 0.8 秒，再执行完整 human/live 守卫；默认行为与前台锁约束不变。
-- 工作台审计计数统一取 ledger，增加纯文本空态、视觉空下拉标签、响应式导航/顶栏、表格局部滚动及激活态/间距修缮；不新增主题、预设、依赖或修改 CSP。
+基于 Python `>= 3.15` 纯标准库（`dependencies = []`）的重大演进版本：将 **`jizaihou`（自在法）** 从纯桥接微内核全面扩展为完整的本机操作工作台，集成守卫式原生进程内存扫描、写前 WAL 恢复、鉴权共享引擎 Daemon、桌面专属 MCP 档位（`jizai mcp-desktop`）、实机宿主发现/让权增强与 **Between（映界 / 两个窗口之间）** 界面壳层（裸核与全插件双模式 **`1,006/1,006` 项单测在 `-W error::ResourceWarning` 下全绿通过**）。
+
+### 新增与升级
+- **15 面板回环 Web 工作台与「Between（映界）」壳层（`jizai ui`、`jizaihou/bridges/web_ui*.py`、`ui_assets/`）**：
+  - 新增双令牌（`admin` / `read_only`）本机回环工作台：集成 **15 个导航面板**、**18 个可选内置插件**、**132 组精确 HTTP 路由对**、5 个独立实时流式弹窗（`live-pulse`、`signal-stream`、`window-inspector`、`memory-watch`、`audit-tail`）、全局命令面板、布防写控审批与永久熔断机制，全程零第三方前端依赖与严格 CSP。
+  - 全栈面板覆盖信号流与离线信号实验室、窗口观测、修改器与 CT 表工作区、扫描实验室、追踪会话与堆雷达、多语言源码分析器、CDP 与零改源码启动器、纯内存 RGBA 视觉画布与内存 WinRT OCR（整帧永不落盘、不入审计与证据包，仅显式有界锚点裁切持久化）、受控 CLI 运行卡、审计/审批/自动化台、共享 Daemon 控制以及脱敏校验和证据导出。
+  - 落地 **「Between（映界 / 两个窗口之间）」** 壳层升级：追加 `between-light`（映界·白昼）与 `between-night`（映界·曜夜）双预设（保留原有 4 套主题且默认启动预设不变）、15 个内联 SVG 导航图标、外观弹窗、顶栏 `#spotlight`、`ctx.hasPanel()` / `ctx.navigate(id, prefill)` 跨面板跳转桥、带显式勾选确认的 Vision → Signal 联动、CT 表操作列降噪、统一 ledger 审计计数与共享纯文本空态。
+- **原生进程内存槽、大内存向量化扫描与写前 WAL 恢复（`jizaihou/state/native_slot.py`、`native_pointer_scan.py`、`write_wal.py`、`backends/win32_memory.py`）**：
+  - 新增守卫式 `NativeProcessSlot`，支持数值、文本、AOB、未知初值与有界指针扫描、特征签名重绑及管理员确认门控的原位读写切换。
+  - 新增写前 WAL 持久化（SQLite `write_wal` 表）与显式恢复接口（`list_native_wal` / `recover_native_wal`），对重叠写操作采取保守拒绝策略。
+  - 升级原生扫描管线：4 MiB 分块读取、按模式分档预算（`unknown` 维持 16 MiB 默认 / 64 MiB 上限；值/AOB/文本支持 4 GiB 默认 / 8 GiB 上限 / 500k 候选）、`start_address` / `end_address` 区间分段与 `next_address` 续扫游标、`bytes.find` / 最长字面量锚点 / `struct.Struct.iter_unpack` / `heapq.merge` 向量化提速，以及指针扫描上限扩容（单区 64 MiB / 总量 512 MiB）。
+- **鉴权共享引擎 Daemon 与请求级令牌分权（`jizaihou/bridges/engine_daemon.py`、`jizai daemon`）**：
+  - 新增回环鉴权共享引擎守护进程 RPC，支持本地多客户端协作，并落地只读 Scope 与 Web 请求级令牌角色隔离。
+- **MCP 三档安全 Annotations、`jizai mcp-desktop`（16 工具桌面档）与 2 MiB 预览帧硬限（`jizaihou/bridges/mcp_stdio.py`、`jizaihou/cli.py`）**：
+  - 为全部 26 个 MCP 工具补齐三档显式 `annotations`（4 个低敏诊断只读；9 个高敏观测刻意设 `readOnlyHint=False, openWorldHint=True` 防宿主静默放行；13 个写工具设 `destructiveHint=True`）。
+  - 新增独立子命令 `jizai mcp-desktop`（暴露 16 工具：13 只读观测 + 仅限 `desktop` 域的 `jizai_act`、单次 `jizai_visual_act` 与桌面 `jizai_demo_compile`），强制仅连本地引擎并将 `CapabilityScope.allowed_operations` 向下透传至宏步骤，严格屏蔽进程附加、状态修改、冻结与 CDP 脚本执行。
+  - 为 `jizai_trainer_radar` 新增 `start_address` / `end_address` / `preview_limit` 参数，并施加重序列化后 2 MiB 预览字节上限以安全留在 8 MiB MCP 单帧限额内。
+- **实机浏览器发现、有界聚焦等待与 Wave 6.1 可选让权诊断（`protocol/cdp_bridge.py`、`router.py`、`security/live_guard.py`）**：
+  - CDP 在 `/json/list` 不可用时支持回环 `DevToolsActivePort` / 浏览器 WebSocket 回退发现（标记 `discovery=browser_ws` 并输出明确拒绝诊断），保持浏览器调试授权手动可控。
+  - 桌面单步动作新增有界 `await_user_focus_ms`（`0..30000`，默认 `0`：等用户切焦 → 静止 `≥ 0.8s` → 走完整 human/live 守卫）以及 Wave 6.1 可选真人让权诊断。
+
+### 变更与增强
+- **Tier 2 UIA 默认切换混合后端并禁止静默降级（`engine.py`、`channels/tier2_uia.py`、`backends/win32_uia.py`）**：默认切换为 `Win32HybridUiaBackend`（COM STA 优先），遇 `fallback_allowed=False` 或 `execution_state="outcome_unknown"` 时严格上抛，不再静默回落原生句柄。
+- **`JRP/1.1` 动态握手方法宣告与 Web Trainer 远程能力感知（`protocol/jrp.py`、`bridges/web_ui_trainer.py`、`ui_assets/plugins/trainer.js`）**：`jrp.handshake` 按实际 `event_bridge` 挂载与 `readonly` 状态动态宣告 `jrp.listen` / `jrp.snapshot` / `jrp.respond`；Web Trainer 以白名单缓存净化后的能力摘要（不泄令牌与端点）、按能力启禁用控件，并重构双栏舞台、支持批量路径读取、浮点容差、一键锁回只读与 IME 输入保护。
+
+### 修复与验证
+- **阻断静态路由暴露 `_versions/` 备份（`bridges/web_ui.py`）**：工作台静态资产路由硬拒绝任何 `_versions/` 历史留底路径访问（`45834b6`）。
+- **全量回归验证**：`JIZAIHOU_DISABLE_PLUGINS=1` 与 `JIZAIHOU_DISABLE_PLUGINS=0` 双模式 **`1,006/1,006` 项单测全绿**（零 `ResourceWarning`），`jizai signal audit`（73 组 / 36,343 行零泄露）与 `jizai signal bench`（`within_budget=true`）全部通过。
+
+---
 
 ## [0.9.0] - 2026-12-07 — 公开首发版：双轨 0-Token 信号微内核、JRP/1.1 事件交棒、纯 ctypes COM UIA、候选隔离晋升与全栈加固
 

@@ -4,8 +4,8 @@ function node(tag, text = '', className = '') {
   el.className = className;
   return el;
 }
-function button(host, title, action) {
-  const el = node('button', title, 'jz-btn');
+function button(host, title, action, kind = '') {
+  const el = node('button', title, kind);
   el.onclick = action;
   host.append(el);
   return el;
@@ -60,9 +60,9 @@ export function activate(ctx) {
     });
     panic.className = 'jz-btn jz-danger';
   }});
-  ctx.registerPanel('trainer', {title: 'Memory', order: 30, icon: 'trainer', mount(ctx, host) {
-    host.append(node('p', writeEnabled ? '写操作需布防 · 原生槽默认只读'
-      : 'READ-ONLY (inspect_only)' + (readOnly ? ' · 当前为只读令牌，写操作已锁定' : ''), 'jz-badge'));
+  ctx.registerPanel('trainer', {title: '修改器', order: 30, icon: '改', mount(ctx, host) {
+    host.className = 'jz-trainer';
+    if (!writeEnabled) host.append(node('p', 'READ-ONLY (inspect_only)' + (readOnly ? ' · 当前为只读令牌，写操作已锁定' : ''), 'jz-badge'));
     const error = node('p', '', 'jz-danger'); error.setAttribute('role', 'alert'); host.append(error);
     let disposed = false, paused = false, writesEnabled = writeEnabled, armToken = '', armTarget = '', armUntil = 0;
     let activeRules = [];
@@ -84,42 +84,77 @@ export function activate(ctx) {
       }
     };
     const source = node('section', '', 'jz-card jz-stack jz-memory-source'), sourceControls = node('div', '', 'jz-controls');
-    source.append(node('h2', 'Step 1 · 选择进程 / 槽位'), sourceControls); host.append(source);
+    const processes = node('details'), processControls = node('div', '', 'jz-controls');
+    processes.append(node('summary', '切换 / 附着进程'), processControls);
+    sourceControls.append(node('h2', 'Step 1 · 目标槽位'));
+    const connection = node('details'); connection.hidden = true;
+    source.append(sourceControls, processes, connection); host.append(source);
     const slot = node('select'); slot.setAttribute('aria-label', '槽位'); sourceControls.append(slot);
-    const query = field(sourceControls, '进程名 / PID / 窗口标题');
-    const processRows = table(source, ['PID', '进程', '窗口', '状态', '操作']);
+    const query = field(processControls, '进程名 / PID / 窗口标题');
+    const processRows = table(processes, ['PID', '进程', '窗口', '状态', '操作']);
+    const stage = node('div', '', 'jz-trainer-stage');
     const scan = node('section', '', 'jz-card jz-stack'), scanControls = node('div', '', 'jz-controls');
-    scan.append(node('h2', 'Step 2 · 搜值 / 变化筛选'), scanControls); host.append(scan);
+    scan.append(node('h2', 'Step 2 · 搜值 / 变化筛选'), scanControls); stage.append(scan);
     const type = node('select'), mode = node('select');
     type.setAttribute('aria-label', '值类型'); mode.setAttribute('aria-label', '扫描方式');
     options(type, ['i32', 'u32', 'i64', 'u64', 'f32', 'f64', 'bytes', 'utf8', 'utf16le'].map(v => [v, v]), 'i32');
     options(mode, [['exact', '精确值'], ['range', '范围'], ['aob', 'AOB 字节模式'], ['unknown', '未知初值'], ['utf8', 'UTF-8 文本'], ['utf16le', 'UTF-16LE 文本']], 'exact');
     scanControls.append(type, mode);
-    const value = field(scanControls, '数值 / 字节数组 / AOB'), low = field(scanControls, '最小值'), high = field(scanControls, '最大值');
-    const caseSensitive = field(scanControls, '区分大小写', 'checkbox', true), alignment = field(scanControls, '对齐（留空自动）', 'number');
-    const writableOnly = field(scanControls, '仅可写区域', 'checkbox', true);
-    const scanActions = node('div', '', 'jz-controls'); scan.append(scanActions);
+    const valueField = node('div'), rangeFields = node('div', '', 'jz-controls');
+    scanControls.append(valueField, rangeFields);
+    const value = field(valueField, '数值 / 字节数组 / AOB'), low = field(rangeFields, '最小值'), high = field(rangeFields, '最大值');
+    const advanced = node('details'), advancedFields = node('div', '', 'jz-controls');
+    advanced.append(node('summary', '高级扫描选项'), advancedFields);
+    const caseSensitive = field(advancedFields, '区分大小写', 'checkbox', true), alignment = field(advancedFields, '对齐（留空自动）', 'number');
+    const writableOnly = field(advancedFields, '仅可写区域', 'checkbox', true);
+    const limit = field(advancedFields, '首扫候选上限（1–200）', 'number', '200');
+    limit.min = '1'; limit.max = '200';
+    const tolerance = field(advancedFields, '浮点容差（留空用默认值）', 'number');
+    tolerance.min = '0'; tolerance.step = 'any';
+    advanced.append(node('p', '原生槽位仅复扫使用浮点容差。调整候选上限后需重新首扫。', 'jz-muted'));
+    const scanStatus = node('p', '', 'jz-muted');
+    let firstLimit, limited = false, currentSlot, targetVersion = 0;
+    const scanButtons = new Map();
+    const supports = name => !currentSlot?.jrp?.methods || currentSlot.jrp.methods.includes('jrp.' + name);
+    const supportsEdit = () => {
+      const flags = currentSlot?.jrp?.capabilities;
+      return supports('mutate') && flags?.dry_run !== false && flags?.strict_expected_rev !== false;
+    };
+    const canWrite = () => writesEnabled && !currentSlot?.inspect_only
+      && currentSlot?.jrp?.access_mode !== 'inspect_only';
+    const scanActions = node('div', '', 'jz-controls jz-rescan'); scan.append(advanced, scanActions);
+    mode.onchange = () => {
+      rangeFields.hidden = mode.value !== 'range';
+      valueField.hidden = mode.value === 'range' || mode.value === 'unknown';
+    };
+    mode.onchange();
+    scan.append(scanStatus);
     const scanRows = table(scan, ['路径 / 地址', '当前值', '上次值', '操作']);
     const watch = node('section', '', 'jz-card jz-stack'), watchControls = node('div', '', 'jz-controls');
-    watch.append(node('h2', 'Step 3 · 实时监视'), watchControls); host.append(watch);
+    watch.append(node('h2', 'Step 3 · 实时监视'), watchControls); stage.append(watch);
     const watchSelect = node('select'); watchSelect.setAttribute('aria-label', '监视组'); watchControls.append(watchSelect);
     const interval = field(watchControls, '间隔 ms', 'number', '500'), label = field(watchControls, '标签');
     interval.min = '250'; interval.max = '5000';
-    const pathLabel = node('label', '监视路径（每行一个）'), paths = node('textarea'); paths.rows = 3;
+    const pathLabel = node('label', '监视路径（每行一个）'), paths = node('textarea'); paths.rows = 2;
     pathLabel.append(paths); watch.append(pathLabel);
     const watchActions = node('div', '', 'jz-controls'); watch.append(watchActions);
-    const watchRows = table(watch, ['路径 / 地址', '当前值', '上次值', 'delta', '趋势']);
+    const readout = node('section'); readout.hidden = true;
+    readout.append(node('h3', '一次性读取'));
+    const readRows = table(readout, ['路径 / 地址', '值', '版本', '错误']);
+    watch.append(readout);
+    const watchRows = table(watch, ['路径 / 地址', '当前值', 'Δ 趋势', ...(writeEnabled ? ['操作'] : [])]);
     const details = node('details', '', 'jz-card'), detailControls = node('div', '', 'jz-controls'), raw = node('pre'), tree = node('div');
-    details.append(node('summary', '底层细节 · 路径树 / entries / JRP / CDP'), detailControls, tree, raw); host.append(details);
+    details.append(node('summary', '底层细节 · 路径树 / entries / JRP / CDP'), detailControls, tree, raw);
     const detailPath = field(detailControls, '路径', 'text', '.');
     const target = () => { if (!slot.value) throw new Error('请先选择槽位'); return slot.value; };
     const watchId = () => { if (!watchSelect.value) throw new Error('请先选择监视组'); return watchSelect.value; };
-    const writeBar = node('details', '', 'jz-card'), writeControls = node('div', '', 'jz-controls'), armStatus = node('strong', '未布防', 'jz-badge');
+    const writeBar = node('section', '', 'jz-card jz-safety'), safety = node('div', '', 'jz-controls'),
+      drawer = node('details'), writeControls = node('div', '', 'jz-controls'), armStatus = node('strong', '未布防', 'jz-badge');
     const updateArm = () => {
       if (!writeEnabled || disposed) return;
       const seconds = Math.max(0, Math.ceil((armUntil - Date.now()) / 1000));
-      const armed = writesEnabled && armToken && seconds && armTarget === slot.value;
-      armStatus.textContent = armed ? `已布防 ${seconds}s · ${armTarget}` : '未布防';
+      const armed = canWrite() && armToken && seconds && armTarget === slot.value;
+      armStatus.textContent = armed ? `已布防 ${seconds}s` : '未布防';
       host.querySelectorAll('[data-armed]').forEach(el => {
         el.disabled = !armed || (el.dataset.walPreview === 'true' && walPreviewTarget !== slot.value);
       });
@@ -132,23 +167,28 @@ export function activate(ctx) {
       if (watchSelect.value) renderTick(await post(ctx, 'watches/poll', {watch_id: watchId()}));
       await refreshWal(sid);
     };
-    const addWriteControls = (row, change, sid) => {
-      if (!writesEnabled || sid !== slot.value) return row;
+    const watchRow = (change, sid) => {
+      const row = node('tr'), trend = node('td');
+      const delta = typeof change.delta === 'number' ? (change.delta > 0 ? '+' : '') + change.delta : change.status;
+      trend.append(node('span', change.error || delta, 'jz-badge'));
+      row.append(node('td', change.path), node('td', display(change.after)), trend);
+      row.children[1].title = '上次值 ' + display(change.before);
+      if (!canWrite() || sid !== slot.value) return row;
       const valueCell = row.children[1], controls = node('td');
       controls.dataset.write = 'true';
-      valueCell.ondblclick = () => run(async () => {
+      if (supportsEdit()) valueCell.ondblclick = () => run(async () => {
         if (!armToken || armTarget !== target() || Date.now() >= armUntil) throw new Error('请先布防');
         const input = node('input'), previewText = node('span'); input.value = display(change.after); input.dataset.write = 'true';
         let preview = null;
         input.oninput = () => { preview = null; previewText.textContent = ''; };
         input.onkeydown = event => {
-          if (event.key !== 'Enter') return;
+          if (input.readOnly || event.isComposing || event.key !== 'Enter') return;
           event.preventDefault();
           return run(async () => {
             if (disposed || !writesEnabled || slot.value !== sid || armTarget !== sid || Date.now() >= armUntil) {
               throw new Error('目标或布防状态已改变，请重新读取');
             }
-            input.disabled = true;
+            input.readOnly = true;
             try {
               const body = {target: sid, path: change.path, value: JSON.parse(input.value)};
               if (!preview) {
@@ -160,38 +200,47 @@ export function activate(ctx) {
                 valueCell.textContent = display(result.after);
                 await refreshWal(sid);
               }
-            } finally { input.disabled = false; }
+            } finally { input.readOnly = false; }
           });
         };
         valueCell.replaceChildren(input, previewText); input.focus();
       });
       const frozen = activeRules.find(rule => rule.path === change.path);
-      for (const [title, action] of [[frozen ? '解冻' : '冻结', async () => {
+      for (const [title, method, action] of [[frozen ? '解冻' : '冻结', frozen ? 'unfreeze' : 'freeze', async () => {
         await writeCall(frozen ? 'unfreeze' : 'freeze', frozen ? {target: sid, rule_id: frozen.rule_id}
           : {target: sid, path: change.path, value: change.after, interval_ms: 500});
         activeRules = (await ctx.api('/api/trainer/write/rules?' + new URLSearchParams({target: sid}))).rules;
         if (watchSelect.value) renderTick(await post(ctx, 'watches/poll', {watch_id: watchId()}));
-      }], ['撤销', () => historyAction('undo', sid)], ['重做', () => historyAction('redo', sid)]]) {
+      }], ['撤销', 'undo', () => historyAction('undo', sid)], ['重做', 'redo', () => historyAction('redo', sid)]]) {
+        if (!supports(method) || (method.endsWith('freeze') && (!supports('rules') || !supports('unfreeze')))) continue;
         const control = button(controls, title, () => run(action)); control.dataset.armed = 'true';
+        if (title === '冻结' || title === '解冻') control.setAttribute('aria-pressed', String(Boolean(frozen)));
       }
       row.append(controls); return row;
     };
+    let updateWriteControls;
     if (writeEnabled) {
-      writeBar.append(node('summary', '写入控制 · 布防 / 权限 / .jct'), writeControls); writeControls.append(armStatus); host.prepend(writeBar);
-      button(writeControls, '布防 60s', () => run(async () => {
+      drawer.append(node('summary', '详细写控 · 权限 / .jct / Watch 规则'), writeControls);
+      safety.append(armStatus); writeBar.append(safety, drawer); host.append(writeBar);
+      button(safety, '布防 60s', () => run(async () => {
         const sid = target(), result = await writeCall('arm', {target: sid});
         if (disposed || sid !== slot.value) return;
         armToken = result.arm_token; armTarget = sid; armUntil = Date.now() + result.expires_in * 1000; updateArm();
+      }), 'jz-btn');
+      button(safety, '撤销布防', () => run(async () => { await writeCall('disarm', {target: target()}); armToken = ''; updateArm(); }));
+      const confirmation = node('div'); writeControls.append(confirmation);
+      const confirm = field(confirmation, '手输 slot_id 确认可写切换');
+      const lock = button(safety, '锁回只读', () => run(async () => {
+        const sid = target();
+        await writeCall('toggle-writable', {target: sid, writable: false, confirm: sid});
+        await refreshSlots();
       }));
-      button(writeControls, '撤销布防', () => run(async () => { await writeCall('disarm', {target: target()}); armToken = ''; updateArm(); }));
-      const confirm = field(writeControls, '手输 slot_id 确认可写切换');
-      for (const [title, writable] of [['只读 → 可写', true], ['锁回只读', false]]) {
-        button(writeControls, title, () => run(async () => {
-          await writeCall('toggle-writable', {target: target(), writable, confirm: confirm.value}); await refreshSlots();
-        }));
-      }
+      const unlock = button(writeControls, '只读 → 可写', () => run(async () => {
+        await writeCall('toggle-writable', {target: target(), writable: true, confirm: confirm.value});
+        await refreshSlots();
+      }), 'jz-danger');
       const app = field(writeControls, '应用名'), filename = field(writeControls, '导出文件名', 'text', 'trainer.jct.json');
-      const author = field(writeControls, '作者'), notes = field(writeControls, '备注'), receipt = node('pre'); writeBar.append(receipt);
+      const author = field(writeControls, '作者'), notes = field(writeControls, '备注'), receipt = node('pre'); drawer.append(receipt);
       const commit = button(writeControls, '提交事务', () => run(async () => {
         const result = await writeCall('commit', {target: target()});
         if (!disposed) receipt.textContent = JSON.stringify(result, null, 2);
@@ -215,8 +264,8 @@ export function activate(ctx) {
           min_confidence: Number(confidence.value), save: save.checked});
         if (!disposed) receipt.textContent = JSON.stringify(result, null, 2);
       }));
-      const watchEditor = node('details'), watchFields = node('div'), ruleRows = table(watchEditor, ['类型', '规则', '操作']);
-      watchEditor.prepend(node('summary', '条件触发 Watch 规则'), watchFields); writeBar.append(watchEditor);
+      const watchEditor = node('section'), watchFields = node('div', '', 'jz-controls'), ruleRows = table(watchEditor, ['类型', '规则', '操作']);
+      watchEditor.prepend(node('h3', '条件触发 Watch 规则'), watchFields); drawer.append(watchEditor);
       const watchPath = field(watchFields, 'watch_path'), op = node('select');
       options(op, ['eq', 'ne', 'lt', 'le', 'gt', 'ge'].map(v => [v, v]), 'lt'); watchFields.append(op);
       const threshold = field(watchFields, 'threshold JSON', 'text', '0'), actionPath = field(watchFields, 'action_path');
@@ -246,11 +295,22 @@ export function activate(ctx) {
           cooldown_sec: Number(cooldown.value), ...(maximum.value ? {max_triggers: Number(maximum.value)} : {}), rule_id: ruleId.value});
         await refreshRules();
       })); addWatch.dataset.armed = 'true'; addWatch.disabled = true;
+      updateWriteControls = (remote, native) => {
+        writeBar.hidden = !writesEnabled || (remote && !canWrite());
+        lock.hidden = unlock.hidden = confirmation.hidden = remote;
+        lock.disabled = unlock.disabled = confirm.disabled = !!currentSlot && !native;
+        commit.hidden = !supports('commit');
+        watchEditor.hidden = !supports('rules');
+        addWatch.hidden = !supports('watch') || !supports('unwatch');
+        ruleRows.replaceChildren();
+      };
     }
+    host.append(stage, details);
     const armTimer = writeEnabled ? setInterval(updateArm, 1000) : null;
     const renderTick = tick => {
       if (!disposed && !paused && tick.watch_id === watchSelect.value) {
-        watchRows.replaceChildren(...tick.changes.map(change => addWriteControls(changeRow(change), change, tick.target)));
+        if (document.activeElement?.dataset.write === 'true') return;
+        watchRows.replaceChildren(...tick.changes.map(change => watchRow(change, tick.target)));
         updateArm();
       }
     };
@@ -281,7 +341,7 @@ export function activate(ctx) {
           if (disposed || slot.value !== sid) return;
           renderRecovery(result); walPreviewTarget = ''; updateArm(); await refreshWal(sid);
         }));
-        recover.dataset.write = 'true'; recover.dataset.armed = 'true'; recover.dataset.walPreview = 'true'; recover.disabled = true;
+        recover.className = 'jz-danger'; recover.dataset.write = 'true'; recover.dataset.armed = 'true'; recover.dataset.walPreview = 'true'; recover.disabled = true;
       }
     }
     const refreshWal = async selected => {
@@ -306,14 +366,69 @@ export function activate(ctx) {
     const refreshSlots = async (selected = ctx.target.get()) => {
       const data = await ctx.api('/api/trainer/slots');
       if (disposed || selected !== ctx.target.get()) return;
-      const entries = [['', '选择槽位'], ...data.slots.map(s => [s.slot_id, `${s.app_name || s.slot_id} · ${s.slot_type} · ${s.inspect_only ? '只读' : '可写'}`])];
-      if (selected && !data.slots.some(s => s.slot_id === selected)) entries.push([selected, selected]);
-      options(slot, entries, selected);
-      if (writesEnabled && selected) {
-        const result = await ctx.api('/api/trainer/write/rules?' + new URLSearchParams({target: selected}));
-        if (!disposed && slot.value === selected) activeRules = result.rules;
+      const entries = [['', '选择槽位'], ...data.slots.map(s => [s.slot_id,
+        [s.app_name || s.slot_id, s.slot_type, s.inspect_only || s.jrp?.access_mode === 'inspect_only'
+          ? '只读' : s.inspect_only === false ? '读写' : ''].filter(Boolean).join(' · ')])];
+      let sid = selected;
+      if (selected && !data.slots.some(s => s.slot_id === selected)) {
+        const targets = await ctx.api('/api/targets');
+        if (disposed || selected !== ctx.target.get()) return;
+        sid = targets.targets.find(t => t.target_id === selected)?.slot_id;
+        if (!data.slots.some(s => s.slot_id === sid)) sid = '';
       }
-      await refreshWal(selected);
+      options(slot, entries, sid);
+      currentSlot = data.slots.find(s => s.slot_id === sid);
+      processes.open = !sid;
+      const peer = currentSlot?.jrp;
+      const remote = !!peer || currentSlot?.slot_type === 'jrp';
+      const native = currentSlot?.slot_type === 'native';
+      const supportsTree = currentSlot?.capabilities?.includes('describe_path') ?? !remote;
+      describeButton.disabled = !supportsTree;
+      detailPath.disabled = !supportsTree;
+      describeButton.title = supportsTree ? '' : '当前槽位不支持路径树，请在监视区按路径读取';
+      for (const option of mode.children) option.disabled = !!sid && !native && !['exact', 'range'].includes(option.value);
+      for (const option of type.children) option.disabled = !!sid && !native && ['bytes', 'utf8', 'utf16le'].includes(option.value);
+      if (sid && !native) {
+        if (!['exact', 'range'].includes(mode.value)) mode.value = 'exact';
+        if (['bytes', 'utf8', 'utf16le'].includes(type.value)) type.value = 'i32';
+        mode.onchange();
+      }
+      const available = name => !remote || (peer?.methods ? currentSlot.capabilities.includes(name)
+        : peer?.capabilities?.[name] !== false);
+      inspect.disabled = !available('inspect');
+      startWatch.disabled = diffButton.disabled = !available('inspect_batch');
+      for (const [control, name] of scanButtons) control.disabled = !available(name);
+      connection.hidden = !remote;
+      if (remote) {
+        const labels = {inspect: '按路径读取', inspect_batch: '监视与差分', scan_first: '精确值或范围首扫',
+          scan_next: '复扫', scan_reset: '重置'};
+        const access = {inspect_only: '只读', mutable: '读写'}[peer?.access_mode] || '模式未知';
+        const flags = Object.entries(peer?.capabilities || {}).map(([k, v]) => k + (v ? ' ✓' : ' ×'));
+        const reads = peer?.methods ? currentSlot.capabilities.map(k => labels[k]).join('、') || '无' : '未确认';
+        const writes = [];
+        if (canWrite() && peer?.methods) {
+          if (available('inspect_batch') && supportsEdit()) writes.push('预演改值');
+          if (available('inspect_batch') && supports('undo')) writes.push('撤销');
+          if (available('inspect_batch') && supports('redo')) writes.push('重做');
+          if (available('inspect_batch') && supports('rules') && supports('freeze') && supports('unfreeze')) writes.push('冻结');
+          if (supports('rules') && supports('watch') && supports('unwatch')) writes.push('Watch 规则');
+          if (supports('commit')) writes.push('提交事务');
+        }
+        connection.replaceChildren(
+          node('summary', 'JRP' + (peer?.version ? '/' + peer.version : ' 版本未知') + ' · 对端' + access
+            + (canWrite() ? ' · 写入须布防并通过对端校验' : ' · 当前只读')),
+          node('p', '对端声明的已知方法 · ' + (peer?.methods ? peer.methods.join('、') || '无' : '未提供')),
+          node('p', '对端能力标记 · ' + (flags.join('、') || '未提供')),
+          node('p', '工作台支持 · ' + Object.values(labels).join('、') + '。远程槽位不支持路径树。'),
+          node('p', '当前可用的读取功能 · ' + reads),
+          node('p', '布防后可申请 · ' + (canWrite() && !peer?.methods ? '未确认' : writes.join('、') || '无')));
+      }
+      updateWriteControls?.(remote, native);
+      if (writesEnabled && sid && (!remote || (canWrite() && peer?.methods && supports('rules')))) {
+        const result = await ctx.api('/api/trainer/write/rules?' + new URLSearchParams({target: sid}));
+        if (!disposed && slot.value === sid) activeRules = result.rules;
+      }
+      await refreshWal(sid);
     };
     const refreshProcesses = async () => {
       const data = await ctx.api('/api/trainer/processes?' + new URLSearchParams({q: query.value, limit: '50'}));
@@ -333,14 +448,14 @@ export function activate(ctx) {
           const attached = await post(ctx, 'attach', {mode: 'native', pid: p.pid, app_name: p.name,
             inspect_only: false, allow_read_write: true, confirm: readWriteConfirm.value});
           if (!disposed) { ctx.target.set(attached.slot_id); await refreshSlots(attached.slot_id); await refreshProcesses(); }
-        }));
+        }), 'jz-danger');
         row.append(action); return row;
       }));
     };
-    button(sourceControls, '刷新 / 筛选进程', () => run(refreshProcesses));
+    button(processControls, '刷新 / 筛选进程', () => run(refreshProcesses));
     query.onchange = () => run(refreshProcesses);
     button(sourceControls, '刷新槽位', () => run(() => refreshSlots()));
-    const attachForm = node('details'), attachFields = node('div'); attachForm.append(node('summary', 'JRP 外部端点直连 / Python PID 附着'), attachFields); source.append(attachForm);
+    const attachForm = node('details'), attachFields = node('div'); attachForm.append(node('summary', 'JRP 外部端点直连 / Python PID 附着'), attachFields); processes.append(attachForm);
     const attachMode = node('select'); options(attachMode, [['jrp', 'JRP'], ['python', 'Python PID']], 'jrp'); attachFields.append(attachMode);
     const endpoint = field(attachFields, 'endpoint', 'text', '127.0.0.1:32100'), authToken = field(attachFields, 'auth_token', 'password');
     const appName = field(attachFields, 'app_name'), targetId = field(attachFields, 'target_id'), pythonPid = field(attachFields, 'Python PID', 'number');
@@ -360,7 +475,7 @@ export function activate(ctx) {
       const sid = target(); await post(ctx, 'detach', {slot_id: sid});
       if (disposed) return;
       ctx.target.set(''); await refreshSlots(''); await refreshWatches(''); await refreshProcesses();
-    }));
+    }), 'jz-danger');
     slot.onchange = () => ctx.target.set(slot.value);
     const numeric = input => {
       if (!input.value.trim()) throw new Error('请输入数值');
@@ -369,10 +484,17 @@ export function activate(ctx) {
       return n;
     };
     const scanRequest = async (action, scanMode) => {
+      const version = targetVersion;
       const sid = target(), textType = mode.value.startsWith('utf') ? mode.value : type.value;
-      const body = {target: sid, action, mode: scanMode, value_type: textType, max_results: 50,
+      const maxResults = action === 'first' ? Number(limit.value) : 200;
+      if (!Number.isInteger(maxResults) || maxResults < 1 || maxResults > 200) throw new Error('首扫候选上限须为 1–200 的整数');
+      const body = {target: sid, action, mode: scanMode, value_type: textType, max_results: maxResults,
         case_sensitive: caseSensitive.checked, writable_only: writableOnly.checked, ...(alignment.value ? {alignment: Number(alignment.value)} : {})};
       if (action !== 'reset') {
+        if (textType.startsWith('f') && (action === 'next' || currentSlot?.slot_type !== 'native') && scanMode !== 'aob') {
+          if (tolerance.validity?.badInput || Number(tolerance.value) < 0) throw new Error('浮点容差须为非负数');
+          if (tolerance.value !== '') body.tolerance = numeric(tolerance);
+        }
         if (scanMode === 'aob') body.pattern = value.value;
         if (scanMode === 'exact' || scanMode.startsWith('utf')) body.value = textType.startsWith('utf') ? value.value : type.value === 'bytes' ? JSON.parse(value.value) : numeric(value);
         if (scanMode === 'range') {
@@ -381,10 +503,22 @@ export function activate(ctx) {
         }
       }
       const result = await post(ctx, 'scan', body);
-      if (disposed || slot.value !== sid) return;
-      scanRows.replaceChildren(...(result.candidates || []).map(item => {
+      if (disposed || slot.value !== sid || version !== targetVersion) return;
+      const candidates = result.candidates || [];
+      if (action === 'first') {
+        firstLimit = maxResults;
+        limited = result.truncated ?? (candidates.length >= firstLimit);
+      }
+      const count = result.total_matches ?? result.count ?? candidates.length;
+      limited ||= result.truncated || count > candidates.length;
+      if (action === 'reset') { firstLimit = undefined; limited = false; }
+      scanStatus.textContent = action === 'reset' ? '' : `匹配 ${count} · 显示 ${candidates.length}`
+        + (firstLimit ? ` · 首扫上限 ${firstLimit}` : '')
+        + (limited ? ' · 候选可能已截断，复扫只筛选已保留项' : '');
+      scanRows.replaceChildren(...candidates.map(item => {
         const row = node('tr');
-        for (const v of [item.path, display(item.value), display(item.previous)]) row.append(node('td', v));
+        const previous = action === 'next' ? item.previous ?? item.last_value ?? undefined : undefined;
+        for (const v of [item.path, display(item.value), display(previous)]) row.append(node('td', v));
         const actionCell = node('td');
         button(actionCell, '加入监视', () => { paths.value = [...new Set([...paths.value.split(/\r?\n/).filter(Boolean), item.path])].join('\n'); });
         row.append(actionCell); return row;
@@ -393,13 +527,33 @@ export function activate(ctx) {
     for (const [title, action, scanMode] of [['首次扫描', 'first', null], ['精确复扫', 'next', 'exact'],
       ['已变化', 'next', 'changed'], ['未变化', 'next', 'unchanged'], ['增加了', 'next', 'increased'],
       ['减少了', 'next', 'decreased'], ['重置', 'reset', 'exact']]) {
-      button(scanActions, title, () => run(() => scanRequest(action, scanMode || mode.value)));
+      const control = button(action === 'first' ? scanControls : scanActions, title, () => run(() => scanRequest(action, scanMode || mode.value)),
+        action === 'first' ? 'jz-btn' : '');
+      scanButtons.set(control, 'scan_' + action);
     }
-    button(watchActions, '启动后台监视', () => run(async () => {
-      const record = await post(ctx, 'watches', {target: target(), paths: paths.value.split(/\r?\n/).map(p => p.trim()).filter(Boolean),
+    const pathList = () => [...new Set(paths.value.split(/\r?\n/).map(p => p.trim()).filter(Boolean))];
+    const inspect = button(watchActions, '读取当前值', () => run(async () => {
+      const sid = target(), version = targetVersion, requested = pathList();
+      if (!requested.length || requested.length > 32) throw new Error('一次读取需要 1–32 条路径');
+      readout.hidden = true;
+      inspect.disabled = true;
+      try {
+        const {results, errors} = await post(ctx, 'inspect', {target: sid, paths: requested});
+        if (disposed || version !== targetVersion || slot.value !== sid) return;
+        readRows.replaceChildren(...requested.map(path => {
+          const row = node('tr'), result = Object.hasOwn(results, path) ? results[path] : null;
+          row.append(node('td', path), node('td', display(result?.value)), node('td', result?.rev ?? '—'),
+            node('td', Object.hasOwn(errors, path) ? errors[path] : '', 'jz-danger'));
+          return row;
+        }));
+        readout.hidden = false;
+      } finally { if (version === targetVersion) inspect.disabled = false; }
+    }));
+    const startWatch = button(watchActions, '启动后台监视', () => run(async () => {
+      const record = await post(ctx, 'watches', {target: target(), paths: pathList(),
         label: label.value, poll_interval_ms: Number(interval.value)});
       if (!disposed) await refreshWatches(record.watch_id);
-    }));
+    }), 'jz-btn');
     button(watchActions, '暂停显示', event => {
       paused = !paused; event.currentTarget.textContent = paused ? '继续显示' : '暂停显示';
     });
@@ -411,13 +565,13 @@ export function activate(ctx) {
     button(watchActions, '关闭监视', () => run(async () => {
       await post(ctx, 'watches/close', {watch_id: watchId()});
       if (!disposed) { watchRows.replaceChildren(); await refreshWatches(''); }
-    }));
-    button(watchActions, '刷新监视组', () => run(() => refreshWatches()));
+    }), 'jz-danger');
+    button(watchControls, '刷新监视组', () => run(() => refreshWatches()));
     const diffPanel = node('section', '', 'jz-card'), diffControls = node('div'); diffPanel.append(node('h2', '多路径基线差分 watch_diff'), diffControls); host.append(diffPanel);
     const diffPaths = node('textarea'); diffPaths.setAttribute('aria-label', '差分路径（每行一个）'); diffPanel.append(diffPaths);
     const delay = field(diffControls, '采样延迟 0–10 秒', 'number', '0'), baseline = field(diffControls, '可选 baseline JSON');
     const diffRows = table(diffPanel, ['path', 'after', 'before', 'delta', 'status']); let diffCurrent = null, diffTarget = '';
-    button(diffControls, '执行差分', () => run(async () => {
+    const diffButton = button(diffControls, '执行差分', () => run(async () => {
       const sid = target(), result = await post(ctx, 'watch-diff', {target: sid, paths: diffPaths.value.split(/\r?\n/).map(p => p.trim()).filter(Boolean),
         sample_delay_sec: Number(delay.value), ...(baseline.value ? {baseline: JSON.parse(baseline.value)} : {})});
       if (!disposed && slot.value === sid) { diffCurrent = result.current; diffTarget = sid; diffRows.replaceChildren(...result.changes.map(changeRow)); }
@@ -435,17 +589,22 @@ export function activate(ctx) {
       if (data.history.length) renderTick(data.history.at(-1));
     });
     const describe = async () => {
+      const version = targetVersion;
       const data = await ctx.api('/api/trainer/describe?' + new URLSearchParams({target: target(), path: detailPath.value}));
-      if (disposed) return;
+      if (disposed || version !== targetVersion) return;
       raw.textContent = JSON.stringify(data, null, 2); tree.replaceChildren();
       for (const child of data.children || []) button(tree, child.name || child.path, () => run(async () => { detailPath.value = child.path; await describe(); }));
     };
-    button(detailControls, '读取路径树', () => run(describe));
+    const describeButton = button(detailControls, '读取路径树', () => run(describe));
     button(detailControls, '发现 JRP / CDP', () => run(async () => {
       const data = await ctx.api('/api/trainer/slots?discover=1');
       if (!disposed) raw.textContent = JSON.stringify(data, null, 2);
     }));
     const offTarget = ctx.target.onChange(value => {
+      targetVersion++; readout.hidden = true; readRows.replaceChildren();
+      slot.value = ''; currentSlot = undefined;
+      connection.hidden = true; tree.replaceChildren(); raw.textContent = '';
+      scanRows.replaceChildren(); scanStatus.textContent = ''; limited = false; firstLimit = undefined;
       armToken = ''; activeRules = []; walPreviewTarget = ''; updateArm();
       if (!disposed) run(() => refreshSlots(value));
     });

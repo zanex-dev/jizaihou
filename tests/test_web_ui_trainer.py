@@ -63,6 +63,54 @@ class TrainerUiTests(unittest.TestCase):
         self.assertEqual(code, 201, data)
         return data["watch_id"]
 
+    def test_jrp_summary_is_allowlisted_and_reused_without_reconnecting(self):
+        self.ui.read_only_token = "reader"
+        body = dict(mode="jrp", endpoint="127.0.0.1:32100", auth_token="hidden-credential", target_id="peer")
+        reply = dict(version="1.1", inspect_only=True, endpoint=body["endpoint"], auth_token=body["auth_token"],
+                     methods=["jrp.inspect", "jrp.inspect_batch", "jrp.mutate", "jrp.inspect",
+                              "jrp.unknown", body["auth_token"], {}],
+                     capabilities=dict(inspect_batch=False, dry_run=True, strict_expected_rev=1, extra=body))
+        with patch.object(self.engine.jrp_client, "handshake", return_value=reply) as handshake:
+            code, attached = self.request("attach", "POST", body)
+            self.assertEqual(code, 201, attached)
+            code, data = self.request(headers={"Authorization": "Bearer reader"})
+            self.assertEqual(code, 200, data)
+            handshake.assert_called_once()
+        for slot in (attached, data["slots"][0]):
+            self.assertEqual(slot["jrp"], dict(version="1.1", access_mode="inspect_only",
+                             methods=["jrp.inspect", "jrp.inspect_batch", "jrp.mutate"],
+                             capabilities={"inspect_batch": False, "dry_run": True}))
+            self.assertEqual(slot["capabilities"], ["inspect"])
+            self.assertNotIn(body["endpoint"], json.dumps(slot))
+            self.assertNotIn(body["auth_token"], json.dumps(slot))
+
+    def test_jrp_missing_methods_are_unknown(self):
+        with patch.object(self.engine.jrp_client, "handshake", return_value={"inspect_only": True, "version": "1.1/secret"}):
+            code, slot = self.request("attach", "POST", dict(mode="jrp", endpoint="127.0.0.1:32100", target_id="peer"))
+        self.assertEqual(code, 201, slot)
+        self.assertEqual(slot["jrp"], {"access_mode": "inspect_only"})
+        self.assertEqual(slot["capabilities"], [])
+
+    def test_scan_history_beyond_fifty_and_float_tolerance(self):
+        state = {f"item{i:03}": 42 for i in range(140)}
+        state["epsilon"] = 0.5001
+        self.engine.register_state_slot("local", state)
+
+        def scan(action="first", mode="exact", **fields):
+            code, result = self.request("scan", "POST", dict(target="local", action=action, mode=mode,
+                                                            max_results=200, **fields))
+            self.assertEqual(code, 200, result)
+            return result["candidates"]
+
+        for key in ("item129", "item008"):
+            self.assertEqual(len(scan(value=42, value_type="i32")), 140)
+            state[key] = 43
+            item, = scan("next", "changed", value_type="i32")
+            self.assertEqual((item["path"], item["value"], item["last_value"]), (key, 43, 42))
+            state[key] = 42
+        self.assertEqual(scan(value=0.5, value_type="f64"), [])
+        self.assertEqual(scan(value=0.5, value_type="f64", tolerance=0.001)[0]["path"], "epsilon")
+
     def test_wave5_jrp_attach_and_readonly_watch_diff(self):
         self.ui.read_only_token = 'reader'
         body = dict(mode='jrp', endpoint='jrp://127.0.0.1:32100', auth_token='private-jrp',
@@ -505,6 +553,45 @@ await button(panel, '启动后台监视').onclick();
 currentTarget = 'different';
 await button(panel, '弹出监控窗 ↗').onclick();
 assert.deepEqual(opened, {id: 'memory-watch', params: {watch: 'w1', target: sid}});
+const originalApi = ctx.api, bodies = [];
+ctx.api = async (path, options) => {
+  if (path.endsWith('/slots')) return {slots: [{slot_id:'peer', slot_type:'jrp', inspect_only:true,
+    jrp:{version:'1.1', access_mode:'inspect_only', methods:['jrp.inspect','jrp.scan_first','jrp.scan_next']},
+    capabilities:['inspect','scan_first','scan_next']}]};
+  if (path.endsWith('/scan')) {
+    bodies.push(JSON.parse(options.body));
+    return {candidates:[{path:'hp', value:1, last_value:0}, {path:'live', value:true, previous:false, last_value:1}]};
+  }
+  if (path.endsWith('/inspect')) {
+    bodies.push(JSON.parse(options.body));
+    return {results:{hp:{value:0,rev:1}},errors:{bad:'missing'}};
+  }
+  return originalApi(path,options);
+};
+ctx.target.set('peer'); await flush();
+assert(panel.textContent.includes('JRP/1.1 · 对端只读 · 当前只读'));
+for (const title of ['读取路径树','启动后台监视','执行差分','重置']) assert(button(panel,title).disabled);
+const advanced = name => all(scanSection).find(n=>n.tagName==='label' && n._text.startsWith(name)).children[0];
+const history = () => all(scanSection).find(n=>n.tagName==='tbody').children.map(row=>row.children[2].textContent);
+await button(panel,'首次扫描').onclick();
+assert.equal(bodies.at(-1).max_results,200);
+assert.deepEqual(history(),['—','—']);
+await button(panel,'已变化').onclick();
+assert.deepEqual(history(),['0','false']);
+advanced('首扫候选').value='201';
+await button(panel,'首次扫描').onclick(); assert.equal(bodies.length,2);
+advanced('首扫候选').value='2';
+all(scanSection).find(n=>n['aria-label']==='值类型').value='f64';
+advanced('浮点容差').value='0.001';
+await button(panel,'首次扫描').onclick();
+assert.equal(bodies.at(-1).max_results,2); assert.equal(bodies.at(-1).tolerance,0.001);
+assert(scanSection.textContent.includes('可能已截断'));
+all(panel).find(n=>n.tagName==='textarea').value='hp\nbad\nhp';
+await button(panel,'读取当前值').onclick();
+assert.deepEqual(bodies.at(-1),{target:'peer',paths:['hp','bad']});
+assert(panel.textContent.includes('missing'));
+ctx.target.set(''); await flush(); assert(!panel.textContent.includes('missing'));
+ctx.api = originalApi;
 disposePanel(); assert.equal(targetOff, 1); assert.equal(offs[0].count, 1);
 mode = 'delayed'; calls.length = 0;
 const host = new Element('main'), dispose = popouts.get('memory-watch').mount(ctx, host);

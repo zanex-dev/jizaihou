@@ -154,6 +154,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument("--framing", choices=("auto", "ndjson", "content-length"), default="auto")
     p_mcp.add_argument("--attach-daemon", nargs="?", const="", default=None)
     p_mcp.add_argument("--daemon-token", default=None)
+    # A distinct command fails closed on older CLIs that ignore unknown mcp flags.
+    desktop = sub.add_parser("mcp-desktop", help="Run local MCP with diagnostics and desktop actions only")
+    desktop.add_argument("--framing", choices=("auto", "ndjson", "content-length"), default="auto")
 
     p_trainer = sub.add_parser("trainer", help="Reality trainer & JRP/1.0 live state utilities")
     trainer_sub = p_trainer.add_subparsers(dest="trainer_cmd")
@@ -756,10 +759,13 @@ def main(
                 return 0 if info.get("ok") else 1
             parser.error("Specify audit subcommand: verify")
 
-        if args.command == "mcp":
+        if args.command in ("mcp", "mcp-desktop"):
             from jizaihou.bridges.mcp_stdio import JizaiMcpServer
 
-            server = JizaiMcpServer(engine, read_only=args.read_only, framing=args.framing)
+            if remainder:
+                parser.error("unrecognized arguments: " + " ".join(remainder))
+            server = JizaiMcpServer(engine, read_only=getattr(args, "read_only", False),
+                                    desktop_only=args.command == "mcp-desktop", framing=args.framing)
             server.serve_stdio()
             return 0
 

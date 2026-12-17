@@ -209,7 +209,8 @@ class JizaiWebWorkbench:
                                 icon="◈", popouts=[{"id": "live-pulse", "title": "实时诊断"}])
         self.register_theme("bare-default", title="工程裸皮", css_url="/themes/bare-default.css", presets=["bare"])
         self.register_theme("mystes-pack", title="密斯提斯", css_url="/themes/mystes-pack.css",
-                            presets=["moss-tactical", "endfield-paper", "monet-linen", "phantom-crimson"])
+                            presets=["moss-tactical", "endfield-paper", "monet-linen", "phantom-crimson",
+                                     "between-light", "between-night"])
         if not self.plugins_disabled:
             if self._attached_daemon:
                 remote = engine.open_web_client()
@@ -363,6 +364,7 @@ class JizaiWebWorkbench:
             default = next((t for t in themes if t["id"] == "mystes-pack"), themes[0] if themes else None)
             return dict(version=__version__, engine_mode=self.engine_mode, auth_role=auth_role, read_only=auth_role == "read_only",
                         plugins_disabled=self.plugins_disabled, plugins=plugins, themes=themes,
+                        suite_configured=bool(self.suite_home),
                         popouts=[{**p, "plugin_id": item["id"]} for item in plugins if item["status"] == "active"
                                  for p in item.get("popouts", [])],
                         api_routes=[{"method": m, "path": p} for m, p in sorted(self._routes)],

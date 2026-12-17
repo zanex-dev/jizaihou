@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping
 import copy
+import heapq
 import math
 import ntpath
 import re
@@ -100,7 +101,13 @@ class _NativeFreezerEngine(StateFreezerEngine):
 
 
 class NativeProcessSlot:
-    SCAN_CHUNK_SIZE = 65536
+    SCAN_CHUNK_SIZE = 4 * 1024 * 1024
+    UNKNOWN_DEFAULT_SCAN_BYTES = 16 * 1024 * 1024
+    UNKNOWN_MAX_SCAN_BYTES = 64 * 1024 * 1024
+    VALUE_DEFAULT_SCAN_BYTES = 4 * 1024 * 1024 * 1024
+    VALUE_MAX_SCAN_BYTES = 8 * 1024 * 1024 * 1024
+    UNKNOWN_MAX_RESULTS = 100000
+    VALUE_MAX_RESULTS = 500000
     slot_type = "native"
 
     def __init__(self, slot_id, pid, *, backend=None, app_name="", inspect_only=True,
@@ -432,10 +439,113 @@ class NativeProcessSlot:
     unfreeze = freeze_remove
     list_rules = freeze_list
 
-    def _scan_result(self, mode, total=None):
-        return dict(slot_id=self.slot_id, scan_round=self._scan_round, value_type=self._scan_type,
-                    mode=mode, total_matches=len(self._candidates) if total is None else total,
-                    truncated=self._truncated, candidates=copy.deepcopy(self._candidates))
+    @staticmethod
+    def _clone_candidates(items):
+        out = []
+        for c in items:
+            cloned = dict(c)
+            if isinstance(cloned.get("value"), list):
+                cloned["value"] = list(cloned["value"])
+            if isinstance(cloned.get("previous"), list):
+                cloned["previous"] = list(cloned["previous"])
+            out.append(cloned)
+        return out
+
+    @staticmethod
+    def _compute_next_address(first_scanned_start, reg_start, end_pos, value_size, step):
+        raw_next = max(reg_start, end_pos - (value_size - 1))
+        rem = raw_next % step
+        aligned_next = raw_next if rem == 0 else raw_next + (step - rem)
+        return end_pos if aligned_next <= first_scanned_start else aligned_next
+
+    @staticmethod
+    def _next_valid_region_start(regions, start_index, writable_only, start_address, end_address, value_size, step):
+        for region in regions[start_index:]:
+            if writable_only and not region.writable:
+                continue
+            r_start = region.base_address
+            r_end = region.base_address + region.size
+            if start_address is not None:
+                if r_end <= start_address:
+                    continue
+                if r_start < start_address:
+                    r_start = start_address
+            if end_address is not None:
+                if r_start >= end_address:
+                    continue
+                if r_end > end_address:
+                    r_end = end_address
+            rem = r_start % step
+            first_aligned = r_start if rem == 0 else r_start + (step - rem)
+            if first_aligned + value_size <= r_end and (end_address is None or first_aligned < end_address):
+                return r_start
+        return None
+
+    def _scan_result(self, mode, total=None, *, scanned_bytes=None, next_address=None):
+        result = dict(slot_id=self.slot_id, scan_round=self._scan_round, value_type=self._scan_type,
+                      mode=mode, total_matches=len(self._candidates) if total is None else total,
+                      truncated=self._truncated, candidates=self._clone_candidates(self._candidates))
+        if scanned_bytes is not None:
+            result["scanned_bytes"] = scanned_bytes
+        if next_address is not None:
+            result["next_address"] = next_address
+        return result
+
+    @staticmethod
+    def _find_needle_aligned(haystack, needle, base, step):
+        limit = len(haystack) - len(needle)
+        if limit < 0:
+            return
+        pos = haystack.find(needle, 0)
+        while pos != -1 and pos <= limit:
+            rem = (base + pos) % step
+            if rem == 0:
+                yield pos
+                nxt = pos + step
+            else:
+                nxt = pos + (step - rem)
+            if nxt > limit:
+                break
+            pos = haystack.find(needle, nxt)
+
+    @staticmethod
+    def _find_aob_aligned(data, tokens, base, step):
+        n = len(tokens)
+        limit = len(data) - n
+        if limit < 0:
+            return
+        # Pick the longest contiguous literal byte run as a C-level find() anchor.
+        best_off, best_len, cur_off, cur_len = -1, 0, -1, 0
+        for idx, tok in enumerate(tokens):
+            if tok is not None:
+                if cur_off < 0:
+                    cur_off, cur_len = idx, 1
+                else:
+                    cur_len += 1
+                if cur_len > best_len:
+                    best_off, best_len = cur_off, cur_len
+            else:
+                cur_off, cur_len = -1, 0
+        if best_len == 0:
+            yield from range((-base) % step, limit + 1, step)
+            return
+        anchor = bytes(tokens[best_off:best_off + best_len])
+        checks = tuple((idx, tok) for idx, tok in enumerate(tokens)
+                       if tok is not None and not (best_off <= idx < best_off + best_len))
+        search_limit = limit + best_off
+        hit = data.find(anchor, best_off)
+        while hit != -1 and hit <= search_limit:
+            pos = hit - best_off
+            rem = (base + pos) % step
+            if rem == 0:
+                if all(data[pos + idx] == tok for idx, tok in checks):
+                    yield pos
+                nxt_pos = pos + step
+            else:
+                nxt_pos = pos + (step - rem)
+            if nxt_pos > limit:
+                break
+            hit = data.find(anchor, nxt_pos + best_off)
 
     def _scan_filter(self, kind, mode, value, low, high):
         if mode == "exact":
@@ -453,18 +563,31 @@ class NativeProcessSlot:
         return value
 
     def scan_first(self, *, value=None, value_type="i32", mode="exact", min_value=None,
-                   max_value=None, pattern=None, alignment=None, max_results=5000, writable_only=True,
-                   ignore_case=False, max_scan_bytes=16 * 1024 * 1024):
+                   max_value=None, pattern=None, alignment=None, max_results=None, writable_only=True,
+                   ignore_case=False, max_scan_bytes=None, start_address=None, end_address=None):
         with self._lock:
             self._alive()
             if not isinstance(mode, str) or mode not in ("exact", "range", "aob", "text", "unknown"):
                 raise ValueError("Invalid initial scan mode")
             if not isinstance(value_type, str):
                 raise ValueError("Unsupported value_type")
-            if (type(max_scan_bytes) is not int or not 1 <= max_scan_bytes <= 64 * 1024 * 1024
-                    or type(max_results) is not int or not 1 <= max_results <= 100000
+            is_unknown = mode == "unknown"
+            if max_scan_bytes is None:
+                max_scan_bytes = self.UNKNOWN_DEFAULT_SCAN_BYTES if is_unknown else self.VALUE_DEFAULT_SCAN_BYTES
+            if max_results is None:
+                max_results = 5000 if is_unknown else 100000
+            scan_cap = self.UNKNOWN_MAX_SCAN_BYTES if is_unknown else self.VALUE_MAX_SCAN_BYTES
+            results_cap = self.UNKNOWN_MAX_RESULTS if is_unknown else self.VALUE_MAX_RESULTS
+            if (type(max_scan_bytes) is not int or not 1 <= max_scan_bytes <= scan_cap
+                    or type(max_results) is not int or not 1 <= max_results <= results_cap
                     or type(ignore_case) is not bool):
                 raise ValueError("Invalid scan byte/candidate limit or ignore_case")
+            if start_address is not None and (type(start_address) is not int or not 0 <= start_address < (1 << 64)):
+                raise ValueError("Invalid start_address")
+            if end_address is not None and (type(end_address) is not int or not 1 <= end_address <= (1 << 64)):
+                raise ValueError("Invalid end_address")
+            if start_address is not None and end_address is not None and start_address >= end_address:
+                raise ValueError("start_address must be less than end_address")
             tokens = []
             text = value_type in _TEXT_ENCODINGS
             if mode == "text" and not text:
@@ -480,7 +603,7 @@ class NativeProcessSlot:
                     raise ValueError("Text must encode safely") from exc
             elif ignore_case:
                 raise ValueError("ignore_case requires text")
-            if mode == "unknown" and value_type not in _FORMATS:
+            if is_unknown and value_type not in _FORMATS:
                 raise ValueError("unknown requires a numeric value_type")
             if mode == "aob":
                 if not isinstance(pattern, str) or not pattern.split():
@@ -501,55 +624,190 @@ class NativeProcessSlot:
                 value = self._scan_filter(value_type, mode, value, min_value, max_value)
             elif ignore_case:
                 encoded = encoded.lower()
+            exact_needles = None
+            if text:
+                exact_needles = (encoded,)
+            elif mode == "exact":
+                if value_type in ("f32", "f64"):
+                    if math.isnan(value):
+                        exact_needles = ()
+                    elif value == 0.0:
+                        exact_needles = (_encode(value_type, 0.0), _encode(value_type, -0.0))
+                    else:
+                        exact_needles = (_encode(value_type, value),)
+                else:
+                    exact_needles = (_encode(value_type, value),)
+            path_type = f"bytes:{codec.size}" if text else value_type
             candidates, total, incomplete, scanned, stop = [], 0, False, 0, False
-            for region in self._backend.query_regions(self._handle):
+            next_address = None
+            first_scanned_start = None
+            chunk_size = self.SCAN_CHUNK_SIZE
+            regions = list(self._backend.query_regions(self._handle))
+            for reg_idx, region in enumerate(regions):
                 if writable_only and not region.writable:
                     continue
+                reg_start = region.base_address
+                reg_end = region.base_address + region.size
+                if start_address is not None:
+                    if reg_end <= start_address:
+                        continue
+                    if reg_start < start_address:
+                        reg_start = start_address
+                if end_address is not None:
+                    if reg_start >= end_address:
+                        continue
+                    if reg_end > end_address:
+                        reg_end = end_address
+                if first_scanned_start is None:
+                    first_scanned_start = reg_start
+                reg_len = reg_end - reg_start
                 tail = b""
-                for offset in range(0, region.size, self.SCAN_CHUNK_SIZE):
-                    size = min(self.SCAN_CHUNK_SIZE, region.size - offset, max_scan_bytes - scanned)
+                prev_read_ok = False
+                for offset in range(0, reg_len, chunk_size):
+                    size = min(chunk_size, reg_len - offset, max_scan_bytes - scanned)
                     if size <= 0:
                         incomplete, stop = True, True
+                        if offset > 0 and prev_read_ok:
+                            cand_next = self._compute_next_address(
+                                first_scanned_start, reg_start, reg_start + offset, codec.size, step
+                            )
+                        else:
+                            cand_next = reg_start + offset
+                        if cand_next + codec.size <= reg_end:
+                            next_address = cand_next
+                        else:
+                            next_address = self._next_valid_region_start(
+                                regions, reg_idx + 1, writable_only, start_address, end_address, codec.size, step
+                            )
                         break
-                    position = region.base_address + offset
+                    position = reg_start + offset
                     scanned += size
                     try:
                         block = self._read(position, size)
                     except MemoryAccessError:
-                        tail, incomplete = b"", True
+                        tail, incomplete, prev_read_ok = b"", True, False
+                        if position + size < reg_end and (size < min(chunk_size, reg_len - offset) or scanned >= max_scan_bytes):
+                            stop = True
+                            next_address = position + size
+                            break
                         continue
-                    data, base = tail + block, position - len(tail)
-                    for index in range((-base) % step, len(data) - codec.size + 1, step):
-                        raw = data[index:index + codec.size]
-                        if text:
-                            keep = raw.lower() == encoded if ignore_case else raw == encoded
-                            current = raw.decode(_TEXT_ENCODINGS[value_type]) if keep else None
-                        else:
-                            current = _decode(value_type, raw)
-                            keep = (all(v is None or raw[i] == v for i, v in enumerate(tokens)) if mode == "aob"
-                                    else mode == "unknown" or _filter(mode, current, None, value, min_value, max_value, 0))
-                        if keep:
-                            total += 1
-                            if len(candidates) < max_results:
-                                address = base + index
-                                path_type = f"bytes:{codec.size}" if text else value_type
-                                candidates.append(dict(path=f"{address:#x}:{path_type}", address=address,
-                                                       value_type=value_type, value=current, previous=None))
-                                if text:
-                                    candidates[-1]["preview"] = current
-                            elif mode == "unknown":
+                    prev_read_ok = True
+                    segments = []
+                    if tail:
+                        if len(tail) + len(block) < codec.size:
+                            tail = (tail + block)[-(codec.size - 1):]
+                            if size < min(chunk_size, reg_len - offset):
                                 incomplete, stop = True, True
+                                cand_next = self._compute_next_address(
+                                    first_scanned_start, reg_start, position + size, codec.size, step
+                                )
+                                if cand_next + codec.size <= reg_end:
+                                    next_address = cand_next
+                                else:
+                                    next_address = self._next_valid_region_start(
+                                        regions, reg_idx + 1, writable_only, start_address, end_address, codec.size, step
+                                    )
                                 break
-                    tail = data[-(codec.size - 1):] if codec.size > 1 else b""
-                    if stop or size < min(self.SCAN_CHUNK_SIZE, region.size - offset):
+                            continue
+                        seam = tail + block[:codec.size - 1]
+                        segments.append((seam, position - len(tail)))
+                    if len(block) >= codec.size:
+                        segments.append((block, position))
+                    for data, base in segments:
+                        if exact_needles is not None:
+                            if exact_needles:
+                                haystack = data.lower() if (text and ignore_case) else data
+                                if len(exact_needles) == 1:
+                                    positions = self._find_needle_aligned(haystack, exact_needles[0], base, step)
+                                else:
+                                    positions = heapq.merge(
+                                        self._find_needle_aligned(haystack, exact_needles[0], base, step),
+                                        self._find_needle_aligned(haystack, exact_needles[1], base, step),
+                                    )
+                                for index in positions:
+                                    total += 1
+                                    if len(candidates) < max_results:
+                                        address = base + index
+                                        if text:
+                                            current = data[index:index + codec.size].decode(_TEXT_ENCODINGS[value_type])
+                                            candidates.append(dict(path=f"{address:#x}:{path_type}", address=address,
+                                                                   value_type=value_type, value=current, previous=None,
+                                                                   preview=current))
+                                        else:
+                                            if len(exact_needles) > 1:
+                                                current = _decode(value_type, data[index:index + codec.size])
+                                            else:
+                                                current = list(value) if isinstance(value, list) else value
+                                            candidates.append(dict(path=f"{address:#x}:{path_type}", address=address,
+                                                                   value_type=value_type, value=current, previous=None))
+                        elif mode == "aob":
+                            for index in self._find_aob_aligned(data, tokens, base, step):
+                                total += 1
+                                if len(candidates) < max_results:
+                                    address = base + index
+                                    current = list(data[index:index + codec.size])
+                                    candidates.append(dict(path=f"{address:#x}:{path_type}", address=address,
+                                                           value_type=value_type, value=current, previous=None))
+                        elif step == codec.size and value_type in _FORMATS:
+                            start_idx = (-base) % step
+                            end_idx = start_idx + ((len(data) - start_idx) // step) * step
+                            if end_idx > start_idx:
+                                addr_cur = base + start_idx
+                                for (current,) in codec.iter_unpack(memoryview(data)[start_idx:end_idx]):
+                                    keep = is_unknown or _filter(mode, current, None, value, min_value, max_value, 0)
+                                    if keep:
+                                        total += 1
+                                        if len(candidates) < max_results:
+                                            candidates.append(dict(path=f"{addr_cur:#x}:{path_type}", address=addr_cur,
+                                                                   value_type=value_type, value=current, previous=None))
+                                        elif is_unknown:
+                                            incomplete, stop = True, True
+                                            next_address = addr_cur
+                                            break
+                                    addr_cur += step
+                        else:
+                            for index in range((-base) % step, len(data) - codec.size + 1, step):
+                                current = _decode(value_type, data[index:index + codec.size])
+                                keep = is_unknown or _filter(mode, current, None, value, min_value, max_value, 0)
+                                if keep:
+                                    total += 1
+                                    if len(candidates) < max_results:
+                                        address = base + index
+                                        candidates.append(dict(path=f"{address:#x}:{path_type}", address=address,
+                                                               value_type=value_type, value=current, previous=None))
+                                    elif is_unknown:
+                                        incomplete, stop = True, True
+                                        next_address = base + index
+                                        break
+                        if stop:
+                            break
+                    if codec.size > 1:
+                        tail = block[-(codec.size - 1):] if len(block) >= codec.size - 1 else (tail + block)[-(codec.size - 1):]
+                    else:
+                        tail = b""
+                    if stop or size < min(chunk_size, reg_len - offset):
                         incomplete, stop = True, True
+                        if next_address is None:
+                            cand_next = self._compute_next_address(
+                                first_scanned_start, reg_start, position + size, codec.size, step
+                            )
+                            if cand_next + codec.size <= reg_end:
+                                next_address = cand_next
+                            else:
+                                next_address = self._next_valid_region_start(
+                                    regions, reg_idx + 1, writable_only, start_address, end_address, codec.size, step
+                                )
                         break
                 if stop:
                     break
+            if next_address is not None and (
+                next_address >= (1 << 64) or (end_address is not None and next_address >= end_address)
+            ):
+                next_address = None
             self._candidates, self._scan_round, self._truncated = candidates, 1, incomplete or total > max_results
             self._scan_type = value_type
             self._scan_size = codec.size
-            return self._scan_result(mode, total)
+            return self._scan_result(mode, total, scanned_bytes=scanned, next_address=next_address)
 
     def scan_next(self, mode="exact", *, value=None, min_value=None, max_value=None, tolerance=1e-5):
         with self._lock:

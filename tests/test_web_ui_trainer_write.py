@@ -237,6 +237,7 @@ for (const role of ['read_only','admin']) {
       if(path.endsWith('/write/arm')) return {arm_token:'secret',expires_in:60};
       if(path.includes('/write/rules?')) return {rules:[]};
       if(path.endsWith('/write/mutate')) return {rev:body.dry_run?1:2,before:10,after:20};
+      if(path.endsWith('/write/toggle-writable')) return {inspect_only:true};
       if(path.endsWith('/write/commit')) return {rev:2,committed:true};
       if(path.endsWith('/scan')) return {candidates:[]};
       if(path.endsWith('/watch-diff')) return {current:{hp:2},changes:[{path:'hp',before:1,after:2,delta:1,status:'increased'}]};
@@ -250,6 +251,18 @@ for (const role of ['read_only','admin']) {
     assert(host.textContent.includes('READ-ONLY'));
   } else {
     assert(widgets.has('trainer-panic'));
+    const drawer=all(host).find(n=>n.tagName==='details'&&n.textContent.startsWith('详细写控'));
+    assert(!drawer.open && findButton(drawer,'新增 Watch') && !findButton(drawer,'布防 60s'));
+    assert(!all(host).find(n=>n.tagName==='details'&&n.textContent.startsWith('切换 / 附着进程')).open);
+    const mode=all(host).find(n=>n['aria-label']==='扫描方式');
+    const visible=title=>!all(host).some(n=>n.hidden&&all(n).includes(field(host,title)));
+    for (const [id,showValue,showRange] of [['exact',true,false],['range',false,true],['unknown',false,false]]) {
+      mode.value=id; mode.onchange();
+      assert.equal(visible('数值 / 字节数组 / AOB'),showValue);
+      assert.equal(visible('最小值'),showRange); assert.equal(visible('最大值'),showRange);
+    }
+    await findButton(host,'锁回只读').onclick();
+    assert.deepEqual(calls.find(c=>c.path.endsWith('/toggle-writable')).body,{target:current,writable:false,confirm:current});
     await findButton(host,'布防 60s').onclick();
     assert.equal(findButton(host,'提交事务').disabled,false);
     await findButton(host,'提交事务').onclick(); assert.equal(calls.at(-1).body.target,current);

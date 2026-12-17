@@ -1,5 +1,6 @@
 """Bounded, read-only reverse pointer search through a slot's existing backend."""
 from bisect import bisect_left, bisect_right
+import struct
 
 from jizaihou.backends.win32_memory import MemoryAccessError
 
@@ -15,9 +16,9 @@ def scan_pointer_chains(slot, target_address, *, max_depth=3, max_offset=0x1000,
         ("target_address", target_address, 1, (1 << (8 * pointer_size)) - 1),
         ("max_depth", max_depth, 1, 5), ("max_offset", max_offset, 0, 0xFFFFFFFF),
         ("max_chains", max_chains, 1, 1024),
-        ("max_region_bytes", max_region_bytes, 1, 16 * 1024 * 1024),
-        ("max_scan_bytes", max_scan_bytes, 1, 64 * 1024 * 1024),
-        ("max_iterations", max_iterations, 1, 1000000),
+        ("max_region_bytes", max_region_bytes, 1, 64 * 1024 * 1024),
+        ("max_scan_bytes", max_scan_bytes, 1, 512 * 1024 * 1024),
+        ("max_iterations", max_iterations, 1, 5000000),
     ):
         if type(value) is not int or not low <= value <= high:
             raise ValueError(f"Invalid {name}")
@@ -25,6 +26,7 @@ def scan_pointer_chains(slot, target_address, *, max_depth=3, max_offset=0x1000,
         slot._alive()
         modules = slot._backend.list_modules(slot.pid)
         pointers, scanned, iterations, truncated = [], 0, 0, False
+        ptr_codec = struct.Struct("<I" if pointer_size == 4 else "<Q")
         for region in slot._backend.query_regions(slot._handle):
             iterations += 1
             if iterations > max_iterations or scanned >= max_scan_bytes:
@@ -41,14 +43,16 @@ def scan_pointer_chains(slot, target_address, *, max_depth=3, max_offset=0x1000,
                 except MemoryAccessError:
                     truncated = True
                     continue
-                for index in range(0, length - pointer_size + 1, pointer_size):
+                aligned_end = (length // pointer_size) * pointer_size
+                addr_cur = region.base_address + offset
+                for (value,) in ptr_codec.iter_unpack(memoryview(data)[:aligned_end]):
                     iterations += 1
                     if iterations > max_iterations:
                         truncated = True
                         break
-                    value = int.from_bytes(data[index:index + pointer_size], "little")
                     if value:
-                        pointers.append((value, region.base_address + offset + index))
+                        pointers.append((value, addr_cur))
+                    addr_cur += pointer_size
                 if iterations > max_iterations:
                     break
             if iterations > max_iterations:

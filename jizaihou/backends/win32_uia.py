@@ -663,7 +663,11 @@ class Win32HybridUiaBackend:
             raise UnsupportedChannelError("UIA backend is closed", fallback_allowed=False)
         try:
             nodes = self._com.collect_nodes(hwnd)
-        except (UnsupportedChannelError, OSError):
+        except UnsupportedChannelError as exc:
+            if not exc.fallback_allowed or exc.execution_state == "outcome_unknown":
+                raise
+            nodes = ()
+        except OSError:
             nodes = ()
         return nodes or self._native.collect_nodes(hwnd)
 

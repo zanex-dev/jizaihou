@@ -240,7 +240,11 @@ class Tier2SemanticUiaDriver:
         *,
         pruner: SemanticTreePruner | None = None,
     ) -> None:
-        self._backend: UiaBackend = backend if backend is not None else Win32MessageUiaBackend()
+        if backend is None:
+            from jizaihou.backends.win32_uia import Win32HybridUiaBackend
+
+            backend = Win32HybridUiaBackend()
+        self._backend: UiaBackend = backend
         self._pruner: SemanticTreePruner = pruner if pruner is not None else SemanticTreePruner()
 
     def get_window_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:

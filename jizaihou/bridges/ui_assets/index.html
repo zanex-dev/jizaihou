@@ -10,14 +10,42 @@
   <script type="module" src="/shell.js"></script>
 </head>
 <body>
-  <nav class="jz-rail" aria-label="工作台面板"><span class="jz-brand" title="自在法">自</span><div id="panels"></div><span class="jz-rail-foot">JZ</span></nav>
+  <template id="nav-icons">
+    <svg id="nav-overview" viewBox="0 0 24 24"><path d="M12 2 22 12 12 22 2 12Z M12 8 16 12 12 16 8 12Z"/></svg>
+    <svg id="nav-signal" viewBox="0 0 24 24"><path d="M2 12h4l3-9 5 18 3-9h5"/></svg>
+    <svg id="nav-signal_lab" viewBox="0 0 24 24"><path d="M9 3h6M10 3v7l-6.3 9a1.35 1.35 0 0 0 1.1 2h14.4a1.35 1.35 0 0 0 1.1-2L14 10V3M8 14h8"/></svg>
+    <svg id="nav-observe" viewBox="0 0 24 24"><path d="M2 12Q6 5 12 5T22 12Q18 19 12 19T2 12Z M15 12a3 3 0 1 1-6 0a3 3 0 0 1 6 0Z"/></svg>
+    <svg id="nav-trainer" viewBox="0 0 24 24"><path d="M3 7h5m5 0h8M3 17h9m5 0h4M13 7a2.5 2.5 0 1 1-5 0a2.5 2.5 0 0 1 5 0M17 17a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0"/></svg>
+    <svg id="nav-ct_table" viewBox="0 0 24 24"><path d="M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2Z M3 9h18M9 9v11M3 14.5h18"/></svg>
+    <svg id="nav-scan_lab" viewBox="0 0 24 24"><path d="M8 3H5q-2 0-2 2v3M16 3h3q2 0 2 2v3M3 16v3q0 2 2 2h3M16 21h3q2 0 2-2v-3M3 12h18"/></svg>
+    <svg id="nav-trainer_trace" viewBox="0 0 24 24"><path d="M7 6a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0ZM17 18a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0ZM7 6h9a3 3 0 0 1 0 6H8a3 3 0 0 0 0 6h9"/></svg>
+    <svg id="nav-analyzer" viewBox="0 0 24 24"><path d="M7 7l-5 5 5 5M17 7l5 5-5 5M14 4l-4 16"/></svg>
+    <svg id="nav-runs" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 2.3-6L3 8.5M3 3.5v5h5M12 7v5l3.5 2.5"/></svg>
+    <svg id="nav-vision" viewBox="0 0 24 24"><path d="M8 3H5q-2 0-2 2v3M16 3h3q2 0 2 2v3M3 16v3q0 2 2 2h3M16 21h3q2 0 2-2v-3M16 12a4 4 0 1 1-8 0a4 4 0 0 1 8 0Z"/></svg>
+    <svg id="nav-launcher" viewBox="0 0 24 24"><path d="M21.5 12a9.5 9.5 0 1 1-19 0a9.5 9.5 0 1 1 19 0ZM10 8l6 4-6 4Z"/></svg>
+    <svg id="nav-audit" viewBox="0 0 24 24"><path d="M9 4H6Q4 4 4 6v13q0 2 2 2h12q2 0 2-2V6q0-2-2-2h-3M9 2h6v4H9ZM8 11h8M8 16h5"/></svg>
+    <svg id="nav-approval" viewBox="0 0 24 24"><path d="M12 2l8 3v6q0 7-8 11-8-4-8-11V5Z M8.5 11.5l2.5 2.5 4.5-5"/></svg>
+    <svg id="nav-automation" viewBox="0 0 24 24"><path d="M3 3h7v7H3ZM14 14h7v7h-7ZM6.5 10v4q0 3.5 3.5 3.5h4M14 6.5h7M17.5 3v7"/></svg>
+  </template>
+  <nav class="jz-rail" aria-label="工作台面板">
+    <div class="jz-brand" title="自在法"><i aria-hidden="true"></i><strong>自在法<small>JIZAIHOU</small></strong></div>
+    <div id="panels"></div>
+    <button id="appearance" aria-haspopup="dialog">外观</button>
+  </nav>
+  <dialog id="appearance-dialog" aria-label="外观">
+    <form method="dialog" class="jz-stack">
+      <h2>外观</h2>
+      <label>皮肤 <select id="theme"></select></label>
+      <label>预设 <select id="preset"></select></label>
+      <label><input id="quiet" type="checkbox"> 静谧模式</label>
+      <button class="jz-btn">完成</button>
+    </form>
+  </dialog>
   <header class="jz-topbar">
-    <div class="jz-heading"><small>JIZAI / WORKBENCH</small><strong id="view-title">自在法</strong></div>
-    <label>目标 <select id="target"><option value="">未选择目标</option></select></label>
+    <strong id="view-title">自在法</strong>
+    <div class="jz-target"><label><select id="target" aria-label="当前目标"><option value="">未选择目标</option></select></label></div>
+    <button id="spotlight" aria-haspopup="dialog">搜索命令 <kbd>Ctrl K</kbd></button>
     <div id="widgets"></div>
-    <label>皮肤 <select id="theme"></select></label>
-    <label>预设 <select id="preset"></select></label>
-    <label class="jz-quiet"><input id="quiet" type="checkbox">静谧</label>
   </header>
   <main class="jz-main" id="main" aria-live="polite"><p>正在连接本地工作台…</p></main>
   <output id="notice" role="status"></output>

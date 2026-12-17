@@ -13,7 +13,7 @@ export function activate(ctx) {
     const api = (path, body, method) => ctx.api('/api/' + path, {signal: controller.signal, method: method || (body ? 'POST' : 'GET'),
       headers: {'Content-Type': 'application/json', 'X-Jizai-Arm': armedTarget === ctx.target.get() && Date.now() < armedUntil ? arm : ''},
       ...(body ? {body: JSON.stringify(body)} : {})});
-    const button = (parent, title, fn) => { const el = node('button', title); el.onclick = () => run(fn); parent.append(el); return el; };
+    const button = (parent, title, fn, kind = '') => { const el = node('button', title); el.className = kind; el.onclick = () => run(fn); parent.append(el); return el; };
     const field = (parent, title, value = '') => { const label = node('label', title), input = node('input'); input.value = value; label.append(input); parent.append(label); return input; };
     const selector = node('select'), filter = node('select'); selector.setAttribute('aria-label', 'CT 表'); filter.setAttribute('aria-label', '分组筛选'); controls.append(selector, filter);
     const name = field(controls, '表名');
@@ -35,25 +35,29 @@ export function activate(ctx) {
           const current = values.find(value => value.entry_id === item.entry_id); row.append(node('td', current ? current.resolved ? JSON.stringify(current.value) : '未解析' : '尚未绑定'));
           const actions = node('td'); row.append(actions); table.append(row);
           if (admin) {
-            const input = field(actions, 'JSON 值', current?.resolved ? JSON.stringify(current.value) : '0');
+            const tools = node('div'), more = node('details');
+            tools.className = 'jz-ct-tools'; more.className = 'jz-ct-more';
+            more.append(node('summary', '⋯ 详细')); actions.append(tools);
+            const input = field(tools, 'JSON 值', current?.resolved ? JSON.stringify(current.value) : '0');
             const valueType = node('select'); valueType.setAttribute('aria-label', 'value_type');
             for (const id of ['', 'i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'f32', 'f64']) valueType.append(new Option(id || '自动类型', id));
-            valueType.value = [...valueType.children].some(n => n.value === item.value_type) ? item.value_type : ''; actions.append(valueType);
-            const interval = field(actions, 'interval_ms', '500'), ruleId = field(actions, 'rule_id'); interval.type = 'number';
-            const dryRun = field(actions, 'dry_run 预演'); dryRun.type = 'checkbox';
-            const expectedRev = field(actions, 'expected_rev（可选）'); expectedRev.type = 'number';
-            button(actions, '改值', async () => {
+            valueType.value = [...valueType.children].some(n => n.value === item.value_type) ? item.value_type : ''; more.append(valueType);
+            const interval = field(more, 'interval_ms', '500'), ruleId = field(more, 'rule_id'); interval.type = 'number';
+            const dryRun = field(more, 'dry_run 预演'); dryRun.type = 'checkbox';
+            const expectedRev = field(more, 'expected_rev（可选）'); expectedRev.type = 'number';
+            button(tools, '改值', async () => {
               await apply({action: 'mutate', path: item.path, value: JSON.parse(input.value), dry_run: dryRun.checked,
                 ...(valueType.value ? {value_type: valueType.value} : {}), ...(expectedRev.value ? {expected_rev: Number(expectedRev.value)} : {})});
               if (!dryRun.checked) await bind();
-            });
+            }, 'jz-btn');
+            tools.append(more);
             frozen.onchange = () => run(async () => {
               try { await apply(rule ? {action: 'unfreeze', rule_id: rule.rule_id} : {action: 'freeze', path: item.path, value: JSON.parse(input.value),
                 interval_ms: Number(interval.value), ...(ruleId.value ? {rule_id: ruleId.value} : {})}); await bind(); }
               finally { if (!disposed) render(); }
             });
-            button(actions, '编辑', () => { editing = index; alias.value = item.alias || ''; path.value = item.path; type.value = item.value_type || ''; entryGroup.value = item.group || ''; });
-            button(actions, '删除条目', () => { entries.splice(index, 1); values = []; editing = -1; render(); });
+            button(more, '编辑', () => { editor.open = true; alias.focus(); editing = index; alias.value = item.alias || ''; path.value = item.path; type.value = item.value_type || ''; entryGroup.value = item.group || ''; });
+            button(more, '删除条目', () => { entries.splice(index, 1); values = []; editing = -1; render(); }, 'jz-danger');
           }
         });
       }
@@ -86,21 +90,24 @@ export function activate(ctx) {
     const apply = async body => {
       if (armedTarget !== ctx.target.get() || Date.now() >= armedUntil) throw new Error('请先布防当前目标');
       const selected = ctx.target.get(), result = await api('ct/apply-entry', {target: selected, ...body});
-      if (!disposed && selected === ctx.target.get()) preview.textContent = (body.dry_run ? 'dry_run 预演：\n' : '执行回执：\n') + JSON.stringify(result, null, 2);
+      if (!disposed && selected === ctx.target.get()) {
+        preview.className = body.dry_run ? '' : 'jz-receipt';
+        preview.textContent = (body.dry_run ? 'dry_run 预演：\n' : '执行回执：\n') + JSON.stringify(result, null, 2);
+      }
       return result;
     };
     selector.onchange = () => run(load); filter.onchange = render;
-    button(controls, '刷新表列表', list); button(controls, '绑定并刷新当前目标值', bind);
-    let editing = -1, alias, path, type, entryGroup;
+    button(controls, '刷新表列表', list); button(controls, '绑定并刷新当前目标值', bind, 'jz-btn');
+    let editing = -1, editor, alias, path, type, entryGroup;
     if (admin) {
       button(controls, '新建表', () => { generation++; selector.value = ''; name.value = ''; entries = []; groups = []; values = []; rules = []; editing = -1; refreshGroups(); render(); name.focus(); });
       button(controls, '保存 CT', async () => { const saved = name.value; await api('ct/tables', {app_name: saved, entries, groups}); await list(); selector.value = saved; await load(); });
-      button(controls, '删除 CT', async () => { if (selector.value && window.confirm('确认删除 ' + selector.value + '？')) { await api('ct/tables', {app_name: selector.value}, 'DELETE'); await list(); } });
+      button(controls, '删除 CT', async () => { if (selector.value && window.confirm('确认删除 ' + selector.value + '？')) { await api('ct/tables', {app_name: selector.value}, 'DELETE'); await list(); } }, 'jz-danger');
       button(controls, '布防当前目标 60s', async () => {
         const selected = ctx.target.get(), result = await api('trainer/write/arm', {target: selected});
         if (!disposed && selected === ctx.target.get()) { arm = result.arm_token; armedTarget = selected; armedUntil = Date.now() + result.expires_in * 1000; notice.textContent = '已布防 60s'; }
       });
-      const editor = node('details'), fields = node('section'); editor.append(node('summary', '新增 / 编辑条目'), fields); host.append(editor);
+      editor = node('details'); const fields = node('section'); fields.className = 'jz-controls'; editor.append(node('summary', '新增 / 编辑条目'), fields); host.append(editor);
       alias = field(fields, '别名'); path = field(fields, '路径 / 地址'); type = field(fields, '类型'); entryGroup = field(fields, '分组');
       button(fields, '应用条目编辑', () => {
         if (!path.value.trim()) throw new Error('路径不能为空');

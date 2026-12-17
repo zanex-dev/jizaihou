@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import asdict, dataclass
+import copy
+from dataclasses import asdict, dataclass, replace
 import json
 import math
 import sys
@@ -14,6 +15,11 @@ from jizaihou import __version__
 from jizaihou.core.contracts import ActionIntent
 from jizaihou.engine import JizaiEngine
 from jizaihou.protocol.jrp import parse_json_bounded
+from jizaihou.security.taint_gate import CapabilityScope
+
+_DESKTOP_TOOLS = {"jizai_act", "jizai_visual_act", "jizai_demo_compile"}
+_DESKTOP_OPERATIONS = ("snapshot", "invoke", "set_value", "capture", "click",
+                       "type_text", "key_press", "hotkey", "window_restore", "window_focus")
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,13 +29,70 @@ class JizaiToolSpec:
     input_schema: dict[str, Any]
     read_only: bool
     handler: Callable[[Mapping[str, Any]], Any]
+    annotations: dict[str, Any] | None = None
+
+
+_SAFE_DIAGNOSTIC_TOOLS = frozenset({
+    "jizai_windows",
+    "jizai_cdp_targets",
+    "jizai_pulse",
+    "jizai_skills",
+})
+_SENSITIVE_READ_ONLY_TOOLS = frozenset({
+    "jizai_observe",
+    "jizai_signal_snapshot",
+    "jizai_roi_read",
+    "jizai_anchor_locate",
+    "jizai_trainer_scan",
+    "jizai_trainer_dig",
+    "jizai_trainer_slots",
+    "jizai_state_inspect",
+    "jizai_state_watch_diff",
+})
+_SAFE_DIAGNOSTIC_ANNOTATIONS: dict[str, bool] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+_SENSITIVE_READ_ONLY_ANNOTATIONS: dict[str, bool] = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "openWorldHint": True,
+}
+_MUTATING_TOOL_ANNOTATIONS: dict[str, bool] = {
+    "readOnlyHint": False,
+    "destructiveHint": True,
+    "openWorldHint": False,
+}
+
+
+def _resolve_tool_annotations(spec: JizaiToolSpec) -> dict[str, Any]:
+    """Return tiered MCP annotations; high-sensitivity read-only tools never get readOnlyHint=True."""
+    if spec.annotations is not None:
+        return copy.deepcopy(spec.annotations)
+    if not spec.read_only:
+        return dict(_MUTATING_TOOL_ANNOTATIONS)
+    if spec.name in _SAFE_DIAGNOSTIC_TOOLS:
+        return dict(_SAFE_DIAGNOSTIC_ANNOTATIONS)
+    if spec.name in _SENSITIVE_READ_ONLY_TOOLS:
+        return dict(_SENSITIVE_READ_ONLY_ANNOTATIONS)
+    return dict(_SENSITIVE_READ_ONLY_ANNOTATIONS)
 
 
 def build_jizai_tool_specs(
     engine: JizaiEngine,
     *,
     read_only: bool = False,
+    desktop_only: bool = False,
 ) -> list[JizaiToolSpec]:
+    def _dispatch(intent: ActionIntent) -> dict[str, Any]:
+        if desktop_only:
+            # Macro expansion must not broaden the requested operation.
+            scope = CapabilityScope(allowed_operations=(intent.operation,))
+            return engine.execute(intent, scope=scope).to_dict()
+        return engine.execute(intent).to_dict()
+
     def _signal_snapshot(args: Mapping[str, Any]) -> Any:
         from jizaihou.signal import SignalSanitizer, capture_signal_snapshot
 
@@ -91,9 +154,11 @@ def build_jizai_tool_specs(
             target=str(hwnd),
             params={"hwnd": hwnd, "query": str(args.get("query", ""))},
         )
-        return engine.execute(intent).to_dict()
+        return _dispatch(intent)
 
     def _act(args: Mapping[str, Any]) -> Any:
+        if desktop_only and (args.get("domain") != "desktop" or args.get("operation") not in _DESKTOP_OPERATIONS):
+            raise ValueError("Expected an allowed desktop operation")
         params = dict(args.get("params") or {})
         if type(params.get("ignore_human_yield", False)) is not bool:
             raise ValueError("ignore_human_yield must be a boolean")
@@ -104,7 +169,7 @@ def build_jizai_tool_specs(
             target=str(args.get("target", "")),
             params=params,
         )
-        return engine.execute(intent).to_dict()
+        return _dispatch(intent)
 
     def _cdp_eval(args: Mapping[str, Any]) -> Any:
         ws_url = str(args["ws_url"])
@@ -151,7 +216,7 @@ def build_jizai_tool_specs(
             target=str(args["target"]),
             params=params,
         )
-        return engine.execute(intent).to_dict()
+        return _dispatch(intent)
 
     def _state_mutate(args: Mapping[str, Any]) -> Any:
         action = str(args["action"]).strip().lower()
@@ -279,8 +344,10 @@ def build_jizai_tool_specs(
                 target=str(hwnd),
                 params=params,
             )
-            return engine.execute(intent).to_dict()
+            return _dispatch(intent)
 
+        if desktop_only:
+            raise ValueError("Desktop MCP only supports one-shot visual actions")
         if mode in ("watch_start", "watch_cancel", "watch_list"):
             watch_action = mode.removeprefix("watch_")
             w_params: dict[str, Any] = {"watch_action": watch_action}
@@ -540,6 +607,18 @@ def build_jizai_tool_specs(
     def _trainer_radar(args: Mapping[str, Any]) -> Any:
         action = str(args["action"]).strip().lower()
         target = str(args.get("target") or args.get("endpoint") or "")
+        has_range_bound = ("start_address" in args) or ("end_address" in args)
+        has_preview_limit = "preview_limit" in args
+        if has_range_bound and action != "scan_first":
+            raise ValueError("start_address and end_address are only supported for native scan_first")
+        if has_preview_limit and action not in ("scan_first", "scan_next"):
+            raise ValueError("preview_limit is only supported for native scan_first and scan_next")
+        if "start_address" in args and (type(args["start_address"]) is not int):
+            raise ValueError("start_address must be an integer")
+        if "end_address" in args and (type(args["end_address"]) is not int):
+            raise ValueError("end_address must be an integer")
+        if has_preview_limit and (type(args["preview_limit"]) is not int or not 0 <= args["preview_limit"] <= 1000):
+            raise ValueError("preview_limit must be an integer between 0 and 1000")
         if action == "promote":
             return engine.promote_scanned_address(
                 target,
@@ -586,6 +665,9 @@ def build_jizai_tool_specs(
             "writable_only",
             "ignore_case",
             "max_scan_bytes",
+            "start_address",
+            "end_address",
+            "preview_limit",
             "target_address",
             "max_offset",
             "max_chains",
@@ -604,6 +686,7 @@ def build_jizai_tool_specs(
         if native_scan:
             params.update(native=True, action=action)
         elif (action == "pointer_scan" or "ignore_case" in params or "max_scan_bytes" in params
+              or has_range_bound or has_preview_limit
               or params.get("mode") in ("unknown", "text") or params.get("value_type") in ("utf8", "utf16le")):
             raise ValueError("Advanced memory scans require a mounted native slot")
         intent = ActionIntent(
@@ -626,9 +709,11 @@ def build_jizai_tool_specs(
                 result = slot.scan_pointer_chains(**{k: params[k] for k in keys if k in params})
             else:
                 keys = (("value", "value_type", "mode", "min_value", "max_value", "pattern", "alignment",
-                         "max_results", "writable_only", "ignore_case", "max_scan_bytes") if action == "scan_first"
+                         "max_results", "writable_only", "ignore_case", "max_scan_bytes",
+                         "start_address", "end_address") if action == "scan_first"
                         else ("mode", "value", "min_value", "max_value", "tolerance") if action == "scan_next" else ())
                 scan_args = {k: params[k] for k in keys if k in params}
+                preview_limit = params.get("preview_limit", 50)
                 if action != "scan_reset":
                     if isinstance(params.get("range"), (list, tuple)) and len(params["range"]) == 2:
                         for key, bound in zip(("min_value", "max_value"), params["range"]):
@@ -638,6 +723,25 @@ def build_jizai_tool_specs(
                     if action == "scan_first" and "max_results" not in scan_args and "max_candidates" in params:
                         scan_args["max_results"] = params["max_candidates"]
                 result = getattr(slot, action)(**scan_args)
+                if action in ("scan_first", "scan_next") and isinstance(result, dict) and isinstance(result.get("candidates"), list):
+                    full_candidates = result["candidates"]
+                    stored = len(full_candidates)
+                    max_preview_bytes = 2 * 1024 * 1024
+                    preview_items: list[Any] = []
+                    preview_bytes = 2  # "[]"
+                    for item in full_candidates[:preview_limit]:
+                        sep_bytes = 2 if preview_items else 0  # ", "
+                        # Match handle_request (ensure_ascii=False, default separators) -> serve_stdio (ensure_ascii=True).
+                        item_inner = json.dumps(item, ensure_ascii=False)
+                        item_bytes = len(json.dumps(item_inner, ensure_ascii=True).encode("utf-8")) - 2
+                        if preview_bytes + sep_bytes + item_bytes > max_preview_bytes:
+                            break
+                        preview_items.append(item)
+                        preview_bytes += sep_bytes + item_bytes
+                    result["candidates"] = preview_items
+                    result["stored_candidates"] = stored
+                    result["returned_candidates"] = len(preview_items)
+                    result["candidates_truncated_in_response"] = len(preview_items) < stored
             receipt = ActionReceipt(intent_id=intent.intent_id, ok=True, output=result,
                                     channel_used=ChannelTier.TIER_0_PROGRAMMATIC)
             engine.audit_ledger.append("action_executed", {"intent_id": intent.intent_id, "operation": intent.operation,
@@ -722,6 +826,8 @@ def build_jizai_tool_specs(
         return engine.read_window_roi(hwnd, roi=roi_tuple, lang=lang)
 
     def _demo_compile(args: Mapping[str, Any]) -> Any:
+        if desktop_only and args.get("domain", "desktop") != "desktop":
+            raise ValueError("Desktop MCP only supports desktop demonstrations")
         action = str(args.get("action") or "compile").strip().lower()
         session_id = str(args["session_id"])
         if action == "record_click":
@@ -785,7 +891,8 @@ def build_jizai_tool_specs(
         ),
         JizaiToolSpec(
             name="jizai_act",
-            description="Route and execute a structured ActionIntent through the four-tier waterfall.",
+            description=("Execute a single desktop action on params.hwnd." if desktop_only else
+                         "Route and execute a structured ActionIntent through the four-tier waterfall."),
             input_schema={
                 "type": "object",
                 "properties": {
@@ -940,6 +1047,7 @@ def build_jizai_tool_specs(
         JizaiToolSpec(
             name="jizai_visual_act",
             description=(
+                "Execute a single guarded visual desktop action." if desktop_only else
                 "Execute a guarded 0-token visual precondition + anchor-click/hotkey combo or manage "
                 "background watch jobs through the taint gate and SHA-256 audit ledger."
             ),
@@ -1155,6 +1263,9 @@ def build_jizai_tool_specs(
                     "writable_only": {"type": "boolean"},
                     "ignore_case": {"type": "boolean", "description": "ASCII text matching only"},
                     "max_scan_bytes": {"type": "integer"},
+                    "start_address": {"type": "integer", "description": "Inclusive start address for native scan_first ([start_address, end_address))."},
+                    "end_address": {"type": "integer", "description": "Exclusive end address for native scan_first ([start_address, end_address))."},
+                    "preview_limit": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 50, "description": "Max candidates returned in MCP response for native scan_first/scan_next (subject also to a 2 MiB JSON byte ceiling); slot retains full stored candidates."},
                     "target_address": {"type": "integer"},
                     "max_offset": {"type": "integer"},
                     "max_chains": {"type": "integer"},
@@ -1270,9 +1381,23 @@ def build_jizai_tool_specs(
             handler=_demo_compile,
         ),
     ]
+    annotated_specs = [
+        replace(s, annotations=_resolve_tool_annotations(s))
+        for s in all_specs
+    ]
     if read_only:
-        return [s for s in all_specs if s.read_only]
-    return all_specs
+        return [s for s in annotated_specs if s.read_only]
+    if desktop_only:
+        specs = [s for s in annotated_specs if s.read_only or s.name in _DESKTOP_TOOLS]
+        for spec in specs:
+            if spec.name in ("jizai_act", "jizai_demo_compile"):
+                spec.input_schema["properties"]["domain"]["enum"] = ["desktop"]
+            if spec.name == "jizai_act":
+                spec.input_schema["properties"]["operation"]["enum"] = list(_DESKTOP_OPERATIONS)
+            elif spec.name == "jizai_visual_act":
+                spec.input_schema["properties"]["mode"]["enum"] = ["once"]
+        return specs
+    return annotated_specs
 
 
 class JizaiMcpServer:
@@ -1283,14 +1408,20 @@ class JizaiMcpServer:
         engine: JizaiEngine,
         *,
         read_only: bool = False,
+        desktop_only: bool = False,
         framing: str = "auto",
     ) -> None:
+        if desktop_only:
+            from jizaihou.bridges.engine_daemon import DaemonEngineClient
+
+            if isinstance(engine, DaemonEngineClient):
+                raise ValueError("Desktop MCP requires a local engine")
         self._engine = engine
         self._read_only = bool(read_only)
         self._framing = framing
         self._specs = {
             spec.name: spec
-            for spec in build_jizai_tool_specs(engine, read_only=self._read_only)
+            for spec in build_jizai_tool_specs(engine, read_only=self._read_only, desktop_only=desktop_only)
         }
 
     @property
@@ -1322,14 +1453,16 @@ class JizaiMcpServer:
             return None
 
         if method == "tools/list":
-            tools = [
-                {
+            tools = []
+            for spec in self._specs.values():
+                tool_payload: dict[str, Any] = {
                     "name": spec.name,
                     "description": spec.description,
                     "inputSchema": spec.input_schema,
                 }
-                for spec in self._specs.values()
-            ]
+                if spec.annotations is not None:
+                    tool_payload["annotations"] = copy.deepcopy(spec.annotations)
+                tools.append(tool_payload)
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
 
         if method == "tools/call":

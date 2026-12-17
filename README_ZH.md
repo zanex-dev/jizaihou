@@ -1,13 +1,13 @@
 <h1 align="center">Jizaihou (自在法)</h1>
 
 <p align="center">
-  <strong>让 AI 优先用软件原生接口（而不是盲目全屏截屏乱点鼠标）来安全、稳定操控与监控本地桌面软件和浏览器的零依赖自动化工具（<code>v0.9.0</code>）。</strong>
+  <strong>让 AI 优先用软件原生接口（而不是盲目全屏截屏乱点鼠标）来安全、稳定操控与监控本地桌面软件和浏览器的零依赖自动化工具（<code>v0.10.0</code>）。</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/zanex-dev/jizaihou/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/zanex-dev/jizaihou/actions/workflows/ci.yml/badge.svg" /></a>
-  <a href="pyproject.toml"><img alt="Version 0.9.0" src="https://img.shields.io/badge/Version-0.9.0-38bdf8?style=flat-square" /></a>
-  <a href="tests/"><img alt="Tests 654/654 passing" src="https://img.shields.io/badge/Tests-654%2F654%20Dual--Mode-brightgreen?style=flat-square" /></a>
+  <a href="pyproject.toml"><img alt="Version 0.10.0" src="https://img.shields.io/badge/Version-0.10.0-38bdf8?style=flat-square" /></a>
+  <a href="tests/"><img alt="Tests 1006/1006 passing" src="https://img.shields.io/badge/Tests-1006%2F1006%20Dual--Mode-brightgreen?style=flat-square" /></a>
   <a href="LICENSE"><img alt="License: PolyForm NC 1.0 + JRP MIT" src="https://img.shields.io/badge/License-PolyForm%20NC%201.0%20%7C%20JRP%20MIT-e11d48?style=flat-square" /></a>
   <a href="pyproject.toml"><img alt="Python 3.15+ (0 deps)" src="https://img.shields.io/badge/Python-3.15%2B%20(0%20deps)-3776AB?style=flat-square&logo=python&logoColor=white" /></a>
   <img alt="Stdio / 127.0.0.1 Only" src="https://img.shields.io/badge/Network-stdio%20%2F%20127.0.0.1%20only-059669?style=flat-square" />
@@ -82,7 +82,7 @@ grep -rnE "HTTPConnection|urlopen|subprocess|socket|0\.0\.0\.0|shell=True" ./jiz
 - **场景 C｜开源软件与单机引擎修改器生态**：多语言秒扫 `.CT` 金库、Python 3.15 `sys.remote_exec` 活体热附着、Cheat Engine 风格差分搜值 + PEP 669 `sys.monitoring` 反向追踪谁改了值、跨版本 `.jct.json` 分享，以及 5 行接入开放的 `JRP/1.1` 插槽。
 - **场景 D｜无 API 闭源桌面软件轻量兜底**：先走 OS 正门（回环 CDP / COM / 纯 `ctypes` COM STA 与 Win32 UIA），仅在自绘控件处退至“前置依赖小图 + 目标落点小图”做 0-Token 确定性操作。
 
-### 🧪 作者坦诚说明：`v0.9.0` 的真实边界与刻意取舍
+### 🧪 作者坦诚说明：`v0.10.0` 的真实边界与刻意取舍
 
 1. **刻意克制前端视觉**：`jizaihou` 明确拒绝捆绑 OpenCV、RapidOCR、OmniParser 或全屏 VLM 状态机。`jizaihou/vision/` 的唯一职责是在后端与 UIA 真正摸不到时，提供**小切片锚点对齐与局部 ROI 差分**。
 2. **当前 `jizai run exec` 的实况范围**：`ControlledRunProfile` 当前面向静态非交互命令（`shell=False`、`stdin=DEVNULL`、`attempt=1`）并产出 Git 整树冻结快照（`change.patch`、`status.txt`、`snapshot.json`）。需要坦诚说明：文件只读属性并非 OS 级沙箱，未跟踪文件仅记文件名（不进二进制补丁），运行中交互式 PTY 转发留待后续里程碑推进。
@@ -165,6 +165,8 @@ flowchart TB
 pip install -e . --no-deps
 jizai status --banner
 jizai audit verify
+# 可选：启动本机回环 15 面板 Web 工作台（零第三方依赖）
+jizai ui
 ```
 
 ### 2. 任意 Python 3.15+ 开源应用 5 行代码接入 JRP/1.1
@@ -227,6 +229,8 @@ jizai anchor act --hwnd 123456 --require ready_icon --target-anchor apply_btn --
 
 > 传入 `--read-only` 仅暴露 **13 个严格只读观测/快照工具**（`jizai_signal_snapshot`、`jizai_windows`、`jizai_observe`、`jizai_pulse`、`jizai_trainer_scan`、`jizai_state_inspect`、`jizai_anchor_locate`、`jizai_trainer_slots`、`jizai_cdp_targets`、`jizai_state_watch_diff`、`jizai_roi_read` 等）；省略该参数则开放全部 **26 个工具**（全程受 CaMeL 污点闸门与 SHA-256 审计链管控）。
 
+> 使用 `jizai mcp-desktop` 启动 **16 个工具**的桌面档。在 13 个只读工具之外，增加桌面操作、单次视觉操作、示范录制与编译。桌面输入可能影响前台窗口，请先核对目标。
+
 > **宏封签密钥说明**：`JizaishikiCompiler` 默认使用公开密钥仅做 `integrity_only` 完整性校验；如需共享密钥认证，请向 `JizaishikiCompiler` 注入 `hmac_secret` 或设置 `JIZAIHOU_MACRO_HMAC_SECRET`，并开启 `require_custom_secret=True` 拒绝默认公开密钥。
 
 ---
@@ -234,7 +238,7 @@ jizai anchor act --hwnd 123456 --require ready_icon --target-anchor apply_btn --
 ## 🧩 双模式测试验证
 
 ```powershell
-# 裸核与全插件双模式全量测试（654 项，零 ResourceWarning）
+# 裸核与全插件双模式全量测试（1,006 项，零 ResourceWarning）
 $env:JIZAIHOU_DISABLE_PLUGINS = "1"; python -B -W error::ResourceWarning -m unittest discover -s tests -v
 $env:JIZAIHOU_DISABLE_PLUGINS = "0"; python -B -W error::ResourceWarning -m unittest discover -s tests -v
 ```
@@ -245,7 +249,7 @@ $env:JIZAIHOU_DISABLE_PLUGINS = "0"; python -B -W error::ResourceWarning -m unit
 
 7 座微内核之间保持 **0 相互硬依赖**——既可全栈咬合，也可单拎 `jizaihou` 独立插入任意 MCP/CLI 工作流：
 
-- [`zanex-dev/jizaihou`](https://github.com/zanex-dev/jizaihou)（**自在法**，`v0.9.0`）— 通用软件神经桥接层、JRP/1.1、四级执行瀑布流与 0-Token 信号微内核
+- [`zanex-dev/jizaihou`](https://github.com/zanex-dev/jizaihou)（**自在法**，`v0.10.0`）— 通用软件神经桥接层、JRP/1.1、四级执行瀑布流、15 面板 Web 工作台与 0-Token 信号微内核
 - [`zanex-dev/shinobu`](https://github.com/zanex-dev/shinobu)（**忍野忍**，`v1.6.0`）— 零依赖 AI 伴侣微内核运行时（本地桌面 + 7×24 云边协同）
 - [`zanex-dev/reiji-maigo`](https://github.com/zanex-dev/reiji-maigo)（**零时迷子**，`v0.4.0`）— 双层工作记忆、双时态状态机与三蜂蒸馏微内核
 - [`zanex-dev/rasen-fuukin`](https://github.com/zanex-dev/rasen-fuukin)（**螺旋风琴**，`v0.7.0`）— 前瞻意图滚筒、封绝只读沙箱与 VoI 耳语微内核

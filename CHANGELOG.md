@@ -8,11 +8,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
-## Wave 6 - 2026-12-11
+## [0.10.0] - 2026-12-17 — Loopback 15-Panel Web Workbench, Native Memory Slot & WAL, Shared Engine Daemon, `mcp-desktop` & Between Shell
 
-- Added loopback `DevToolsActivePort` / browser-WebSocket CDP discovery when `/json/list` is unavailable, with explicit refusal diagnostics and existing virtual-slot mounting.
-- Added bounded `await_user_focus_ms` for desktop single actions: user focus, 0.8s input idle, then complete human/live guard checks. Default behavior and foreground-lock restrictions remain unchanged.
-- Unified workbench audit counts with the ledger; added shared text-only empty states, labelled empty vision selectors, responsive navigation/topbar, local table scrolling and active-state/spacing fixes. No new theme, preset, dependency or CSP change.
+Major capability release on Python `>= 3.15` pure standard library (`dependencies = []`), expanding **`jizaihou` (自在法)** from a core bridge microkernel into a complete local operator workbench with guarded native process memory scanning, write-ahead WAL recovery, authenticated shared-engine daemon RPC, desktop-scoped MCP (`jizai mcp-desktop`), real-host browser/focus ergonomics, and the **Between (映界)** shell (**1,006/1,006 dual-mode tests passing with `-W error::ResourceWarning`**).
+
+### Added
+- **Loopback 15-Panel Web Workbench & "Between (映界)" Shell (`jizai ui`, `jizaihou/bridges/web_ui*.py`, `ui_assets/`)**:
+  - Added dual-token (`admin` / `read_only`) loopback Web workbench with **15 navigation panels**, **18 optional built-in plugins**, **132 exact HTTP route pairs**, 5 live streaming popouts (`live-pulse`, `signal-stream`, `window-inspector`, `memory-watch`, `audit-tail`), command palette, armed write approval with permanent circuit breakers, and strict zero-dependency CSP.
+  - Added full-stack panels covering Signal & Offline Signal Lab, Observe, Trainer & CT Table workspace, Scan Lab, Trace & Heap Radar, Source Analyzer, CDP & Zero-Patch Launcher, Vision canvas with memory-only WinRT OCR (whole frames never hit disk, audit, or evidence; only bounded anchor crops persist), Controlled CLI Run cards, Audit/Approval/Automation consoles, Shared Daemon controls, and sanitized checksummed evidence export.
+  - Added the **"Between (映界 / 两个窗口之间)"** shell refresh: two new presets (`between-light` / `between-night` alongside the 4 existing themes, keeping `moss-tactical` as default), 15 inline SVG navigation icons, appearance dialog, topbar `#spotlight`, `ctx.hasPanel()` / `ctx.navigate(id, prefill)` cross-panel bridge, explicit-confirmation Vision → Signal handoff, CT action-column decluttering, unified ledger audit counts, and shared text-only empty states.
+- **Native Process Memory Slot, Large-Memory Vectorized Scanning & Write-Ahead WAL (`jizaihou/state/native_slot.py`, `native_pointer_scan.py`, `write_wal.py`, `backends/win32_memory.py`)**:
+  - Added guarded `NativeProcessSlot` for numeric, text, AOB, unknown-initial, and bounded pointer scans with signature rebinding and admin-gated in-place access transitions.
+  - Added write-ahead WAL persistence (`write_wal` SQLite table) with explicit `list_native_wal` / `recover_native_wal` recovery and conservative overlapping-WAL refusal.
+  - Upgraded native scanning with 4 MiB chunk reads, mode-tiered memory budgets (`unknown` capped at 16 MiB default / 64 MiB max; value/AOB/text up to 4 GiB default / 8 GiB max / 500k candidates), `start_address` / `end_address` range pagination with `next_address` cursors, vectorized `bytes.find` / literal-anchor / `struct.Struct.iter_unpack` / `heapq.merge` matching, and expanded pointer scan ceilings (64 MiB per region / 512 MiB total).
+- **Authenticated Shared Engine Daemon & Request-Level Token Scoping (`jizaihou/bridges/engine_daemon.py`, `jizai daemon`)**:
+  - Added loopback authenticated shared-engine daemon RPC for multi-client local coordination, with read-only capability scopes and request-level Web token role isolation.
+- **Tiered MCP Annotations, `jizai mcp-desktop` (16-Tool Desktop Profile) & 2 MiB Preview Cap (`jizaihou/bridges/mcp_stdio.py`, `jizaihou/cli.py`)**:
+  - Annotated all 26 MCP tools across three explicit trust tiers (4 low-sensitivity read-only diagnostics; 9 high-sensitivity inspection tools intentionally marked `readOnlyHint=False, openWorldHint=True` to prevent silent host auto-approval; 13 write tools marked `destructiveHint=True`).
+  - Added `jizai mcp-desktop` exposing 16 local-engine tools (13 read-only tools + desktop-scoped `jizai_act`, one-shot `jizai_visual_act`, and desktop `jizai_demo_compile`) with `CapabilityScope.allowed_operations` propagated into macro steps while hard-blocking process attachment, state mutation, freezing, and CDP script eval.
+  - Extended `jizai_trainer_radar` with `start_address`, `end_address`, `preview_limit`, and a post-serialization 2 MiB preview ceiling to stay safely inside the 8 MiB MCP frame cap.
+- **Real-Host Browser Discovery, Bounded Focus Waits & Wave 6.1 Human-Yield Opt-In (`protocol/cdp_bridge.py`, `router.py`, `security/live_guard.py`)**:
+  - Added loopback `DevToolsActivePort` / browser-WebSocket CDP fallback discovery when `/json/list` is unavailable, emitting explicit refusal diagnostics (`discovery=browser_ws`) while keeping browser debug consent manual.
+  - Added bounded `await_user_focus_ms` (`0..30000`, default `0`) for single desktop actions (wait for user focus, then `≥ 0.8s` input idle, then unchanged human/live guards) and Wave 6.1 opt-in human-yield diagnostics.
+
+### Changed
+- **Tier 2 UIA Hybrid Default & Strict Fallback Guard (`engine.py`, `channels/tier2_uia.py`, `backends/win32_uia.py`)**: Switched default Tier 2 UIA backend to `Win32HybridUiaBackend` (COM STA first) and strictly re-raise when `fallback_allowed=False` or `execution_state="outcome_unknown"` instead of silently degrading to native handles.
+- **Dynamic `JRP/1.1` Handshake & Remote-Capability-Aware Trainer (`protocol/jrp.py`, `bridges/web_ui_trainer.py`, `ui_assets/plugins/trainer.js`)**: `jrp.handshake` now advertises `jrp.listen` / `jrp.snapshot` / `jrp.respond` dynamically based on actual `event_bridge` and `readonly` state; the Web Trainer caches sanitized capability summaries (never leaking tokens/endpoints), adapts controls dynamically, and adds two-column staging, batch path reads, float tolerance, quick relock, and IME composition protection.
+
+### Fixed & Security
+- **Static `_versions` Backup Route Denial (`bridges/web_ui.py`)**: Hard-refused serving `_versions/` historical backup directories from workbench static asset routes (`45834b6`).
+- **Verification**: Verified **1,006/1,006 tests passing** in both `JIZAIHOU_DISABLE_PLUGINS=1` and `JIZAIHOU_DISABLE_PLUGINS=0` modes under `-W error::ResourceWarning`, plus `jizai signal audit` (73 episodes / 36,343 lines, 0 clean-room leaks) and `jizai signal bench` (`within_budget=true`).
+
+---
 
 ## [0.9.0] - 2026-12-07 — Public Launch: Dual-Track 0-Token Signal Microkernel, JRP/1.1 Event Handoffs, Pure-ctypes COM UIA, Staging Gate & Full-Stack Hardening
 

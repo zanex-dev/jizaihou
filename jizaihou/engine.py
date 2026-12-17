@@ -29,8 +29,8 @@ from jizaihou.analyzer import (
 )
 from jizaihou.backends import (
     Win32CaptureBackend,
+    Win32HybridUiaBackend,
     Win32InputBackend,
-    Win32NativeUiaBackend,
 )
 from jizaihou.channels.base import ChannelDriver
 from jizaihou.channels.tier0_programmatic import Tier0ProgrammaticDriver
@@ -213,7 +213,7 @@ class JizaiEngine:
         else:
             self.input_backend = None
 
-        self.uia_backend: UiaBackend = uia_backend if uia_backend is not None else Win32NativeUiaBackend()
+        self.uia_backend: UiaBackend = uia_backend if uia_backend is not None else Win32HybridUiaBackend()
         self.roi_reader: RoiTextReader | None = (
             RoiTextReader(self.capture_backend, ocr_backend=ocr_backend)
             if self.capture_backend is not None

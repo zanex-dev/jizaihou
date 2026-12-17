@@ -1,4 +1,4 @@
-# AGENTS.md — jizaihou (`v0.9.0`)
+# AGENTS.md — jizaihou (`v0.10.0`)
 
 - **Runtime**: Python `>= 3.15` pure standard library (`dependencies = []`).
 - **Testing**: Run `python -B -W error::ResourceWarning -m unittest discover -s tests -v` under both `JIZAIHOU_DISABLE_PLUGINS=1` and `JIZAIHOU_DISABLE_PLUGINS=0`.
@@ -59,7 +59,7 @@
 
 ## Verification Entry Points
 
-- Dual-mode full suite (975 tests discovered at Wave 6 assembly; both modes must pass with zero `ResourceWarning`):
+- Dual-mode full suite (1,006 tests discovered at v0.10.0; both modes must pass with zero `ResourceWarning`):
   - `JIZAIHOU_DISABLE_PLUGINS=1 python -B -W error::ResourceWarning -m unittest discover -s tests -v`
   - `JIZAIHOU_DISABLE_PLUGINS=0 python -B -W error::ResourceWarning -m unittest discover -s tests -v`
 - Signal corpus clean-room audit & benchmark:
@@ -91,6 +91,6 @@
 - CDP discovery prefers `/json/list`, then uses explicit `devtools_active_port` or `LOCALAPPDATA` candidates with a bounded local file and loopback `Target.getTargets`; fallback targets carry `discovery=browser_ws`, refusal records are diagnostics. Browser debugging consent remains manual.
 - Desktop single actions accept integer `params.await_user_focus_ms=0..30000` (default 0). Wait for foreground, then >=0.8s idle in one budget; check corner/cancel, then full unchanged human/live guards before dispatch. Grounding precedes final checks. Refused focus adds `needs_user_focus`, `hwnd`; waits add `waited_ms`/`phase` (`focus`, `idle`, `ready`, `guards`). No security-module edits or foreground-lock bypass.
 - The existing tier-sorted router prefers supported CDP operations; desktop physical coordinates are not automatically translated into CDP CSS coordinates.
-- Workbench uses ledger `count` for overview audit totals, shared text-only `kit.emptyState`, labelled empty vision selectors and responsive layouts. Static `_versions` routes remain unchanged by explicit scope withdrawal; existing backup assets may return 200. Preserve the backups and record this limitation.
-- Wave 6 main verification: 975 tests pass in each plugin mode with zero `ResourceWarning`; signal audit/bench use 73 episodes, with schema/clean-room valid and benchmark `within_budget=true`.
+- Workbench uses ledger `count` for overview audit totals, shared text-only `kit.emptyState`, labelled empty vision selectors and responsive layouts. Static `_versions` routes are hard-refused by `bridges/web_ui.py` (`45834b6`) so local backup assets are never served.
+- Wave 6.1 & `v0.10.0` convergence: added opt-in human-yield diagnostics, tiered MCP annotations & `jizai mcp-desktop` (16-tool desktop profile with operation-scope macro propagation), large-memory tiered/vectorized native scanning + 2 MiB MCP radar preview cap, default `Win32HybridUiaBackend` (no silent downgrade on `fallback_allowed=False`/`outcome_unknown`), dynamic `JRP/1.1` handshake advertisement + capability-aware Web Trainer, and the Between (`between-light`/`between-night`) shell refresh. Dual-mode verification: 1,006 tests pass in each plugin mode with zero `ResourceWarning`; signal audit/bench use 73 episodes, with schema/clean-room valid and benchmark `within_budget=true`.
 - Headless Chrome: four presets × 15 panels × 1280/900px = 120 cases, plus bare/reader = 60; all 180 pass with zero console/page/CSP errors, no page overflow or anchor/OCR overlap, matching ledger counts and no mock input events.

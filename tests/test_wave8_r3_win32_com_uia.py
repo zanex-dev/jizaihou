@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import tempfile
 import threading
 import unittest
 from typing import Any
@@ -29,6 +30,7 @@ from jizaihou.channels.base import UnsupportedChannelError
 from jizaihou.channels.tier2_uia import Tier2SemanticUiaDriver
 from jizaihou.channels.tier3_visual import RgbaFrame, Tier3VisualFallbackDriver
 from jizaihou.core.contracts import ActionIntent, ActionReceipt, ChannelTier, SemanticNode
+from jizaihou.engine import JizaiEngine
 from jizaihou.router import ChannelWaterfallRouter
 
 _S_OK = 0
@@ -467,6 +469,45 @@ class _FakeMinimalUser32:
 
 
 class TestWave8R3Win32ComUia(unittest.TestCase):
+    def test_default_engine_and_standalone_driver_read_com_before_visual_fallback(self) -> None:
+        button = SemanticNode(node_id="uia:1:7", role="button", name="Seven",
+                              rect=(0, 0, 40, 20), actionable=True)
+        shell = SemanticNode(node_id="hwnd:1", role="window", rect=(0, 0, 100, 80))
+        intent = ActionIntent(intent_id="calc", domain="desktop", operation="snapshot",
+                              target="100", params={"hwnd": 100})
+        capture = mock.Mock()
+        capture.capture_window.return_value = RgbaFrame(width=1, height=1, rgba_bytes=bytes(4))
+        with (
+            mock.patch.object(Win32NativeUiaBackend, "is_window_minimized", return_value=False),
+            mock.patch.object(Win32NativeUiaBackend, "get_window_area", return_value=8000),
+            mock.patch.object(Win32NativeUiaBackend, "collect_nodes", return_value=(shell,)) as native,
+            mock.patch.object(Win32ComUiaBackend, "collect_nodes", return_value=(button,)),
+            tempfile.TemporaryDirectory() as home,
+            JizaiEngine(home=home, load_plugins=False, capture_backend=capture,
+                        input_backend=mock.Mock()) as engine,
+        ):
+            driver = Tier2SemanticUiaDriver()
+            self.addCleanup(driver.close)
+            for entry in (engine, driver):
+                with self.subTest(entry=type(entry).__name__):
+                    result = entry.execute(intent)
+                    self.assertEqual(result.channel_used, ChannelTier.TIER_2_SEMANTIC_AX)
+                    self.assertEqual(result.output["nodes"][0]["name"], "Seven")
+            native.assert_not_called()
+            capture.capture_window.assert_not_called()
+
+    def test_hybrid_respects_com_no_fallback(self) -> None:
+        com, native = mock.Mock(), mock.Mock()
+        backend = Win32HybridUiaBackend(com_backend=com, native_backend=native)
+        self.addCleanup(backend.close)
+        for error in (UnsupportedChannelError("blocked", fallback_allowed=False),
+                      UnsupportedChannelError("timeout", execution_state="outcome_unknown")):
+            with self.subTest(error=str(error)):
+                com.collect_nodes.side_effect = error
+                with self.assertRaises(UnsupportedChannelError):
+                    backend.collect_nodes(100)
+        native.collect_nodes.assert_not_called()
+
     def test_com_uia_vtable_sta_affinity_memory_release_and_guards(self) -> None:
         caller_tid = threading.get_ident()
         tree = _link_siblings(

@@ -68,6 +68,66 @@ class TestBridgesAndCleanRoomGate(unittest.TestCase):
             raw_cl = out_cl.getvalue()
             self.assertTrue(raw_cl.startswith(b"Content-Length: "))
 
+    def test_mcp_tool_annotations_tiered_contract(self) -> None:
+        safe_tools = {
+            "jizai_windows",
+            "jizai_cdp_targets",
+            "jizai_pulse",
+            "jizai_skills",
+        }
+        sensitive_ro_tools = {
+            "jizai_observe",
+            "jizai_signal_snapshot",
+            "jizai_roi_read",
+            "jizai_anchor_locate",
+            "jizai_trainer_scan",
+            "jizai_trainer_dig",
+            "jizai_trainer_slots",
+            "jizai_state_inspect",
+            "jizai_state_watch_diff",
+        }
+        self.assertTrue(safe_tools.isdisjoint(sensitive_ro_tools))
+
+        with JizaiEngine(home=self.home, load_plugins=False) as engine:
+            full_specs = build_jizai_tool_specs(engine, read_only=False)
+            self.assertEqual(len(full_specs), 26)
+            ro_names = {s.name for s in full_specs if s.read_only}
+            rw_names = {s.name for s in full_specs if not s.read_only}
+            self.assertEqual(ro_names, safe_tools | sensitive_ro_tools)
+            self.assertEqual(len(rw_names), 13)
+            self.assertTrue(ro_names.isdisjoint(rw_names))
+
+            for mode_ro, expected_count in ((False, 26), (True, 13)):
+                server = JizaiMcpServer(engine, read_only=mode_ro, framing="auto")
+                resp = server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+                assert resp is not None
+                tools = resp["result"]["tools"]
+                self.assertEqual(len(tools), expected_count)
+                for tool in tools:
+                    name = tool["name"]
+                    ann = tool.get("annotations")
+                    self.assertIsInstance(ann, dict, msg=f"{name} missing annotations")
+                    assert isinstance(ann, dict)
+                    if name in safe_tools:
+                        self.assertEqual(
+                            ann,
+                            {
+                                "readOnlyHint": True,
+                                "destructiveHint": False,
+                                "idempotentHint": True,
+                                "openWorldHint": False,
+                            },
+                        )
+                    elif name in sensitive_ro_tools:
+                        self.assertIs(ann.get("readOnlyHint"), False, msg=f"{name} must NOT set readOnlyHint=True")
+                        self.assertIs(ann.get("destructiveHint"), False)
+                        self.assertIs(ann.get("openWorldHint"), True)
+                    else:
+                        self.assertIn(name, rw_names)
+                        self.assertIs(ann.get("readOnlyHint"), False)
+                        self.assertIs(ann.get("destructiveHint"), True)
+                        self.assertIs(ann.get("openWorldHint"), False)
+
     def test_signal_snapshot_read_only_mcp(self) -> None:
         import os
         from unittest.mock import patch
@@ -1008,7 +1068,7 @@ class TestBridgesAndCleanRoomGate(unittest.TestCase):
             __version__,
         )
 
-        self.assertEqual(__version__, "0.9.0")
+        self.assertEqual(__version__, "0.10.0")
         canvas = MockWindowCanvasBackend()
         canvas.register_window(1001, 128, 128, title="ClosedDemo")
 

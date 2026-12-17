@@ -74,6 +74,8 @@ def parse_json_bounded(raw_bytes: bytes, *, max_depth: int = _MAX_JSON_DEPTH) ->
     json.dumps(payload, ensure_ascii=False).encode("utf-8")
     return payload
 
+_RUN_METHODS = frozenset({"jrp.listen", "jrp.snapshot", "jrp.respond"})
+
 JRP_METHODS: frozenset[str] = frozenset(
     {
         "jrp.handshake",
@@ -96,9 +98,7 @@ JRP_METHODS: frozenset[str] = frozenset(
         "jrp.scan_reset",
         "jrp.trace_start",
         "jrp.trace_stop",
-        "jrp.listen",
-        "jrp.snapshot",
-        "jrp.respond",
+        *_RUN_METHODS,
     }
 )
 
@@ -628,12 +628,12 @@ class JrpSlotServer:
 
         if req_id is None and "id" not in payload:
             return None
-        if method in {'jrp.listen', 'jrp.snapshot', 'jrp.respond'}:
+        if method in _RUN_METHODS:
             result = _redact_run(result, self._auth_token)
         return _make_result_response(req_id, result)
 
     def _dispatch(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
-        if method in {'jrp.listen', 'jrp.snapshot', 'jrp.respond'}:
+        if method in _RUN_METHODS:
             if self.event_bridge is None:
                 raise ValueError('run event bridge is not configured')
             bridge = self.event_bridge
@@ -667,13 +667,19 @@ class JrpSlotServer:
 
         with self._lock:
             if method == "jrp.handshake":
+                # Run decisions belong to the bridge, independently of slot access_mode.
+                methods = JRP_METHODS
+                if self.event_bridge is None:
+                    methods = methods - _RUN_METHODS
+                elif self.event_bridge.readonly:
+                    methods = methods - {"jrp.respond"}
                 return {
                     "protocol": "JRP",
                     "version": JRP_VERSION,
                     "slot_id": self._slot.slot_id,
                     "app_name": self._slot.app_name,
                     "rev": self._slot.rev,
-                    "methods": sorted(JRP_METHODS),
+                    "methods": sorted(methods),
                     "auth_required": self._auth_token is not None,
                     "access_mode": self._access_mode,
                     "inspect_only": self._access_mode == "inspect_only",
@@ -941,7 +947,7 @@ class JrpLoopbackClient:
             _raise_jrp_error(response['error'], auth_token)
 
         result = response.get("result")
-        if method in {'jrp.listen', 'jrp.snapshot', 'jrp.respond'}:
+        if method in _RUN_METHODS:
             result = _redact_run(result, auth_token)
         else:
             result = _redact_auth(result, auth_token, text_scope=False)

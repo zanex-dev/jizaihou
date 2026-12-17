@@ -80,6 +80,8 @@ ES module 导出 `activate(ctx)`，通过以下插槽注册：
 | `subscribeSSE(topic, callback)` | 返回 dispose；回调参数为 data、eventName |
 | `target.get/set/onChange` | 当前槽位/目标，与弹窗同步；onChange 返回 off |
 | `theme.get/list/set/onChange` | 当前主题、preset、quiet；监听必须清理 |
+| `hasPanel(panelId)` | 仅主窗口中已注册的面板返回 true |
+| `navigate(panelId)` | 异步清理当前视图并切换到已注册面板。弹窗或未知 ID 会拒绝跳转 |
 | `openPopout(id, params?)` | 打开 manifest 声明的弹窗，token 由壳管理 |
 | `manifest` | 能力与插件状态快照，先探测能力再调用 |
 

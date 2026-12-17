@@ -1,6 +1,35 @@
-.jz-ct table { width: 100%; border-collapse: collapse; background: var(--surface); }
-.jz-ct td, .jz-ct th { padding: 8px; border-bottom: 1px solid var(--grid); text-align: left; overflow-wrap: anywhere; }
-.jz-ct summary { padding: 8px; color: var(--accent); cursor: pointer; }
-.jz-ct td input:not([type="checkbox"]) { max-width: 12em; }
-.jz-ct details { margin-bottom: 12px; overflow-x: auto; }
-.jz-ct label { display: inline-flex; flex-direction: column; gap: 4px; margin: 4px; }
+.jz-ct > :empty { display: none; }
+.jz-ct > [role=alert] { color: var(--danger); }
+.jz-ct > p { color: var(--accent); }
+.jz-ct details { margin-bottom: 12px; background: var(--surface); border: 1px solid var(--grid); border-radius: var(--radius); padding: 12px; }
+.jz-ct summary { color: var(--accent); cursor: pointer; font-weight: 600; }
+.jz-ct table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.jz-ct td, .jz-ct th { padding: 10px 6px; border-top: 1px solid var(--grid); text-align: left; overflow-wrap: anywhere; }
+.jz-ct th { font-weight: 400; color: var(--muted); font-size: 13px; }
+.jz-ct th:first-child { width: 8%; }
+.jz-ct th:nth-child(3) { width: 22%; }
+.jz-ct th:last-child { width: 36%; }
+.jz-ct td:nth-child(3), .jz-ct td:nth-child(5) { font-family: var(--font-mono); }
+.jz-ct td:nth-child(5) { font-weight: bold; }
+.jz-ct td:first-child input { appearance: none; width: 34px; height: 20px; border-radius: 12px; padding: 2px; margin: 0; vertical-align: middle; cursor: pointer; }
+.jz-ct td:first-child input::before { content: ""; display: block; background: var(--muted); border-radius: 50%; width: 14px; height: 14px; }
+.jz-ct td:first-child input:checked { background: var(--primary, var(--accent)); }
+.jz-ct td:first-child input:checked::before { transform: translateX(14px); background: var(--on-accent); }
+.jz-ct-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.jz-ct-tools > label { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 120px; white-space: nowrap; font-size: 12px; color: var(--muted); }
+.jz-ct-tools > label input { width: 100%; font: 14px/1.6 var(--font-mono); }
+.jz-ct .jz-ct-more { margin: 0; padding: 6px 10px; border-color: transparent; }
+.jz-ct-more summary { list-style: none; font-weight: 400; }
+.jz-ct-more[open] { flex-basis: 100%; background: var(--elevated); }
+.jz-ct-more label { display: grid; gap: 4px; margin-block: 8px; }
+.jz-ct-more label:has(input[type=checkbox]) { display: flex; }
+.jz-ct-more button + button { margin-left: 8px; }
+@media (max-width: 760px) {
+  .jz-ct tr { display: grid; grid-template-columns: 44px 1fr 1fr; }
+  .jz-ct th { display: none; }
+  .jz-ct td { min-width: 0; }
+  .jz-ct td:last-child { grid-column: 1 / -1; }
+}
+.jz-ct > .jz-controls { padding: 16px; gap: 8px; font-size: 13px; }
+.jz-ct > .jz-controls > label { flex: 1 1 110px; }
+.jz-ct > .jz-controls > label input { width: 100%; }

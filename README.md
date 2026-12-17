@@ -1,13 +1,13 @@
 <h1 align="center">Jizaihou (自在法)</h1>
 
 <p align="center">
-  <strong>A zero-dependency automation tool that lets AI control and monitor local desktop apps and browsers through native interfaces—instead of fragile full-screen screenshots and blind mouse clicking (<code>v0.9.0</code>).</strong>
+  <strong>A zero-dependency automation tool that lets AI control and monitor local desktop apps and browsers through native interfaces—instead of fragile full-screen screenshots and blind mouse clicking (<code>v0.10.0</code>).</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/zanex-dev/jizaihou/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/zanex-dev/jizaihou/actions/workflows/ci.yml/badge.svg" /></a>
-  <a href="pyproject.toml"><img alt="Version 0.9.0" src="https://img.shields.io/badge/Version-0.9.0-38bdf8?style=flat-square" /></a>
-  <a href="tests/"><img alt="Tests 654/654 passing" src="https://img.shields.io/badge/Tests-654%2F654%20Dual--Mode-brightgreen?style=flat-square" /></a>
+  <a href="pyproject.toml"><img alt="Version 0.10.0" src="https://img.shields.io/badge/Version-0.10.0-38bdf8?style=flat-square" /></a>
+  <a href="tests/"><img alt="Tests 1006/1006 passing" src="https://img.shields.io/badge/Tests-1006%2F1006%20Dual--Mode-brightgreen?style=flat-square" /></a>
   <a href="LICENSE"><img alt="License: PolyForm NC 1.0 + JRP MIT" src="https://img.shields.io/badge/License-PolyForm%20NC%201.0%20%7C%20JRP%20MIT-e11d48?style=flat-square" /></a>
   <a href="pyproject.toml"><img alt="Python 3.15+ (0 deps)" src="https://img.shields.io/badge/Python-3.15%2B%20(0%20deps)-3776AB?style=flat-square&logo=python&logoColor=white" /></a>
   <img alt="Stdio / 127.0.0.1 Only" src="https://img.shields.io/badge/Network-stdio%20%2F%20127.0.0.1%20only-059669?style=flat-square" />
@@ -82,7 +82,7 @@ Named after **Jizaihou (自在法, *Unrestricted Method*)** — intervening dire
 - **C. Open-Source Software & Single-Player Engine Trainer Ecosystem**: Scan polyglot repos into SQLite `.CT` vaults, attach live Python 3.15 processes via `sys.remote_exec`, run Cheat-Engine-style differential value scans & `sys.monitoring` what-writes traces, share `.jct.json` tables, or drop in a 5-line `JRP/1.1` slot.
 - **D. Closed-Source Desktop Fallback**: Walk OS front doors first (Loopback CDP / COM / pure-`ctypes` COM STA & Win32 UIA), dropping to 2× pyramid ZNCC small-patch anchors only for custom-drawn controls.
 
-### 🧪 Candid Author's Note: Honest Boundaries in `v0.9.0`
+### 🧪 Candid Author's Note: Honest Boundaries in `v0.10.0`
 
 1. **Deliberate Visual Restraint**: `jizaihou` intentionally refuses to bundle OpenCV, RapidOCR, OmniParser, or full-screen VLM state machines. Vision in `jizaihou/vision/` is deliberately scoped to **small precondition/target `.png` anchor alignment + WinRT ROI diffing** when backend/UIA doors are genuinely closed.
 2. **Real-World Scope of `jizai run exec` Today**: `ControlledRunProfile` currently executes static non-interactive argv profiles (`shell=False`, `stdin=DEVNULL`, `attempt=1`) with Git tree diff freezing (`change.patch` + `status.txt` + `snapshot.json`). Note that file read-only bits on frozen directories are not an OS sandbox, untracked files are recorded by name only unless staged, and interactive PTY forwarding is deliberately left for future milestones.
@@ -165,6 +165,8 @@ Evaluated via `jizai signal audit` & `jizai signal bench` over **73 episodes / 3
 pip install -e . --no-deps
 jizai status --banner
 jizai audit verify
+# Optional: launch the loopback 15-panel Web workbench (zero external deps)
+jizai ui
 ```
 
 ### 2. Embed JRP/1.1 in Any Python 3.15+ App (5 Lines)
@@ -227,6 +229,8 @@ Add to any MCP host (Claude Code, Codex CLI, Antigravity, Cursor):
 
 > Pass `--read-only` to expose only the **13 strictly read-only inspection/snapshot tools** (`jizai_signal_snapshot`, `jizai_windows`, `jizai_observe`, `jizai_pulse`, `jizai_trainer_scan`, `jizai_state_inspect`, `jizai_anchor_locate`, `jizai_trainer_slots`, `jizai_cdp_targets`, `jizai_state_watch_diff`, `jizai_roi_read`, etc.); omit `--read-only` to expose all **26 tools** governed by the CaMeL taint gate and audit chain.
 
+> Run `jizai mcp-desktop` for **16 tools**. It adds desktop actions, one-shot visual actions and demonstration recording/compilation to the 13 inspection tools. Desktop input can affect the active window. Verify the target before calling.
+
 > **Macro HMAC Seal Note**: `JizaishikiCompiler` uses a public `integrity_only` key by default. For shared-secret authentication, inject `hmac_secret` or set `JIZAIHOU_MACRO_HMAC_SECRET` and pass `require_custom_secret=True`.
 
 ---
@@ -234,7 +238,7 @@ Add to any MCP host (Claude Code, Codex CLI, Antigravity, Cursor):
 ## 🧩 Testing & Verification
 
 ```powershell
-# Dual-mode full test suite (654 tests, zero ResourceWarning)
+# Dual-mode full test suite (1,006 tests, zero ResourceWarning)
 $env:JIZAIHOU_DISABLE_PLUGINS = "1"; python -B -W error::ResourceWarning -m unittest discover -s tests -v
 $env:JIZAIHOU_DISABLE_PLUGINS = "0"; python -B -W error::ResourceWarning -m unittest discover -s tests -v
 ```
@@ -245,7 +249,7 @@ $env:JIZAIHOU_DISABLE_PLUGINS = "0"; python -B -W error::ResourceWarning -m unit
 
 All 7 microkernels share **zero hard cross-dependencies** — interlock the full stack or drop `jizaihou` standalone into any MCP/CLI workflow:
 
-- [`zanex-dev/jizaihou`](https://github.com/zanex-dev/jizaihou) (**自在法**, `v0.9.0`) — Universal Software Bridge, JRP/1.1, 4-Tier Actuation & 0-Token Signal Microkernel
+- [`zanex-dev/jizaihou`](https://github.com/zanex-dev/jizaihou) (**自在法**, `v0.10.0`) — Universal Software Bridge, JRP/1.1, 4-Tier Actuation, 15-Panel Web Workbench & 0-Token Signal Microkernel
 - [`zanex-dev/shinobu`](https://github.com/zanex-dev/shinobu) (**忍野忍**, `v1.6.0`) — Zero-Dependency AI Companion Runtime (Local Desktop + 7×24 Cloud-Edge)
 - [`zanex-dev/reiji-maigo`](https://github.com/zanex-dev/reiji-maigo) (**零时迷子**, `v0.4.0`) — Dual-Layer Bitemporal Working Memory & Three-Bee Swarm Microkernel
 - [`zanex-dev/rasen-fuukin`](https://github.com/zanex-dev/rasen-fuukin) (**螺旋风琴**, `v0.7.0`) — Prospective Intention, Fuzetsu Sandbox & VoI Whisper Microkernel

@@ -19,6 +19,31 @@ from jizaihou.launcher.cli_runner import ControlledCliRunner
 
 
 class EventCliTests(unittest.TestCase):
+    def test_handshake_reports_only_configured_run_methods(self):
+        run_methods = {'jrp.listen', 'jrp.snapshot', 'jrp.respond'}
+        client = JrpLoopbackClient(timeout=2)
+        with JizaiSQLiteHub(':memory:') as hub:
+            bridge = RunEventBridge(hub)
+            bridge.create('r', target_id='t', cwd='.')
+            reader = RunEventBridge(hub, readonly=True)
+            for mode, events, advertised in (
+                ('inspect_only', None, set()),
+                ('mutable', None, set()),
+                ('inspect_only', reader, {'jrp.listen', 'jrp.snapshot'}),
+                ('inspect_only', bridge, run_methods),
+            ):
+                with self.subTest(mode=mode, advertised=advertised), JrpSlotServer(
+                    LiveStateSlot('demo', {}), access_mode=mode, auth_token='local-secret',
+                    auto_announce=False, event_bridge=events,
+                ) as server:
+                    hs = client.handshake(server.endpoint, auth_token='local-secret')
+                    self.assertEqual(hs['methods'], sorted((JRP_METHODS - run_methods) | advertised))
+                    self.assertEqual(hs['access_mode'], mode)
+                    if 'jrp.snapshot' in advertised:
+                        snap = client.call(server.endpoint, 'jrp.snapshot', {'run_id': 'r'},
+                                           auth_token='local-secret')
+                        self.assertEqual(snap['run_id'], 'r')
+
     def test_response_revision_choices_idempotency_and_recovery(self):
         with JizaiSQLiteHub(':memory:') as hub:
             bridge = RunEventBridge(hub, event_limit=2)
