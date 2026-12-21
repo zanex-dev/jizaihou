@@ -56,8 +56,13 @@ def _validate_port(port: int) -> int:
     return port
 
 
-def _recv_exact(sock: socket.socket, buf: bytearray, n: int) -> bytes:
+def _recv_exact(sock: socket.socket, buf: bytearray, n: int, deadline=None) -> bytes:
     while len(buf) < n:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("CDP read deadline")
+            sock.settimeout(remaining)
         chunk = sock.recv(max(4096, n - len(buf)))
         if not chunk:
             raise CdpProtocolError("Unexpected EOF while reading WebSocket stream")
@@ -86,35 +91,51 @@ def _ws_send_frame(sock: socket.socket, opcode: int, payload: bytes) -> None:
     sock.sendall(bytes(header) + masked)
 
 
-def _ws_recv_frame(sock: socket.socket, buf: bytearray) -> tuple[bool, int, bytes]:
+def _ws_recv_frame(sock: socket.socket, buf: bytearray, deadline=None) -> tuple[bool, int, bytes]:
     """Read a single RFC 6455 frame and return (fin, opcode, payload)."""
-    first_two = _recv_exact(sock, buf, 2)
+    first_two = _recv_exact(sock, buf, 2, deadline)
     b0, b1 = first_two[0], first_two[1]
     fin = bool(b0 & 0x80)
     opcode = b0 & 0x0F
     masked = bool(b1 & 0x80)
     length = b1 & 0x7F
-    if length == 126:
-        length = struct.unpack("!H", _recv_exact(sock, buf, 2))[0]
-    elif length == 127:
-        length = struct.unpack("!Q", _recv_exact(sock, buf, 8))[0]
-    mask = _recv_exact(sock, buf, 4) if masked else b""
-    payload = _recv_exact(sock, buf, length)
+    try:
+        if length == 126:
+            length = struct.unpack("!H", _recv_exact(sock, buf, 2, deadline))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", _recv_exact(sock, buf, 8, deadline))[0]
+        if opcode >= 8 and (not fin or length > 125):
+            raise CdpProtocolError("Invalid control frame")
+        mask = _recv_exact(sock, buf, 4, deadline) if masked else b""
+        payload = _recv_exact(sock, buf, length, deadline)
+    except TimeoutError as exc:
+        raise CdpProtocolError("Timeout in partial frame") from exc
     if masked:
         payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
     return fin, opcode, payload
 
 
-def _ws_recv_message(sock: socket.socket, buf: bytearray) -> tuple[int, bytes]:
+def _ws_recv_message(sock: socket.socket, buf: bytearray, *, deadline=None, pong=None) -> tuple[int, bytes]:
     """Read a complete WebSocket message, handling fragmentation and Ping/Pong."""
     msg_opcode: int | None = None
     fragments: list[bytes] = []
     while True:
-        fin, opcode, payload = _ws_recv_frame(sock, buf)
+        try:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("CDP read deadline")
+            fin, opcode, payload = _ws_recv_frame(sock, buf, deadline)
+        except TimeoutError as exc:
+            if fragments:
+                raise CdpProtocolError("Timeout in fragmented message") from exc
+            raise
         if opcode == 0x9:  # Ping
             _ws_send_frame(sock, 0xA, payload)
             continue
         if opcode == 0xA:  # Pong
+            if pong is not None:
+                pong(payload)
+                if not fragments:
+                    return opcode, payload
             continue
         if opcode == 0x8:  # Close
             return 0x8, payload
@@ -179,7 +200,9 @@ def _ws_handshake(sock: socket.socket, host: str, port: int, path: str) -> bytea
 class LoopbackCdpClient:
     """Pure-stdlib loopback-only CDP client over HTTP and RFC 6455 WebSockets."""
 
-    def __init__(self, *, default_timeout: float = 10.0) -> None:
+    def __init__(self, *, default_timeout: float = 10.0, page=None) -> None:
+        self._page = page
+        self.sent = False
         self._default_timeout = float(default_timeout)
         self._next_id = 1
 
@@ -219,6 +242,14 @@ class LoopbackCdpClient:
         params: dict[str, Any] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
+        if self._page is not None:
+            if ws_url != self._page.ws_url or not self._page.connected:
+                raise CdpProtocolError("Invalid page binding")
+            self.sent = True
+            result = self._page.call(method, params)
+            if method == "Runtime.evaluate" and result.get("exceptionDetails"):
+                raise CdpProtocolError("Runtime.evaluate failed on selected page")
+            return result
         parsed = urllib.parse.urlparse(ws_url)
         if parsed.scheme != "ws":
             raise ValueError(f"Only ws:// loopback URLs are supported, got {parsed.scheme!r}")
@@ -371,7 +402,8 @@ class LoopbackCdpClient:
 class Tier1CdpDriver:
     """Tier 1 ChannelDriver backed by LoopbackCdpClient."""
 
-    def __init__(self, *, client: LoopbackCdpClient | None = None) -> None:
+    def __init__(self, *, client: LoopbackCdpClient | None = None, binding=None) -> None:
+        self._binding = binding
         self._client = client or LoopbackCdpClient()
 
     @property
@@ -409,23 +441,29 @@ class Tier1CdpDriver:
         params = intent.params
         ws_url = params.get("ws_url") or intent.target
         timeout = params.get("timeout")
+        binding = self._binding() if self._binding else None
+        page = binding[1] if binding and binding[0] == intent.target else None
+        client = LoopbackCdpClient(page=page) if page else self._client
 
         try:
+            if page and (op == "list_targets" or (op == "cdp_call" and
+                         str(params.get("method", "")).startswith(("Target.", "Browser.")))):
+                raise ValueError("Browser management is unavailable through a page binding")
             if op == "list_targets":
-                out: Any = self._client.list_targets(
+                out: Any = client.list_targets(
                     int(params["port"]),
                     host=params.get("host", "127.0.0.1"),
                     timeout=timeout,
                 )
             elif op == "cdp_call":
-                out = self._client.call_method(
+                out = client.call_method(
                     ws_url,
                     params["method"],
                     params.get("params"),
                     timeout=timeout,
                 )
             elif op == "evaluate_js":
-                out = self._client.evaluate_js(
+                out = client.evaluate_js(
                     ws_url,
                     params["expression"],
                     return_by_value=bool(params.get("return_by_value", True)),
@@ -433,13 +471,13 @@ class Tier1CdpDriver:
                     timeout=timeout,
                 )
             elif op == "get_compact_ax_tree":
-                out = self._client.get_compact_ax_tree(
+                out = client.get_compact_ax_tree(
                     ws_url,
                     max_nodes=int(params.get("max_nodes", 200)),
                     timeout=timeout,
                 )
             elif op == "dispatch_click":
-                out = self._client.dispatch_click(
+                out = client.dispatch_click(
                     ws_url,
                     float(params["x"]),
                     float(params["y"]),
@@ -448,7 +486,7 @@ class Tier1CdpDriver:
                     timeout=timeout,
                 )
             elif op == "insert_text":
-                out = self._client.insert_text(
+                out = client.insert_text(
                     ws_url,
                     str(params["text"]),
                     timeout=timeout,
@@ -474,8 +512,14 @@ class Tier1CdpDriver:
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             )
         except Exception as exc:
+            details = {}
+            if page:
+                details = dict(fallback_allowed=False, retryable=False)
+                if client.sent and (not page.connected or isinstance(exc, OSError)):
+                    details["execution_state"] = "outcome_unknown"
             return ActionReceipt(
                 intent_id=intent.intent_id,
+                output=details,
                 ok=False,
                 channel_used=self.tier,
                 approval_tier=approval_tier,

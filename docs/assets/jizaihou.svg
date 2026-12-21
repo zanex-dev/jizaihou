@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 258" width="1120" height="258" role="img" aria-labelledby="title desc">
+  <title id="title">Jizaihou · 自在法</title>
+  <desc id="desc">Two JRP reads. The farm fixture's stock.bait changes from 10 to 13.</desc>
+  <style>
+    @media (max-width: 540px) {
+      .wordmark { font-size: 92px }
+      .name { font-size: 34px }
+      .version { font-size: 30px }
+      .field { font-size: 32px }
+    }
+  </style>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".22">
+      <stop stop-color="#0a1023"/><stop offset=".54" stop-color="#0d1830"/><stop offset="1" stop-color="#161638"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="0" y1=".3" x2="1" y2=".7">
+      <stop stop-color="#267fff"/><stop offset=".28" stop-color="#27e2ff"/><stop offset=".58" stop-color="#7d7aff"/><stop offset=".83" stop-color="#cc9aff"/><stop offset="1" stop-color="#655dff"/>
+    </linearGradient>
+    <linearGradient id="line">
+      <stop stop-color="#5bb9ff" stop-opacity="0"/><stop offset=".34" stop-color="#45dcff"/><stop offset=".71" stop-color="#9791ff"/><stop offset="1" stop-color="#dcacff"/>
+    </linearGradient>
+    <radialGradient id="bloom">
+      <stop stop-color="#3363fb" stop-opacity=".26"/><stop offset="1" stop-color="#4f3ed1" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" patternUnits="userSpaceOnUse" width="24" height="24">
+      <circle cx="2" cy="2" r="1.2" fill="#90b1fc" opacity=".26"/>
+    </pattern>
+    <linearGradient id="gridMask">
+      <stop stop-color="white" stop-opacity="0"/><stop offset=".32" stop-color="white"/>
+    </linearGradient>
+    <mask id="fade"><rect x="306" width="815" height="258" fill="url(#gridMask)"/></mask>
+    <clipPath id="bounds"><rect width="1120" height="258" rx="20"/></clipPath>
+  </defs>
+  <g clip-path="url(#bounds)">
+    <rect width="1120" height="258" fill="url(#bg)"/>
+    <ellipse cx="809" cy="149" rx="340" ry="239" fill="url(#bloom)"/>
+    <path d="M300 0H1120V258H300Z" fill="url(#grid)" mask="url(#fade)"/>
+    <g fill="none" stroke="url(#line)">
+      <path d="M386 192 H615 C751 192 750 87 884 87 H1140" opacity=".3"/>
+      <path d="M386 210 H609 C763 210 766 106 894 106 H1140" opacity=".21"/>
+      <path d="M386 228 H613 C774 228 787 125 900 125 H1140" opacity=".15"/>
+      <path d="M386 246 H618 C794 246 799 144 901 144 H1140" opacity=".09"/>
+      <path d="M386 174 H635 C732 174 756 66 879 66 H1140" stroke-width="4"/>
+    </g>
+    <g font-family="Segoe UI,Helvetica,Arial,sans-serif">
+      <g fill="url(#mark)">
+        <rect x="56" y="81" width="46" height="65" rx="16"/>
+        <rect x="91" y="102" width="46" height="65" rx="16" stroke="#0a1124" stroke-width="6"/>
+      </g>
+      <text class="wordmark" x="155" y="151" fill="#f5f8ff" font-size="82" font-weight="700" letter-spacing="-3">Jizaihou</text>
+      <text class="name" x="161" y="204" fill="#c5d5f7" font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="25" font-weight="600" letter-spacing="5">自在法</text>
+      <path d="M287 179v27" stroke="#7c8fb7"/>
+      <g font-family="Consolas,Menlo,monospace">
+        <text class="version" x="311" y="202" font-size="22" fill="#acc1e9" letter-spacing=".8">JRP/1.1</text>
+        <text class="field" x="589" y="65" font-size="23" fill="#a9c9f9">stock.bait</text>
+        <text x="585" y="142" fill="#f1fcff" font-size="56" font-weight="600">10</text>
+        <text x="890" y="140" fill="#fcf5ff" font-size="64" font-weight="600">13</text>
+        <g transform="translate(981 98)">
+          <rect width="76" height="45" rx="22.5" fill="#c2f8ed"/>
+          <text x="38" y="32" font-size="30" font-weight="700" fill="#0b3b39" text-anchor="middle">+3</text>
+        </g>
+      </g>
+    </g>
+    <circle cx="616" cy="174" r="17" fill="#53e4ff" opacity=".17"/>
+    <circle cx="616" cy="174" r="8" stroke="#6fe7ff" stroke-width="4" fill="#112448"/>
+    <circle cx="926" cy="66" r="23" fill="#dbb4ff" opacity=".12"/>
+    <circle cx="926" cy="66" r="14" fill="#dbb4ff" opacity=".22"/>
+    <circle cx="926" cy="66" r="7.5" fill="#f5eaff"/>
+  </g>
+</svg>

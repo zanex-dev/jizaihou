@@ -29,6 +29,11 @@ def pulse(ts, **values):
     return replace(ProcessPulseSample(ts, 42, True, 0, 0, 0, 0), **values)
 
 
+def wire_reply(connect, body):
+    request = json.loads(connect.return_value.__enter__.return_value.sendall.call_args.args[0])
+    return (json.dumps(dict(jsonrpc="2.0", id=request["id"], **body)) + "\n").encode()
+
+
 class Wave7dSignalControlTests(unittest.TestCase):
     def test_bridge_strips_ansi_before_builtin_and_literal_redaction(self):
         with JizaiSQLiteHub(':memory:') as hub:
@@ -74,7 +79,7 @@ class Wave7dSignalControlTests(unittest.TestCase):
             stream = connect.return_value.__enter__.return_value.makefile.return_value.__enter__.return_value
             for error in (False, True):
                 body = {'error': {'code': -32001, 'message': split, 'data': {split: [split]}}} if error else {'result': {split: [split]}}
-                stream.readline.return_value = (json.dumps(body) + '\n').encode()
+                stream.readline.side_effect = lambda size: wire_reply(connect, body)
                 if error:
                     with self.assertRaises(JrpProtocolError) as caught:
                         client.run_snapshot('127.0.0.1:1234', 'r', auth_token=token)
@@ -121,7 +126,7 @@ class Wave7dSignalControlTests(unittest.TestCase):
             for method in ('jrp.snapshot', 'jrp.inspect'):
                 body = {'error': {'code': -32602, 'message': 'Bea\x1b[31mrer secretTAIL',
                                   'data': {'sk-secretTAIL': 'sk-secretTAIL'}}}
-                stream.readline.return_value = (json.dumps(body) + '\n').encode()
+                stream.readline.side_effect = lambda size: wire_reply(connect, body)
                 with self.assertRaises(JrpProtocolError) as caught:
                     client.call('127.0.0.1:1234', method, auth_token='secret')
                 self.assertNotIn('TAIL', repr(vars(caught.exception)))

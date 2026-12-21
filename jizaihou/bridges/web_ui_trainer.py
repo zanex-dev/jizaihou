@@ -59,8 +59,14 @@ def _jrp_summary(handshake, token):
         peer["methods"] = sorted({m for m in methods if isinstance(m, str) and m in JRP_METHODS})
     flags = handshake.get("capabilities")
     if isinstance(flags, dict):
-        peer["capabilities"] = {k: flags[k] for k in ("inspect_batch", "dry_run", "strict_expected_rev")
+        peer["capabilities"] = {k: flags[k] for k in ("inspect_batch", "dry_run", "strict_expected_rev", "expected_rev_required")
                                 if type(flags.get(k)) is bool}
+        for key, choices in (("commit_mode", ("none", "hook", "ack")),
+                             ("root_kind", ("snapshot", "keys", "scene")),
+                             ("path_mode", ("root", "dotted", "indexed")),
+                             ("rev_scope", ("slot", "publish"))):
+            if flags.get(key) in choices:
+                peer["capabilities"][key] = flags[key]
     return peer
 
 
@@ -126,6 +132,7 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                     pid=getattr(slot, "pid", None) or (target.pid if target else None),
                     app_name=getattr(slot, "app_name", "") or (target.app_name if target else ""),
                     inspect_only=getattr(slot, "inspect_only", None), rev=getattr(slot, "rev", None),
+                    commit_mode=getattr(slot, "commit_mode", None),
                     capabilities=[name for name in ("inspect", "describe_path", "scan_first", "scan_next", "scan_reset")
                                   if callable(getattr(slot, name, None))])
 
@@ -165,7 +172,13 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
             if record.get("sampling"):
                 raise HttpJsonError(409, "watch_busy")
             record["sampling"] = True
-            baseline = record["history"][-1]["current"] if record["history"] else {}
+            baseline = {}
+            for tick in reversed(record["history"]):
+                if not tick.get("truncated"):
+                    for p, value in tick["current"].items():
+                        baseline.setdefault(p, value)
+                    if len(baseline) == len(record["paths"]):
+                        break
         try:
             resolve(record["target"])
             diff = engine.watch_diff(record["target"], record["paths"], baseline=baseline,
@@ -180,6 +193,7 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                             change.update(before=change["after"], delta=0 if type(change["after"]) in (int, float) else None,
                                           status="unchanged")
                 frame = _safe_values(dict(kind="watch_tick", watch_id=wid, target=record["target"],
+                                          rev=diff.get("rev"), truncated=diff.get("truncated", False),
                                           ts=time.time_ns() // 1_000_000, sequence=record["poll_count"] + 1,
                                           changed_count=diff["changed_count"], changes=diff["changes"], current=diff["current"]))
                 if not owns_slot():
@@ -421,7 +435,7 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
             kind = text(body.get("value_type", "i32"), "value_type")
             if mode in ("utf8", "utf16le"):
                 kind, mode = mode, "text"
-            if action not in ("first", "next", "reset") or mode not in ("exact", "range", "aob", "unknown", "text", "changed", "unchanged", "increased", "decreased") or kind not in ("i32", "u32", "i64", "u64", "f32", "f64", "bytes", "utf8", "utf16le"):
+            if action not in ("first", "next", "reset") or mode not in ("exact", "range", "aob", "unknown", "text", "changed", "unchanged", "increased", "decreased") or kind not in ("i32", "u32", "i64", "u64", "f32", "f64", "ruby_fixnum", "v8_smi", "bytes", "utf8", "utf16le"):
                 raise HttpJsonError(400, "invalid_scan")
             params = {k: v for k, v in body.items() if k not in {"target", "action"}}
             params.update(mode=mode, value_type=kind)
@@ -450,7 +464,11 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                     if value < 0:
                         raise HttpJsonError(400, "invalid_tolerance")
                 else:
-                    struct.pack("<" + {"i32": "i", "u32": "I", "i64": "q", "u64": "Q", "f32": "f", "f64": "d", "bytes": "d"}[kind], value)
+                    if kind in ("ruby_fixnum", "v8_smi"):
+                        if type(value) is not int or not -(1 << 30) <= value <= (1 << 30) - 1:
+                            raise HttpJsonError(400, "invalid_" + key)
+                    else:
+                        struct.pack("<" + {"i32": "i", "u32": "I", "i64": "q", "u64": "Q", "f32": "f", "f64": "d", "bytes": "d"}[kind], value)
             if kind == "bytes":
                 params["value_type"] = f"bytes:{len(body['value'])}" if isinstance(body.get("value"), list) else "bytes:1"
             if mode == "aob" and (not isinstance(body.get("pattern"), str) or not 1 <= len(body["pattern"].split()) <= 256):
@@ -467,7 +485,7 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                 if mode == "range":
                     params.pop("value", None)
                 if getattr(slot, "slot_type", "") != "native":
-                    if mode in ("aob", "unknown", "text") or kind in ("bytes", "utf8", "utf16le") or (action == "next" and mode == "range"):
+                    if mode in ("aob", "unknown", "text") or kind in ("bytes", "utf8", "utf16le", "ruby_fixnum", "v8_smi") or (action == "next" and mode == "range"):
                         raise HttpJsonError(400, "unsupported_scan_mode")
                     params["value_type"] = "float" if kind.startswith("f") else "int"
             if action == "first" and kind in ("utf8", "utf16le") and getattr(slot, "slot_type", "") == "native":
@@ -482,7 +500,7 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                 result["candidates"] = result["candidates"][:params["max_results"]]
             return result
         if path in ("inspect", "describe"):
-            sid, slot, _ = resolve(body.get("target") if path == "inspect" else query.get("target", [None])[0])
+            sid, slot, target = resolve(body.get("target") if path == "inspect" else query.get("target", [None])[0])
             if path == "describe":
                 if not callable(getattr(slot, "describe_path", None)):
                     raise HttpJsonError(400, "describe_unavailable")
@@ -492,7 +510,19 @@ def register_trainer_plugin(workbench, *, process_backend_factory=None):
                 data["rules"] = rules() if rules else []
                 return data
             results, errors = {}, {}
-            for p in paths(body, 32):
+            requested = paths(body, 32)
+            peer = target.metadata.get("jrp", {}) if target and slot is None else {}
+            flags = peer.get("capabilities", {})
+            if flags.get("path_mode") == "root" and flags.get("root_kind") == "snapshot" and len(requested) > 1:
+                batch = execute(sid, "state_inspect_batch", {"paths": requested})
+                for p in requested:
+                    if p in batch["values"]:
+                        results[p] = dict(path=p, value=batch["values"][p], rev=batch["rev"],
+                                          truncated=batch.get("truncated", False))
+                    else:
+                        errors[p] = batch.get("errors", {}).get(p, "Path missing from batch response")
+                return dict(target=sid, results=results, errors=errors)
+            for p in requested:
                 try:
                     results[p] = execute(sid, "state_inspect", {"path": p})
                 except HttpJsonError as exc:

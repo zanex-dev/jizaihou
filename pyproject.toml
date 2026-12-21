@@ -59,3 +59,11 @@ jizaihou = "jizaihou.bridges.reiji:create_plugin"
 
 [tool.setuptools.packages.find]
 include = ["jizaihou*"]
+namespaces = false
+exclude = ["*._versions", "*._versions.*"]
+
+[tool.setuptools.package-data]
+"jizaihou.bridges" = [
+    "ui_assets/index.html", "ui_assets/manifest.json", "ui_assets/*.js", "ui_assets/*.css",
+    "ui_assets/plugins/*.js", "ui_assets/plugins/*.css", "ui_assets/themes/*.css",
+]

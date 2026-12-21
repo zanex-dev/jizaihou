@@ -83,7 +83,14 @@ class RealCliTests(unittest.TestCase):
             try:
                 for rid, impl, timeout, state in [('timeout', "import time; print('Continue? [y/N]', flush=True); time.sleep(30)", .15, 'cancelled'), ('failure', 'raise SystemExit(7)', None, 'failed')]:
                     runner.start_profile(repo, self.profile(impl, timeout), run_id=rid)
-                    self.assertEqual(self.wait(bridge, rid)['state'], state)
+                    terminal = self.wait(bridge, rid)
+                    self.assertEqual(terminal['state'], state)
+                    if timeout:
+                        self.assertEqual(terminal['stop_reason'], 'timeout')
+                        self.assertFalse(terminal['signal_phase'])
+                    else:
+                        self.assertEqual(terminal['exit_code'], 7)
+                        self.assertIsNone(terminal['stop_reason'])
                     self.assertEqual(hub.list_run_handoffs(rid), [])
                 for kwargs in ({'timeout_sec': True}, {'timeout_sec': float('inf')}, {'impl_argv': ['x']}, {'review_choices': ('x', 'x')}, {'env_allowlist': ('X=Y',)}):
                     with self.assertRaises(ValueError): ControlledRunProfile(**{'name':'x', 'impl_argv':('x',), 'review_argv':('x',), **kwargs})
@@ -155,13 +162,13 @@ class RealCliTests(unittest.TestCase):
         client = JrpLoopbackClient()
         with patch('jizaihou.protocol.jrp.socket.create_connection') as connect:
             stream = connect.return_value.__enter__.return_value.makefile.return_value.__enter__.return_value
-            stream.readline.return_value = b'{"result":{"reflected":"local-secret","pre-local-secret-post":{"local-secret":[{"xlocal-secret":"value"}]}}}\n'
+            stream.readline.return_value = b'{"jsonrpc":"2.0","id":1,"result":{"reflected":"local-secret","pre-local-secret-post":{"local-secret":[{"xlocal-secret":"value"}]}}}\n'
             self.assertNotIn('local-secret', str(client.run_snapshot('127.0.0.1:1234', 'r', auth_token='local-secret')))
-            stream.readline.return_value = b'{"error":{"code":-32001,"message":"local-secret","data":{"pre-local-secret-post":{"local-secret":"local-secret"}}}}\n'
+            stream.readline.return_value = b'{"jsonrpc":"2.0","id":2,"error":{"code":-32001,"message":"local-secret","data":{"pre-local-secret-post":{"local-secret":"local-secret"}}}}\n'
             with self.assertRaises(JrpProtocolError) as caught:
                 client.run_respond('127.0.0.1:1234', 'r', 'd', 1, 'accept', auth_token='local-secret')
             self.assertNotIn('local-secret', str(caught.exception)); self.assertNotIn('local-secret', str(caught.exception.data))
-            stream.readline.return_value = b'{"result":{"reflected":"1","revision":1}}\n'
+            stream.readline.return_value = b'{"jsonrpc":"2.0","id":3,"result":{"reflected":"1","revision":1}}\n'
             self.assertEqual(client.run_snapshot('127.0.0.1:1234', 'r', auth_token='1'), {'reflected':'[redacted]', 'revision':1})
             from types import MappingProxyType
             self.assertEqual(_redact_auth(MappingProxyType({'local-secret':({'pre-local-secret-post':'local-secret'},)}), 'local-secret'), {'[redacted]':[{'pre-[redacted]-post':'[redacted]'}]})
@@ -170,7 +177,9 @@ class RealCliTests(unittest.TestCase):
             self.assertEqual(len(events), 1); self.assertNotIn('local-secret', repr(events))
             stream.readline.side_effect = None
             for err in ({'code':'local-secret','message':'local-secret'}, {'code':True,'message':'local-secret'}, 'local-secret'):
-                stream.readline.return_value = (json.dumps({'error':err})+'\n').encode()
+                stream.readline.side_effect = lambda size: (json.dumps({
+                    'jsonrpc': '2.0', 'id': json.loads(connect.return_value.__enter__.return_value.sendall.call_args.args[0])['id'],
+                    'error': err})+'\n').encode()
                 for mode in ('call', 'listen'):
                     with self.assertRaises(JrpProtocolError) as caught:
                         client.run_snapshot('127.0.0.1:1234', 'r', auth_token='local-secret') if mode == 'call' else list(client.iter_run_events('127.0.0.1:1234', 'r', auth_token='local-secret'))

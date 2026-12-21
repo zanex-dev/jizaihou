@@ -15,10 +15,12 @@ from pathlib import Path
 import secrets
 from types import SimpleNamespace
 import threading
+import time
 from urllib.parse import urlsplit
 
 from jizaihou.core.contracts import ActionIntent, ActionReceipt, CompiledJizaishiki, TargetHandle
 from jizaihou.core.storage import resolve_jizai_home
+from jizaihou.cdp_connections import ConnectionOwner
 from jizaihou.security.taint_gate import CapabilityScope
 
 
@@ -92,6 +94,7 @@ class JizaiEngineDaemon:
         self._server = self._thread = self._lease = None
         self._discovery_owned = False
         self._web_clients = {}
+        self._mcp_clients = {}
 
     @property
     def url(self):
@@ -121,7 +124,8 @@ class JizaiEngineDaemon:
                 self.port = self._server.server_address[1]
                 self.metadata = dict(pid=os.getpid(), host=self.host, port=self.port,
                                      url=self.url, started_at=datetime.now(UTC).isoformat(),
-                                     instance_id=self.instance_id, home=str(self.home))
+                                     instance_id=self.instance_id, home=str(self.home),
+                                     cdp_reuse=self.engine.cdp_connections is not None)
                 temporary = self.home / ("daemon." + self.instance_id + ".tmp")
                 try:
                     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -160,6 +164,9 @@ class JizaiEngineDaemon:
                     with ui._condition: ui._subscribers.discard((events, ""))
                     ui.stop()
                 self._web_clients.clear()
+                for owner, _ in tuple(self._mcp_clients.values()):
+                    self.engine.cdp_connections.release(owner)
+                self._mcp_clients.clear()
                 if self._discovery_owned and self.discovery_path.exists():
                     current = json.loads(self.discovery_path.read_text(encoding="utf-8"))
                     if current.get("pid") == os.getpid() and current.get("instance_id") == self.instance_id:
@@ -233,11 +240,39 @@ class JizaiEngineDaemon:
                 intent = ActionIntent.from_dict(kwargs["intent"])
                 scope = kwargs.get("scope")
                 return self.engine.execute(intent, scope=CapabilityScope(**scope) if scope is not None else None).to_dict()
+            if method == "mcp_open" and self.engine.cdp_connections:
+                now = time.monotonic()
+                # A quiet client may still be attached. Reclaim dormant handles
+                # only under pressure, never a pending or active connection.
+                if len(self._mcp_clients) >= 64:
+                    for key, (owner, seen) in sorted(self._mcp_clients.items(), key=lambda entry: entry[1][1]):
+                        if now - seen > 300 and self.engine.cdp_connections.status(owner)["state"] == "closed":
+                            del self._mcp_clients[key]
+                            break
+                if len(self._mcp_clients) >= 64:
+                    raise RuntimeError("Too many attached clients")
+                handle = secrets.token_hex(32)
+                self._mcp_clients[handle] = (ConnectionOwner(), now)
+                return handle
+            if method == "mcp_close" and self.engine.cdp_connections:
+                removed = self._mcp_clients.pop(kwargs.get("handle"), None)
+                if removed:
+                    self.engine.cdp_connections.release(removed[0])
+                return bool(removed)
             if method == "mcp":
                 from jizaihou.bridges.mcp_stdio import JizaiMcpServer
                 if type(kwargs.get("read_only", False)) is not bool:
                     raise TypeError("read_only must be bool")
-                return JizaiMcpServer(self.engine, read_only=kwargs.get("read_only", False)).handle_request(kwargs["message"])
+                owner = None
+                read_only = kwargs.get("read_only", False)
+                if self.engine.cdp_connections and not read_only:
+                    key = kwargs.get("handle")
+                    if not isinstance(key, str) or key not in self._mcp_clients:
+                        raise PermissionError("Invalid attached MCP identity")
+                    owner = self._mcp_clients[key][0]
+                    self._mcp_clients[key] = (owner, time.monotonic())
+                return JizaiMcpServer(self.engine, read_only=read_only,
+                                       cdp_owner=owner).handle_request(kwargs["message"])
             if method == "state_slots":
                 with self.engine._provider_lock:
                     return {key: {"slot_id": key, "app_name": slot.app_name, "rev": slot.rev,
@@ -333,6 +368,9 @@ class DaemonEngineClient:
         metadata = self._call("metadata")
         self.home = Path(metadata["home"])
         self.instance_id = metadata["instance_id"]
+        self.cdp_reuse = metadata.get("cdp_reuse") is True
+        self._mcp_id = None
+        self._mcp_lock = threading.Lock()
         self.compiler = SimpleNamespace(list_skills=self._list_skills)
         self._web_id = secrets.token_hex(16)
         self._web_open = False
@@ -356,6 +394,11 @@ class DaemonEngineClient:
                                                   scope=asdict(scope) if scope is not None else None))
 
     def mcp_request(self, message, *, read_only=False):
+        if self.cdp_reuse and not read_only:
+            with self._mcp_lock:
+                if self._mcp_id is None:
+                    self._mcp_id = self._call("mcp_open")
+                return self._call("mcp", message=message, read_only=read_only, handle=self._mcp_id)
         return self._call("mcp", message=message, read_only=read_only)
 
     @property
@@ -448,8 +491,14 @@ class DaemonEngineClient:
             self._web_open = False
 
     def close(self):
-        """Release only this client's UI resources; the owner stays running."""
-        self.close_web_client()
+        """Release only this client's resources; the owner stays running."""
+        try:
+            self.close_web_client()
+        finally:
+            with self._mcp_lock:
+                if self._mcp_id:
+                    handle, self._mcp_id = self._mcp_id, None
+                    self._call("mcp_close", handle=handle)
 
     def __enter__(self):
         return self

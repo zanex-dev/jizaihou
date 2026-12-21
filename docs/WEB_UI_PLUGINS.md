@@ -66,7 +66,7 @@ ES module 导出 `activate(ctx)`，通过以下插槽注册：
 
 | API | spec |
 | --- | --- |
-| `registerPanel(id, spec)` | `title, icon?, order?, mount` |
+| `registerPanel(id, spec)` | `title, icon?, iconPath?, order?, mount`（`iconPath` 为可选 `24x24` 纯 SVG `<path d>` 路径串，校验通过后以原生线框图标渲染） |
 | `registerPopout(id, spec)` | `title, mount` |
 | `registerTheme(id, spec)` | `title, css_url, presets` |
 | `registerTopbarWidget(id, spec)` | `mount` |
@@ -142,12 +142,21 @@ Wave 5 沿用以下内置导航分组，组内遵循 `order`：
 CT apply、Launcher 求值/蒸馏返回 503 `trainer_write_unavailable`，不提供绕过路径。
 `JIZAIHOU_DISABLE_PLUGINS=1` 不导入任何可选插件，只保留 overview 和两套主题。
 
+Launcher 支持[同一任务复用 Chrome、Edge 等浏览器的调试连接](launcher_cdp_session_reuse.md)。持有引擎的宿主启用 `--cdp-reuse` 后，
+面板通过 `manifest.api_routes` 检查 `GET /api/launcher/cdp/status` 和 `POST /api/launcher/cdp/connection`。
+可见面板只轮询状态，卸载时取消请求和计时器。管理员主动确认连接后，以 `connection_id, target_ref, slot_id`
+挂载页面，求值仍须布防。读者只见脱敏状态。基础复用无需保活包。
+可选的 `connection_keepalive` 由宿主从 Python 入口点加载，提供 `connection.keepalive.plan`。
+前端根据 `keepalive_available` 控制按钮，页面脚本不直接连接浏览器。
+
 Vision 的 `rgba_base64` 仅为 JSON 编码，前端解码为 `ImageData` 并 `putImageData`，
 禁止图片 URL、完整帧落盘或将帧写入审计/证据包。帧审计只含尺寸、HWND、短哈希；
 切换目标或离开面板清空内存。显式锚点 ROI 最多 512×512；Wave 5 的 WinRT OCR
 经 stdin + WinRT 内存流识别，`supports_in_memory=True`、`requires_temp_file=False`，
 不写临时 PNG；其他磁盘后端仍返回 503。只读角色隐藏写控件；后端鉴权仍为最终授权依据。
-Wave 4 的 41 条新增路由见双语协议 §8.7；Wave 5 再增 21 条、全启用共 132 个 method/path 对，字段/限制/布防契约见 §8.8，前端分组见 §9。
+运行卡片在注册时检查保活策略。支持时，管理员可从「远程运行 Watch 事件流」显式连接。只读用户仍可手动拉取或短轮询。切换面板只取消前端计时器，关闭工作台才释放本端订阅。用 `GET /api/runs/connection` 取回状态，操作通过同路径 POST。详见[通用保活](connection_keepalive.md)。
+
+Wave 4 的 41 条新增路由见双语协议 §8.7。Wave 5 增加 21 条后为 132 条。当前独立工作台含提供者刷新接口，内置插件全开时默认 133 条，CDP 复用、JRP 事件流保活各增加两条，单开 135 条，同时开启 137 条。布防和 JRP 见 §8.8，CDP 复用见 §8.9，前端分组见 §9。
 
 `/manifest.json` 的 `schema_version=1` 是外部前端描述符；
 `/api/ui/manifest` 的 `version` 是包版本。插件应探测 `api_routes`、active 插件与 popouts，

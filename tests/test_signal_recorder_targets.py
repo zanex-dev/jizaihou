@@ -28,6 +28,24 @@ class RecorderTargetTests(unittest.TestCase):
         options.update(kwargs)
         return ScopeFlightRecorder().record_command(argv, **options)
 
+    def test_command_truth_uses_confirmed_exit_before_cleanup(self):
+        for code in (7, 0):
+            with self.subTest(code=code):
+                bundle = self.record([sys.executable, "-I", "-B", "-c", f"raise SystemExit({code})"])
+                self.assertEqual(bundle.truth.exit_code, code)
+                expected = SignalPhase.STALLED_DRIFT if code else SignalPhase.SETTLED_DONE
+                self.assertEqual(bundle.truth.final_phase, expected)
+                self.assertEqual(bundle.meta.expected_phase, expected)
+                self.assertEqual(bundle.truth.settled_at_ms, None if code else bundle.pulses[-1].ts_ms)
+                self.assertGreaterEqual(bundle.meta.duration_ms, bundle.pulses[-1].ts_ms)
+
+    def test_command_manual_annotations_take_precedence(self):
+        bundle = self.record([sys.executable, "-I", "-B", "-c", "raise SystemExit(7)"],
+                             expected_phase="BLOCKED_YIELD", extra_truth={"blocked_at_ms": 1})
+        self.assertEqual(bundle.truth.final_phase, SignalPhase.BLOCKED_YIELD)
+        self.assertEqual(bundle.truth.blocked_at_ms, 1)
+        self.assertEqual(bundle.truth.exit_code, 7)
+
     def test_all_25_fast_targets(self):
         started = time.monotonic()
         for scenario in TIER_C_SCENARIOS:
@@ -43,6 +61,7 @@ class RecorderTargetTests(unittest.TestCase):
                     self.assertEqual(bundle.truth.final_phase, spec["expected_phase"])
                     self.assertTrue(bundle.logs)
                     self.assertFalse(bundle.pulses[-1].alive)
+                    self.assertEqual(sum(not p.alive for p in bundle.pulses), 1)
                     self.assertEqual(bundle.truth.exit_code, bundle.pulses[-1].exit_code)
                     if scenario == "burst_settle":
                         self.assertTrue(any(e.is_carriage_update and "\r" in e.raw_line

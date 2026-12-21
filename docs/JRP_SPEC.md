@@ -16,13 +16,84 @@
 
 ## 1. 设计目标与双轨定位
 
-**JRP/1.1（Jizai Reality Protocol，自在干涉协议）** 是面向 AI Agent 与本地桌面应用设计的**零依赖、进程内实时对象态干涉与运行事件交棒协议**。
+**JRP/1.1（Jizai Reality Protocol，自在干涉协议）** 让本地应用主动向客户端提供状态。宿主决定公开哪些数据、何时更新、允许哪些操作。游戏规则、界面逻辑和领域命令由宿主负责。
 
 在 `jizaihou` 的双轨架构中：
-- **开源/可控软件轨道（Tier 0 — JRP/1.1）**：应用通过 5 行代码挂载 `LiveStateSlot` + `JrpSlotServer`（或加载单文件跨生态适配器），直接向 Agent 暴露可寻址、可校验、可撤销的内存状态表与有界运行事件流，以 `0ms` 确定性状态读写与事件交棒替代低效全屏截图。
+- **开源/可控软件轨道（Tier 0 — JRP/1.1）**：应用可独立实现下方两个只读方法，也可挂载 `LiveStateSlot` + `JrpSlotServer` 或加载单文件适配器，按需开放寻址、修改、撤销与运行事件。
 - **闭源软件轨道（Tier 1 / 2 / 3）**：对无源码或未接入 JRP 的应用，自动沿成本瀑布流受控降级至回环 CDP/COM、纯 `ctypes` COM STA / Win32 非阻塞 UIA 语义树，或 HWND ROI 局部小图锚点兜底。
 
 ---
+
+### 最小只读接入
+
+[中文快速接入](JRP_PROTOCOL_QUICKSTART.md#zh) · [English guide and runnable C# sample](JRP_PROTOCOL_QUICKSTART.md)
+
+已有状态快照的应用只需实现 **`jrp.handshake` 和 `jrp.inspect(".")`**。第 3 节列出的其余 21 个方法均可省略。实现这两次交互无需安装自在法。监听 `127.0.0.1`，用 UTF-8 编码，每行一个 JSON 对象，以 LF 结束。下面每组第一行是请求，第二行是响应。客户端可为每次请求新建连接。
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"jrp.handshake","params":{}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol":"JRP","version":"1.1","slot_id":"farm","app_name":"Farm","rev":1,"access_mode":"inspect_only","inspect_only":true,"auth_required":false,"methods":["jrp.handshake","jrp.inspect"],"capabilities":{"root_kind":"snapshot","path_mode":"root","rev_scope":"publish"}}}
+```
+
+```jsonl
+{"jsonrpc":"2.0","id":2,"method":"jrp.inspect","params":{"path":"."}}
+{"jsonrpc":"2.0","id":2,"result":{"path":".","rev":1,"value":{"time":740,"stock":{"bait":13}}}}
+```
+
+握手按上例提供协议名、版本、槽位和应用名、修订号、访问模式、鉴权要求与方法列表。客户端先看 `methods`，再按 `access_mode` 判断状态写权限。`capabilities` 中的可选字段说明方法的具体行为。旧端省略时含义未知，客户端保留对旧响应的处理，忽略不认识的扩展字段。
+
+| 字段 | 取值与含义 |
+| --- | --- |
+| `root_kind` | `snapshot` 返回宿主选定的数据，`keys` 返回公开键名数组，`scene` 返回场景名称。三者都放在 `result.value`。 |
+| `path_mode` | `root` 仅支持 `.`，请求子路径返回 `-32602`。`dotted` 还支持 `stock.bait`，`indexed` 还支持 `items[0].title` 这样的非负整数下标。 |
+| `rev_scope` | `publish` 每发布一次快照就递增，内容可以相同。`slot` 由槽位维护，宿主绕过槽位直接修改对象时，值可能变化而 `rev` 不变。 |
+| `strict_expected_rev` | 为真时，赋值、撤销、重做、提交和注册条目会校验传入的修订号。传入空值、字符串、布尔值或过期修订号均返回 `-32002`。 |
+| `expected_rev_required` | 为真时，上述操作（含预演）必须带上 `expected_rev`。三个独立模板要求必填。Python 主服务允许旧客户端省略。 |
+| `commit_mode` | `none` 无提交操作，返回 `committed: false`。`hook` 调用宿主回调，正常返回后 `committed: true`，回调输出见 `result`。`ack` 仅确认当前状态。是否写入磁盘由宿主定义。 |
+
+- 读取成功时返回 `path`、非负整数 `rev` 和 `value`。值可以是 `null`。支持的寻址方式下，目标不存在返回 `-32003`。如实现 `jrp.inspect_batch`，按请求路径分别填入 `values` 和 `errors`。
+- JSON-RPC 响应应回传请求的整数 `id` 与 `jsonrpc: "2.0"`，且只包含 `result`、`error` 其中之一。每帧以 LF 结束。回环客户端拒绝编号不符、响应不完整或同时返回两个结果字段的消息。
+- 读取结果因数量或深度上限、循环引用而不完整时，返回 `result.truncated: true`。批量读取中任一项不完整就标记整批。客户端应改读更具体的路径，避免将部分结果用作完整清单或写回原对象。旧端可能不报告截断。
+- 写入前读取当前 `rev`，作为 `expected_rev` 原样回传。重新连接到新槽位时重新读取。不要假设初始值、跨槽位比较或仅凭修订号判定数据未变化。
+- 可选的 `jrp.mutate` 赋值操作返回 `diff.before` 与 `diff.after`。预演（`dry_run: true`）返回预期结果，保持原值和修订号。实际写入返回写后读到的值。单文件模板保留旧字段 `old_value` 和 `value`。
+
+Node 模板默认只列最多 64 个全局键名。要提供快照，在加载模板前将选定的状态对象赋给 `globalThis.__JIZAIHOU_ROOT__`。单个对象或数组最多返回 128 项。Blender 和 Godot 模板的根值为场景名称。已有适配器需重新生成并合并本地定制，才会带上新增字段。
+
+**计算属性。** Node 模板遍历对象时默认省略访问器并标记 `truncated: true`，保留真正的 `null`。按路径直接读取仍会求值。宿主可以在导入前列出允许在快照中计算的根属性。只选择无副作用、运行成本低的 getter。名单只适用于显式根对象自身的可枚举字段，同名嵌套属性不会继承。计算抛错时，快照同样省略该项并标记不完整。
+
+```js
+globalThis.__JIZAIHOU_ROOT__ = cart;
+globalThis.__JIZAIHOU_SNAPSHOT_GETTERS__ = ["totalCents"];
+await import("./jizaihou_jrp_preload.mjs");
+```
+
+### 只提供根快照时怎样监视字段
+
+宿主只需声明 `jrp.inspect`、`root_kind: "snapshot"` 和 `path_mode: "root"`。自在法 Tier 0 收到字段读取、监视或差分请求后，每次采样只读一次 `.`，再在客户端按公开键和非负数组下标取值。例如工作台中每行写一条 `time` 和 `stock.bait`，或从 MCP 调用 `jizai_state_watch_diff`。
+
+```json
+{"target":"farm","endpoint":"127.0.0.1:8771","paths":["time","stock.bait"],"baseline":{"time":740,"stock.bait":10}}
+```
+
+以上例的 13 个鱼饵为当前值，相对指定基线增加 3。两项取自同一次发布。返回值带 `read_source: "snapshot"` 和原修订号。缺失路径逐项报错，`null` 保留为有效值。路径只解析 JSON 数据，不执行宿主方法。低层 `JrpLoopbackClient.inspect`、`inspect_batch` 和独立检查器仍直接验证宿主实际支持的方法。仅提供键名或场景名时不启用本地取值。
+
+客户端按端口地址短暂记录寻址方式，最多 64 项、有效期 5 秒，主动握手会更新记录。每次读取仍由宿主验证权限，记录中没有令牌和快照。观察不同端口时分别维护差分基线。读取失败的字段保留上次有效值，截断的采样不更新基线。
+
+### 本地检查
+
+在仓库根目录运行 [check_jrp.py](../tools/check_jrp.py)，只需 Python 标准库。将 `8771` 换成应用实际端口。有鉴权时用环境变量 `JRP_AUTH_TOKEN` 传入客户端密钥。默认检查握手、根读取和已声明的批量读取，只发读请求。
+
+```bash
+python tools/check_jrp.py 8771
+```
+
+默认模式对截断发出警告，允许实时数据变化。给静态测试数据加上 `--stable`，检查器会逐项比较单读与批读结果，遇到截断或不一致即失败。只支持单读的宿主会重复读取进行比较。对 `root_kind=snapshot`，指定 `--path` 还会核对该字段在根快照中的值。静态样本应包含所选字段，支持点分键和非负下标，例如 `items[0].price`。宿主特有的 `@别名` 跳过这一步。
+
+下面的可选检查仅用于静止、可丢弃的测试实例。该实例须支持子路径与写入预演，存在 `stock.bait` 且没有 `absent`。脚本只在对端明确声明可写且支持预演时发送 `dry_run`，随后回读核对原值与修订号。
+
+```bash
+python tools/check_jrp.py 8771 --stable --path stock.bait --missing absent --dry-run stock.bait 19
+```
 
 ## 2. 传输层、帧格式与鉴权硬边界
 
@@ -61,13 +132,13 @@
 | `-32003` | `ObjectAddressError` | 路径语法错误、双下划线穿越拦截或目标不存在 |
 | `-32004` | `ReadOnlyAddressError` | `inspect_only` 模式拒写，或对 `writable=False` / `readonly=True` 地址写入 |
 
-> **统一鉴权校验顺序**：四端适配器（Python / Node / Blender / Godot）严格按 **`inspect_only` 只读拦截（`-32004`） → 写鉴权（`-32001`） → 方法白名单（`-32601`） → 严格整型 `expected_rev`（`-32002`）** 顺序校验。
+> 客户端按错误码处理失败。鉴权、只读限制、方法检查与修订号校验的先后次序取决于实现。只读端可直接省略写方法。
 
 ---
 
 ## 3. 23 大 JSON-RPC 方法全景规范
 
-### 3.1 基础状态读写与事务（8 个核心方法）
+### 3.1 基础状态读写与事务（8 个方法，其中 2 个为最小只读接入所需）
 
 | 方法名 | 对应 `ActionIntent` 操作 | 权限属性 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -77,7 +148,7 @@
 | `jrp.mutate` | `state_mutate` | **写操作** | 原位修改值或调用命令；支持 `expected_rev`、`dry_run`、`effect`，返回 `rev` 与 `diff.{before,after}` |
 | `jrp.undo` | `state_undo` | **写操作** | 原位回滚最近一次已记录的 `mutate` 变更，恢复旧值并递增 `rev` |
 | `jrp.redo` | `state_redo` | **写操作** | 原位重做最近一次 `undo` 的变更并递增 `rev` |
-| `jrp.commit` | `state_commit` | **写操作** | 触发宿主注册的持久化/提交回调（落盘、刷新 UI 或写入配置） |
+| `jrp.commit` | `state_commit` | **写操作** | 按 `commit_mode` 执行。检查 `committed` 及宿主结果，不能仅凭 RPC 成功判定已保存。 |
 | `jrp.register_entry` | `state_register_entry` | **写操作** | 动态向状态表注册新的地址条目（支持 `entry` 包裹或平铺字段） |
 
 ### 3.2 0-Token 冻结、条件守望、堆雷达、差分搜值与反向追踪（12 个扩展方法）
@@ -111,7 +182,7 @@
 
 ## 4. 点分寻址、乐观锁与安全红线
 
-### 点分寻址规则（`ObjectGraphResolver`）
+### Python 槽位的点分寻址规则（`ObjectGraphResolver`）
 - 支持映射键（`dict` / `MutableMapping`）、对象属性（`dataclass` / 普通实例）、非负列表索引（如 `items[0].title`）、`heap.<alias>` 以及 `@alias` 表别名解引用。
 - 仅允许以字母或数字开头的合法段名；无副作用探查通过 `describe_path`（基于 `inspect.getattr_static`）执行，绝不触发 `@property` getter 求值。
 
@@ -143,9 +214,23 @@ print(f"JRP/1.1 listening on {server.endpoint}")
 ```bash
 jizai trainer table --endpoint 127.0.0.1:<port> --auth-token "$JRP_AUTH_TOKEN"
 jizai trainer inspect --endpoint 127.0.0.1:<port> --path config.theme --auth-token "$JRP_AUTH_TOKEN"
-jizai trainer mutate --endpoint 127.0.0.1:<port> --auth-token "$JRP_AUTH_TOKEN" --path config.theme --value-json '"light"'
-jizai trainer undo --endpoint 127.0.0.1:<port> --auth-token "$JRP_AUTH_TOKEN"
+jizai trainer mutate --endpoint 127.0.0.1:<port> --auth-token "$JRP_AUTH_TOKEN" --path config.theme --value-json '"light"' --expected-rev <读取返回的rev>
+jizai trainer undo --endpoint 127.0.0.1:<port> --auth-token "$JRP_AUTH_TOKEN" --expected-rev <修改返回的rev>
 ```
+
+`mutate`、`undo`、`redo` 和 `commit` 均接受 `--expected-rev`。冲突后重新读取并核对目标。模板端使用环境变量 `JIZAIHOU_AUTH_TOKEN`，检查脚本从 `JRP_AUTH_TOKEN` 获取同一密钥。
+
+**编辑器的原生历史。** 已有撤销栈的 Python 应用可以向 `LiveStateSlot`、`mount_reality_slot` 或生成的 `attach_jizaihou_slot` 传入 `history_hooks={"body": apply_history}`。传入已有槽位时，在创建槽位时配置。键为别名解析后的实际字段路径。只有对已有字段的赋值记录会使用对应回调，其他记录继续使用通用撤销逻辑。JRP 消息保持不变。
+
+```python
+def apply_history(document, action):
+    # 示例中的编辑器方法须检查本次编辑仍位于自己的历史栈顶。
+    return document.undo_edit() if action == "undo" else document.redo_edit()
+```
+
+回调在宿主调度线程和槽位锁内收到根对象及 `"undo"` 或 `"redo"`。成功返回 `True`，拒绝时保持状态不变并返回 `False`。槽位在调用前检查当前字段，调用后核对目标值，拒绝时不会再用赋值覆盖内容。字段值相同也可能是两次不同编辑，历史记录身份及保存标记由宿主负责。回调抛错、返回契约错误或结果不符时，槽位上调修订号并清除重做栈，调用方应重新读取状态。
+
+**写入后的校验。** 自在法 Tier 0 驱动对实际 JRP 写操作关闭自动重试和降级。写入已执行但后置校验失败时，回执可同时出现 `execution_state=completed` 和 `verified=false`。超时等结果不明的情形返回 `outcome_unknown`。再次执行前先核对宿主状态。读取和赋值预演仍可按 `expect` 重试。
 
 非 Python 生态可通过 `jizai trainer emit-adapter` 导出三个 MIT 跨进程独立客户端模板（`node_preload`、`blender_addon`、`godot_autoload`）；`python_embed` 则是依赖 `jizaihou` 运行时的 PolyForm NC helper，不属于 MIT 豁免。
 

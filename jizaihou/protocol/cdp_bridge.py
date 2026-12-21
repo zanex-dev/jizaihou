@@ -17,8 +17,10 @@ import math
 import os
 from pathlib import Path
 import re
+import select
 import socket
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -51,7 +53,7 @@ _HEAP_OBJECT_GROUP = "jizai-scan"
 
 
 def _validate_positive_timeout(timeout: float) -> float:
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError(f"timeout must be a positive number, got {timeout!r}")
     return float(timeout)
 
@@ -60,120 +62,8 @@ def _format_host_header(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
-class PersistentCdpSession:
-    """Thread-safe reusable RFC 6455 WebSocket session for CDP JSON-RPC."""
-
-    def __init__(self, ws_url: str, *, timeout: float = 5.0) -> None:
-        if not isinstance(ws_url, str) or not ws_url.strip():
-            raise ValueError("ws_url must be a non-empty string")
-        parsed = urllib.parse.urlparse(ws_url.strip())
-        if parsed.scheme.lower() != "ws":
-            raise ValueError(f"Only ws:// loopback CDP URLs are supported, got {ws_url!r}")
-        self._host = _validate_loopback_host(parsed.hostname)
-        self._port = _validate_port(parsed.port if parsed.port is not None else 80)
-        path = parsed.path or "/"
-        if parsed.query:
-            path = f"{path}?{parsed.query}"
-        self._path = path
-        self._ws_url = ws_url.strip()
-        self._timeout = _validate_positive_timeout(timeout)
-
-        self._lock = threading.RLock()
-        self._sock: socket.socket | None = None
-        self._buf = bytearray()
-        self._next_id = 0
-        self._events: deque[dict[str, Any]] = deque(maxlen=_MAX_EVENT_BUFFER)
-
-    @property
-    def ws_url(self) -> str:
-        return self._ws_url
-
-    @property
-    def connected(self) -> bool:
-        with self._lock:
-            return self._sock is not None
-
-    def __enter__(self) -> Self:
-        return self.connect()
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.close()
-
-    def connect(self) -> Self:
-        """Establish (or reuse) the underlying WebSocket connection."""
-        with self._lock:
-            if self._sock is not None:
-                return self
-            sock = socket.create_connection((self._host, self._port), timeout=self._timeout)
-            sock.settimeout(self._timeout)
-            try:
-                leftover = _ws_handshake(sock, self._host, self._port, self._path)
-            except Exception:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-                raise
-            self._sock = sock
-            self._buf = leftover
-            return self
-
-    def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Send a CDP JSON-RPC request and wait for its matching response.
-
-        Asynchronous event frames (without a matching ``id``) are buffered in
-        the internal ring buffer (capacity 50) and can be retrieved via
-        :meth:`drain_events`.
-        """
-        if not isinstance(method, str) or not method.strip():
-            raise ValueError("CDP method must be a non-empty string")
-        with self._lock:
-            if self._sock is None:
-                self.connect()
-            assert self._sock is not None
-
-            self._next_id += 1
-            req_id = self._next_id
-            payload: dict[str, Any] = {"id": req_id, "method": method}
-            if params is not None:
-                payload["params"] = params
-
-            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            try:
-                _ws_send_frame(self._sock, 0x1, raw)
-                while True:
-                    opcode, data = _ws_recv_message(self._sock, self._buf)
-                    if opcode == 0x8:
-                        self._drop_socket_locked()
-                        raise CdpProtocolError("CDP WebSocket closed by remote peer")
-                    if opcode != 0x1:
-                        continue
-                    try:
-                        message = json.loads(data.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                        raise CdpProtocolError(f"Invalid JSON frame from CDP peer: {exc}") from exc
-                    if not isinstance(message, dict):
-                        continue
-                    if message.get("id") == req_id:
-                        if "error" in message and message["error"] is not None:
-                            raise CdpProtocolError(
-                                f"CDP method {method!r} failed: {message['error']}"
-                            )
-                        result = message.get("result")
-                        return result if isinstance(result, dict) else {"value": result}
-                    self._events.append(message)
-            except CdpProtocolError:
-                raise
-            except OSError as exc:
-                self._drop_socket_locked()
-                raise CdpProtocolError(f"CDP transport error during {method!r}: {exc}") from exc
-
-    def drain_events(self) -> list[dict[str, Any]]:
-        """Return and clear buffered asynchronous CDP event messages."""
-        with self._lock:
-            events = list(self._events)
-            self._events.clear()
-            return events
+class CdpEvaluation:
+    """Shared Runtime.evaluate handling for a root socket or a flattened page."""
 
     def evaluate_json(self, expression: str, *, await_promise: bool = False) -> Any:
         """Evaluate a JavaScript expression and return its JSON-serializable value."""
@@ -204,8 +94,218 @@ class PersistentCdpSession:
             return None
         return remote_obj.get("description")
 
+
+class PersistentCdpSession(CdpEvaluation):
+    """Thread-safe reusable RFC 6455 WebSocket session for CDP JSON-RPC."""
+
+    def __init__(self, ws_url: str, *, timeout: float = 5.0, managed: bool = False) -> None:
+        if not isinstance(ws_url, str) or not ws_url.strip():
+            raise ValueError("ws_url must be a non-empty string")
+        parsed = urllib.parse.urlparse(ws_url.strip())
+        if parsed.scheme.lower() != "ws":
+            raise ValueError(f"Only ws:// loopback CDP URLs are supported, got {ws_url!r}")
+        self._host = _validate_loopback_host(parsed.hostname)
+        self._port = _validate_port(parsed.port if parsed.port is not None else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        self._path = path
+        self._ws_url = ws_url.strip()
+        self._timeout = _validate_positive_timeout(timeout)
+        self._managed = managed
+        self._ended = threading.Event()
+        self._connecting = None
+        self.last_response = None
+
+        self._lock = threading.RLock()
+        self._sock: socket.socket | None = None
+        self._buf = bytearray()
+        self._next_id = 0
+        self._events: deque[dict[str, Any]] = deque(maxlen=_MAX_EVENT_BUFFER)
+
+    @property
+    def ws_url(self) -> str:
+        return self._ws_url
+
+    @property
+    def connected(self) -> bool:
+        with self._lock:
+            return self._sock is not None
+
+    def poll_open(self) -> bool:
+        """Detect an idle peer closing, without a probe or a second socket reader."""
+        if not self._lock.acquire(blocking=False):
+            return True  # A call or probe owns the receive buffer.
+        try:
+            sock = self._sock
+            if sock is None or self._ended.is_set():
+                return False
+            # Only prefetch bytes that are already available. Leave events in order.
+            if len(self._buf) < 65536 and select.select([sock], [], [], 0)[0]:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    self._drop_socket_locked()
+                    return False
+                self._buf.extend(chunk)
+            if self._buf and self._buf[0] == 0x88:
+                self._drop_socket_locked()
+                return False
+            return True
+        except OSError:
+            self._drop_socket_locked()
+            return False
+        finally:
+            self._lock.release()
+
+    def __enter__(self) -> Self:
+        return self.connect()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def connect(self, *, handshake_timeout=None) -> Self:
+        """Establish (or reuse) the underlying WebSocket connection."""
+        with self._lock:
+            if self._managed and self._ended.is_set():
+                raise CdpProtocolError("Managed connection expired")
+            if self._sock is not None:
+                return self
+            sock = socket.create_connection((self._host, self._port), timeout=self._timeout)
+            self._connecting = sock
+            try:
+                if self._managed and self._ended.is_set():
+                    raise CdpProtocolError("Cancelled")
+                sock.settimeout(self._timeout if handshake_timeout is None else _validate_positive_timeout(handshake_timeout))
+                leftover = _ws_handshake(sock, self._host, self._port, self._path)
+                sock.settimeout(self._timeout)
+            except Exception:
+                self._ended.set()
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                raise
+            finally:
+                self._connecting = None
+            self._sock = sock
+            self._buf = leftover
+            return self
+
+    def call(self, method: str, params: dict[str, Any] | None = None, *, session_id=None) -> dict[str, Any]:
+        """Send a CDP JSON-RPC request and wait for its matching response.
+
+        Asynchronous event frames (without a matching ``id``) are buffered in
+        the internal ring buffer (capacity 50) and can be retrieved via
+        :meth:`drain_events`.
+        """
+        if not isinstance(method, str) or not method.strip():
+            raise ValueError("CDP method must be a non-empty string")
+        with self._lock:
+            if self._managed and (self._sock is None or self._ended.is_set()):
+                raise CdpProtocolError("Managed connection is not open")
+            if self._sock is None:
+                self.connect()
+            assert self._sock is not None
+
+            self._next_id += 1
+            req_id = self._next_id
+            payload: dict[str, Any] = {"id": req_id, "method": method}
+            if session_id is not None:
+                payload["sessionId"] = session_id
+            if params is not None:
+                payload["params"] = params
+
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            deadline = time.monotonic() + self._timeout
+            try:
+                self._sock.settimeout(self._timeout)
+                _ws_send_frame(self._sock, 0x1, raw)
+                while True:
+                    opcode, data = _ws_recv_message(self._sock, self._buf, deadline=deadline)
+                    if opcode == 0x8:
+                        self._drop_socket_locked()
+                        raise CdpProtocolError("CDP WebSocket closed by remote peer")
+                    if opcode != 0x1:
+                        continue
+                    try:
+                        message = json.loads(data.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise CdpProtocolError(f"Invalid JSON frame from CDP peer: {exc}") from exc
+                    if not isinstance(message, dict):
+                        continue
+                    if message.get("id") == req_id and message.get("sessionId") == session_id:
+                        self.last_response = time.monotonic()
+                        break
+                    if "id" not in message:
+                        self._events.append(message)
+            except CdpProtocolError:
+                self._drop_socket_locked()
+                raise
+            except OSError as exc:
+                self._drop_socket_locked()
+                raise CdpProtocolError(f"CDP transport error during {method!r}: {exc}") from exc
+            if message.get("error") is not None:
+                raise CdpProtocolError(f"CDP method {method!r} failed: {message['error']}")
+            result = message.get("result")
+            return result if isinstance(result, dict) else {"value": result}
+
+    def probe(self, timeout_s: float) -> str:
+        """Check only this socket. Never wait behind a business request."""
+        deadline = time.monotonic() + _validate_positive_timeout(timeout_s)
+        if not self._lock.acquire(blocking=False):
+            return "busy"
+        try:
+            sock = self._sock
+            if sock is None or (self._managed and self._ended.is_set()):
+                return "closed"
+            nonce = os.urandom(12)
+            matched = False
+
+            def on_pong(data):
+                nonlocal matched
+                matched |= data == nonce
+
+            sock.settimeout(timeout_s)
+            _ws_send_frame(sock, 9, nonce)
+            while not matched:
+                try:
+                    opcode, data = _ws_recv_message(sock, self._buf, deadline=deadline, pong=on_pong)
+                except TimeoutError:
+                    return "timeout"
+                if opcode == 8:
+                    self._drop_socket_locked()
+                    return "closed"
+                if opcode == 1:
+                    event = json.loads(data)
+                    if isinstance(event, dict) and "id" not in event:
+                        self._events.append(event)
+            self.last_response = time.monotonic()
+            return "ok"
+        except (CdpProtocolError, OSError, ValueError):
+            self._drop_socket_locked()
+            return "closed"
+        finally:
+            self._lock.release()
+
+    def drain_events(self) -> list[dict[str, Any]]:
+        """Return and clear buffered asynchronous CDP event messages."""
+        with self._lock:
+            events = list(self._events)
+            self._events.clear()
+            return events
+
     def close(self) -> None:
         """Close the underlying WebSocket connection."""
+        if self._managed:
+            self._ended.set()
+            pending = self._connecting or self._sock
+            if pending is not None and not self._lock.acquire(blocking=False):
+                try:
+                    pending.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # Peer has already closed.
+            elif pending is not None:
+                self._lock.release()
         with self._lock:
             if self._sock is not None:
                 try:
@@ -215,6 +315,9 @@ class PersistentCdpSession:
                 self._drop_socket_locked()
 
     def _drop_socket_locked(self) -> None:
+        self._ended.set()
+        if self._managed:
+            self._events.clear()
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -222,6 +325,59 @@ class PersistentCdpSession:
                 pass
             self._sock = None
         self._buf.clear()
+
+
+def _read_browser_endpoint(path, port, host, *, explicit=False):
+    if str(path).startswith(("\\\\", "//")) or "://" in str(path):
+        raise ValueError("DevToolsActivePort must be a local file")
+    with Path(path).open("rb") as stream:
+        data = stream.read(4097)
+    lines = data.decode("utf-8").splitlines()
+    if len(data) > 4096 or len(lines) != 2 or not lines[0].isascii() or not lines[0].isdigit():
+        raise ValueError("Invalid DevToolsActivePort contents (maximum 4096 bytes)")
+    if _validate_port(int(lines[0])) != port:
+        if explicit:
+            raise ValueError("DevToolsActivePort port does not match requested port")
+        return None
+    if not re.fullmatch(r"/devtools/browser/[A-Za-z0-9_-]+", lines[1]):
+        raise ValueError("Invalid browser WebSocket path in DevToolsActivePort")
+    return f"ws://{_format_host_header(host, port)}{lines[1]}"
+
+
+def resolve_browser_endpoint(port, *, devtools_active_port=None, host="127.0.0.1"):
+    """Resolve one local browser marker without dialing or enumerating profiles."""
+    port = _validate_port(port)
+    host = _validate_loopback_host(host)
+    if devtools_active_port is not None:
+        return _read_browser_endpoint(devtools_active_port, port, host, explicit=True)
+
+    base = os.environ.get("LOCALAPPDATA")
+    defaults = [Path(base) / vendor / "User Data"
+                for vendor in ("Google/Chrome", "Microsoft/Edge", "Chromium") if base]
+    extra = os.environ.get("JIZAIHOU_CDP_USER_DATA_DIRS", "")
+    configured = [Path(item.strip()) for item in extra.split(os.pathsep) if item.strip()]
+    invalid = False
+    for root in dict.fromkeys(defaults + configured):
+        if not root.is_absolute() or ".." in root.parts or str(root).startswith(("\\\\", "//")):
+            invalid = True
+            continue
+        path = root / "DevToolsActivePort"
+        try:
+            if root not in defaults and any(p.is_symlink() or p.is_junction() for p in (*reversed(path.parents), path)):
+                invalid = True
+                continue
+            endpoint = _read_browser_endpoint(path, port, host)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            # Another browser can be starting up or have a stale marker.
+            invalid = True
+            continue
+        if endpoint:
+            return endpoint
+    if invalid:
+        raise ValueError("Invalid local browser directory or DevToolsActivePort file")
+    return None
 
 
 class CdpPortScanner:
@@ -244,6 +400,7 @@ class CdpPortScanner:
         *,
         timeout: float | None = None,
         devtools_active_port: str | Path | None = None,
+        allow_browser_ws: bool = True,
     ) -> list[dict[str, Any]]:
         """Probe configured (or overridden) loopback ports and return discovered CDP targets."""
         target_ports = (
@@ -264,6 +421,9 @@ class CdpPortScanner:
                 with urllib.request.urlopen(req, timeout=target_timeout) as resp:
                     if getattr(resp, "status", 200) == 200:
                         items = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                items = []
             except (urllib.error.URLError, TimeoutError, OSError):
                 items = []
             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -271,49 +431,33 @@ class CdpPortScanner:
             if not isinstance(items, list):
                 items = []
             if not items:
-                candidates = ([Path(devtools_active_port)] if devtools_active_port is not None else [
-                    Path(os.environ["LOCALAPPDATA"]) / vendor / "User Data" / "DevToolsActivePort"
-                    for vendor in ("Google/Chrome", "Microsoft/Edge", "Chromium") if os.environ.get("LOCALAPPDATA")])
-                for path in candidates:
-                    try:
-                        if str(path).startswith("\\\\") or "://" in str(path):
-                            raise ValueError("DevToolsActivePort must be a local file")
-                        with path.open("rb") as stream:
-                            data = stream.read(4097)
-                        lines = data.decode("utf-8").splitlines()
-                        if len(data) > 4096 or len(lines) != 2 or not lines[0].isdigit():
-                            raise ValueError("Invalid DevToolsActivePort contents (maximum 4096 bytes)")
-                        file_port = _validate_port(int(lines[0]))
-                        if file_port != port:
-                            if devtools_active_port is None:
-                                continue
-                            raise ValueError("DevToolsActivePort port does not match requested port")
-                        if not re.fullmatch(r"/devtools/browser/[A-Za-z0-9_-]+", lines[1]):
-                            raise ValueError("Invalid browser WebSocket path in DevToolsActivePort")
-                    except FileNotFoundError as exc:
-                        if devtools_active_port is None:
+                try:
+                    endpoint = resolve_browser_endpoint(port, host=self._host, devtools_active_port=devtools_active_port)
+                except (OSError, ValueError):
+                    discovered.append({"port": port, "reason_code": "cdp_active_port_invalid",
+                                       "host_hint": "Invalid local DevToolsActivePort file"})
+                    continue
+                if endpoint is None:
+                    continue
+                if not allow_browser_ws:
+                    discovered.append({"port": port, "reason_code": "cdp_connect_required",
+                                       "host_hint": "Connect explicitly and approve in the browser."})
+                    continue
+                try:
+                    with PersistentCdpSession(endpoint, timeout=target_timeout) as session:
+                        infos = session.call("Target.getTargets").get("targetInfos", [])
+                    if not isinstance(infos, list):
+                        raise CdpProtocolError("Invalid Target.getTargets response")
+                    for info in infos:
+                        if not isinstance(info, dict) or not isinstance(info.get("targetId"), str) or not re.fullmatch(r"[A-Za-z0-9_-]+", info["targetId"]):
                             continue
-                        discovered.append({"port": port, "reason_code": "cdp_active_port_invalid", "host_hint": str(exc)})
-                        break
-                    except (OSError, ValueError, UnicodeDecodeError) as exc:
-                        discovered.append({"port": port, "reason_code": "cdp_active_port_invalid", "host_hint": str(exc)})
-                        break
-                    try:
-                        with PersistentCdpSession(f"ws://{_format_host_header(self._host, port)}{lines[1]}", timeout=target_timeout) as session:
-                            infos = session.call("Target.getTargets").get("targetInfos", [])
-                        if not isinstance(infos, list):
-                            raise CdpProtocolError("Invalid Target.getTargets response")
-                        for info in infos:
-                            if not isinstance(info, dict) or not isinstance(info.get("targetId"), str) or not re.fullmatch(r"[A-Za-z0-9_-]+", info["targetId"]):
-                                continue
-                            items.append({"id": info["targetId"], "type": info.get("type", ""),
-                                          "title": info.get("title", ""), "url": info.get("url", ""),
-                                          "webSocketDebuggerUrl": f"ws://{_format_host_header(self._host, port)}/devtools/page/{info['targetId']}",
-                                          "discovery": "browser_ws"})
-                    except (OSError, CdpProtocolError) as exc:
-                        discovered.append({"port": port, "reason_code": "cdp_browser_ws_refused",
-                                           "host_hint": f"Browser debugging connection refused; approve debugging in the browser if prompted, then retry: {exc}"})
-                    break
+                        items.append({"id": info["targetId"], "type": info.get("type", ""),
+                                      "title": info.get("title", ""), "url": info.get("url", ""),
+                                      "webSocketDebuggerUrl": f"ws://{_format_host_header(self._host, port)}/devtools/page/{info['targetId']}",
+                                      "discovery": "browser_ws"})
+                except (OSError, CdpProtocolError) as exc:
+                    discovered.append({"port": port, "reason_code": "cdp_browser_ws_refused",
+                                       "host_hint": f"Browser debugging connection refused; approve debugging in the browser if prompted, then retry: {exc}"})
 
             for item in items:
                 if not isinstance(item, dict):
@@ -1490,6 +1634,8 @@ class CdpVirtualStateSlot:
                 "redo_depth": len(self._redo_stack),
             }
 
+    commit_mode = "ack"
+
     def commit(self) -> dict[str, Any]:
         """Acknowledge current live remote state."""
         with self._lock:
@@ -1498,6 +1644,7 @@ class CdpVirtualStateSlot:
                 "app_name": self._app_name,
                 "rev": self._rev,
                 "committed": True,
+                "commit_mode": self.commit_mode,
             }
 
     def stop_active_trace(self) -> None:

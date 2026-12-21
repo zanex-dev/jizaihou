@@ -19,7 +19,7 @@ export function activate(ctx) {
     controls.append(mode);
     const value = field('数值 / 字符串 / AOB'), low = field('最小值'), high = field('最大值');
     const valueType = node('select'); valueType.setAttribute('aria-label', 'value_type');
-    for (const id of ['i32', 'u32', 'i64', 'u64', 'f32', 'f64']) { const option = node('option', id); option.value = id; valueType.append(option); }
+    for (const id of ['i32', 'u32', 'i64', 'u64', 'f32', 'f64', 'ruby_fixnum', 'v8_smi']) { const option = node('option', id); option.value = id; valueType.append(option); }
     controls.append(valueType);
     const caseSensitive = field('case_sensitive'), alignment = field('alignment（留空自动）'), writableOnly = field('writable_only');
     caseSensitive.type = writableOnly.type = 'checkbox'; caseSensitive.checked = writableOnly.checked = true; alignment.type = 'number';

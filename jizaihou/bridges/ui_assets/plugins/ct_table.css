@@ -9,6 +9,8 @@
 .jz-ct th:first-child { width: 8%; }
 .jz-ct th:nth-child(3) { width: 22%; }
 .jz-ct th:last-child { width: 36%; }
+.jz-ct td:nth-child(2) { overflow-wrap: break-word; }
+.jz-ct td:nth-child(4) { white-space: nowrap; }
 .jz-ct td:nth-child(3), .jz-ct td:nth-child(5) { font-family: var(--font-mono); }
 .jz-ct td:nth-child(5) { font-weight: bold; }
 .jz-ct td:first-child input { appearance: none; width: 34px; height: 20px; border-radius: 12px; padding: 2px; margin: 0; vertical-align: middle; cursor: pointer; }

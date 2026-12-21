@@ -12,12 +12,16 @@ from jizaihou.bridges.web_ui import HttpJsonError, _redact, read_json_body
 from jizaihou.bridges.web_ui_audit import _redact as redact_audit
 from jizaihou.bridges.web_ui_trainer import _jrp_endpoint
 from jizaihou.core.contracts import ActionIntent
+from jizaihou.cdp_connections import ConnectionOwner
 from jizaihou.protocol.cdp_bridge import CdpVirtualStateSlot
 from jizaihou.security.taint_gate import CapabilityScope
 
 
 def register_launcher_plugin(workbench):
     engine = workbench.engine
+    manager = getattr(engine, "cdp_connections", None)
+    if manager:
+        owner = workbench.cdp_owner = ConnectionOwner()
     lock = threading.RLock()
     processes = {}
     closed = False
@@ -52,7 +56,8 @@ def register_launcher_plugin(workbench):
         if not hasattr(workbench, "_trainer_write_authorize"):
             raise HttpJsonError(503, "trainer_write_unavailable")
         sid, slot = workbench._trainer_write_authorize(request, text(target))
-        if engine.state_slots.get(sid) is not slot: raise HttpJsonError(409, "slot_changed")
+        if engine.state_slots.get(sid) is not slot and engine.cdp_slot(sid) is not slot:
+            raise HttpJsonError(409, "slot_changed")
         return sid, slot
 
     def terminate(launch_id):
@@ -86,6 +91,8 @@ def register_launcher_plugin(workbench):
         nonlocal closed
         with lock:
             closed = True
+            if manager:
+                manager.release(owner)
             errors = []
             for launch_id in list(processes):
                 try: terminate(launch_id)
@@ -93,7 +100,35 @@ def register_launcher_plugin(workbench):
             if errors: raise ExceptionGroup("Launcher cleanup failed", errors)
 
     def dispatch(request, action, body, query):
+        if action == "cdp/status":
+            status = manager.status(owner)
+            if request.token_role != "admin":
+                return {key: status[key] for key in ("state", "keepalive_available")}
+            return status
+        if action == "cdp/connection":
+            op = body.get("action")
+            if op == "connect" and body.keys() == {"action", "port"}:
+                return manager.connect(owner, body["port"])
+            if op not in ("keepalive", "disconnect"):
+                raise HttpJsonError(400, "invalid_connection_action")
+            cid = text(body.get("connection_id"))
+            if cid != manager.status(owner)["connection_id"]:
+                raise HttpJsonError(409, "connection_changed")
+            if op == "disconnect" and body.keys() == {"action","connection_id"}:
+                return manager.disconnect(owner, cid)
+            if op == "keepalive" and body.keys() == {"action","connection_id","hold_s"}:
+                try:
+                    return manager.set_hold(owner, cid, body["hold_s"])
+                except LookupError:
+                    raise HttpJsonError(503, "keepalive_unavailable") from None
+            raise HttpJsonError(400, "invalid_connection_fields")
         if action == "cdp/targets":
+            if manager and request.token_role == "admin":
+                state = manager.status(owner)
+                if state["state"] == "connected":
+                    pages = manager.pages(owner, state["connection_id"])
+                    return dict(targets=_redact(redact_audit(pages)), diagnostics=[],
+                                connection_id=state["connection_id"])
             ports = query.get("ports", [None])[0]
             ports = None if ports is None else [int(p) for p in ports.split(",")]
             timeout = float(query.get("timeout", ["0.5"])[0])
@@ -112,6 +147,15 @@ def register_launcher_plugin(workbench):
         if action == "cdp/mount":
             sid = text(body.get("slot_id"), limit=128)
             if not re.fullmatch(r"[\w.-]+", sid): raise HttpJsonError(400, "invalid_slot_id")
+            if manager and ("connection_id" in body or "target_ref" in body):
+                if body.keys() != {"connection_id","target_ref","slot_id"}:
+                    raise HttpJsonError(400, "invalid_page_binding")
+                if manager.status(owner)["connection_id"] != body["connection_id"]:
+                    raise HttpJsonError(409, "connection_changed")
+                if engine.cdp_slot(sid):
+                    raise HttpJsonError(409, "slot_exists")
+                engine.mount_cdp_page(body["connection_id"], body["target_ref"], sid)
+                return dict(slot_id=sid, target=sid)
             url = ws_url(body.get("ws_url"))
             with engine._provider_lock, engine._target_lock:
                 if sid in engine.state_slots or engine.get_target(sid) is not None:
@@ -171,11 +215,14 @@ def register_launcher_plugin(workbench):
             if action == "cdp/eval":
                 if not isinstance(slot, CdpVirtualStateSlot): raise HttpJsonError(400, "cdp_slot_required")
                 if body.get("confirm") != sid: raise HttpJsonError(400, "confirmation_required")
-                url = ws_url(slot._session.ws_url)
-                if engine.cdp_sessions.get(sid) is not slot._session: raise HttpJsonError(409, "session_changed")
                 expression = text(body.get("expression"), limit=4096)
-                receipt = engine.execute(ActionIntent("launcher-" + secrets.token_hex(8), "cdp", "evaluate_js", sid,
-                            dict(ws_url=url, expression=expression)), scope=CapabilityScope(allowed_operations=("evaluate_js",)))
+                params = {"expression": expression}
+                if not manager or engine.cdp_slot(sid) is not slot:
+                    if engine.cdp_sessions.get(sid) is not slot._session:
+                        raise HttpJsonError(409, "session_changed")
+                    params["ws_url"] = ws_url(slot._session.ws_url)
+                receipt = engine.execute(ActionIntent("launcher-" + secrets.token_hex(8), "cdp", "evaluate_js",
+                            sid, params), scope=CapabilityScope(allowed_operations=("evaluate_js",)))
                 if not receipt.ok: raise HttpJsonError(403 if not receipt.pre_guard_passed else 400, "cdp_evaluation_failed")
                 clean = _redact(redact_audit(receipt.output))
                 encoded = json.dumps(dict(result=clean), ensure_ascii=True)
@@ -193,6 +240,11 @@ def register_launcher_plugin(workbench):
                "python/start": {"script", "module", "args", "app_name", "cwd", "root_expr", "wait_timeout", "confirm", "inspect_only", "access_mode", "allow_read_write", "read_write_confirm"},
                "python/stop": {"launch_id"}, "trace/distill": {"target", "call_path", "name", "app_name", "category", "effect", "summary"}}
 
+    if manager:
+        allowed["cdp/connection"] = {"action","port","connection_id","hold_s"}
+        allowed["cdp/status"] = set()
+        allowed["cdp/mount"].update({"connection_id","target_ref"})
+
     def handle(request):
         parsed = urlsplit(request.path)
         action = parsed.path.removeprefix("/api/launcher/")
@@ -201,6 +253,9 @@ def register_launcher_plugin(workbench):
         try:
             with lock:
                 if closed: raise HttpJsonError(503, "launcher_stopped")
+                if manager and action.startswith("cdp/") and request.token_role == "admin":
+                    with engine.cdp_scope(owner):
+                        return dispatch(request, action, body, parse_qs(parsed.query, keep_blank_values=True))
                 return dispatch(request, action, body, parse_qs(parsed.query, keep_blank_values=True))
         except HttpJsonError:
             raise
@@ -213,6 +268,6 @@ def register_launcher_plugin(workbench):
 
     workbench.register_ui_plugin("launcher", title="启动与挂载", module_url="/plugins/launcher.js", order=28, icon="L", plugin_name="launcher")
     for action in allowed:
-        workbench.register_api_route("GET" if action in ("cdp/targets", "python/processes") else "POST",
+        workbench.register_api_route("GET" if action in ("cdp/targets", "cdp/status", "python/processes") else "POST",
                     "/api/launcher/" + action, handle, plugin_name="launcher")
     workbench.register_stop_hook(stop, plugin_name="launcher")

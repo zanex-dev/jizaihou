@@ -10,7 +10,9 @@ from urllib.parse import parse_qs, urlsplit
 
 from jizaihou.bridges.web_ui import HttpJsonError, _local_endpoint, _redact, read_json_body, send_json
 from jizaihou.bridges.web_ui_audit import _redact as redact_audit
+from jizaihou.connections import ConnectionOwner
 from jizaihou.launcher.cli_runner import ControlledCliRunner, load_run_profile
+from jizaihou.protocol.jrp_subscription import JrpRunSubscription
 from jizaihou.protocol.jrp import JrpLoopbackClient, JrpProtocolError, parse_loopback_endpoint, _redact_run
 from jizaihou.protocol.run_events import RunEventBridge, TERMINAL_STATES
 
@@ -23,6 +25,10 @@ def register_runs_plugin(workbench, *, runner_factory=None):
     bridge = RunEventBridge(storage, recover_on_init=False)
     runner = (runner_factory or ControlledCliRunner)(bridge)
     owned, lock = set(), threading.RLock()
+    manager = engine.connections
+    stream_owner = ConnectionOwner()
+    stream_lock = threading.RLock()
+    subscription = None
     closed = False
 
     def text(value, limit=128):
@@ -55,18 +61,118 @@ def register_runs_plugin(workbench, *, runner_factory=None):
             raise HttpJsonError(400, "empty_demo_directory_required")
         return path
 
+    def watch_params(body):
+        endpoint = body.get("endpoint")
+        if not _local_endpoint(endpoint): raise HttpJsonError(400, "invalid_loopback_endpoint")
+        rid = text(body.get("run_id"))
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", rid): raise HttpJsonError(400, "invalid_run_id")
+        token = body.get("auth_token")
+        if token is not None: text(token, 4096)
+        epoch, seq, limit = body.get("after_epoch"), body.get("after_seq", 0), body.get("max_events", 100)
+        if epoch is not None: text(epoch)
+        if type(seq) is not int or seq < 0 or type(limit) is not int or not 1 <= limit <= 200 or epoch is None and seq != 0:
+            raise HttpJsonError(400, "invalid_cursor_or_limit")
+        return endpoint, rid, token, epoch, seq, limit
+
+    def stream_status():
+        state = manager.status(stream_owner)
+        if subscription:
+            cid, stream = subscription
+            if state["connection_id"] == cid:
+                state["run_id"] = stream.run_id
+            elif state["reason"] == "disconnected" and stream.has_events:
+                state.update(run_id=stream.run_id, pending_connection_id=cid)
+        return state
+
+    def connection(body):
+        nonlocal subscription
+        op = body.get("action")
+        state = stream_status()
+        if op == "connect":
+            if body.keys() - {"action", "endpoint", "run_id", "auth_token", "after_epoch", "after_seq", "hold_s"}:
+                raise HttpJsonError(400, "invalid_connection_fields")
+            endpoint, rid, token, epoch, seq, _ = watch_params(body)
+            hold = body.get("hold_s")
+            if type(hold) is not int or not 0 < hold <= 2**31 - 1:
+                raise HttpJsonError(400, "invalid_hold")
+            if state["state"] != "closed":
+                raise HttpJsonError(409, "already_connected")
+            if not state["keepalive_available"]:
+                raise HttpJsonError(503, "keepalive_unavailable")
+            after = dict(epoch=epoch, seq=seq) if epoch is not None else None
+            stream = JrpRunSubscription(endpoint, rid, after=after, auth_token=token, timeout=1)
+            try:
+                initial = clean(stream.initial)
+                events = [dict(kind="snapshot", snapshot=initial, cursor=initial["cursor"])] if stream.show_initial else []
+                if stream.complete_on_open:
+                    subscription = None
+                    return dict(manager.status(stream_owner), events=events)
+                state = manager.attach(stream_owner, stream, hold_s=hold)
+            except BaseException:
+                stream.close()
+                raise
+            subscription = (state["connection_id"], stream)
+            return dict(state, events=events)
+
+        fields = {"action", "connection_id"}
+        if op == "keepalive":
+            fields.add("hold_s")
+        if op not in ("disconnect", "events", "keepalive") or body.keys() != fields:
+            raise HttpJsonError(400, "invalid_connection_fields")
+        cid = text(body["connection_id"])
+        if cid != state["connection_id"]:
+            # Returning to a panel can outlive the source. Consume only the
+            # original subscription's bounded queue, without reopening it.
+            if op == "events" and state.get("pending_connection_id") == cid:
+                events = subscription[1].drain()
+                if not subscription[1].has_events:
+                    subscription = None
+                return dict(stream_status(), events=_redact(redact_audit(events)))
+            raise HttpJsonError(409, "connection_changed")
+        if op == "disconnect":
+            subscription = None
+            return manager.disconnect(stream_owner, cid)
+        if op == "keepalive":
+            return manager.set_hold(stream_owner, cid, body["hold_s"])
+        if state["state"] == "suspect":
+            return dict(state, events=[])
+        with manager.use(stream_owner, cid) as stream:
+            events = stream.drain()
+        for event in events:
+            if "snapshot" in event:
+                event["snapshot"] = clean(event["snapshot"])
+        if any(e.get("state") in TERMINAL_STATES or e.get("snapshot", {}).get("state") in TERMINAL_STATES
+               for e in events):
+            subscription = None
+            manager.release(stream_owner)
+        return dict(stream_status(), events=_redact(redact_audit(events)))
+
+    def handle_connection(request):
+        if request.token_role != "admin":
+            raise HttpJsonError(403, "admin_required")
+        if urlsplit(request.path).query:
+            raise HttpJsonError(400, "query_forbidden")
+        if request.command == "GET":
+            with stream_lock:
+                return stream_status()
+        body = read_json_body(request)
+        try:
+            with stream_lock:
+                if closed:
+                    raise HttpJsonError(503, "runs_stopped")
+                return connection(body)
+        except HttpJsonError:
+            raise
+        except PermissionError:
+            raise HttpJsonError(409, "connection_changed") from None
+        except (ValueError, TypeError, KeyError):
+            raise HttpJsonError(400, "invalid_connection_request") from None
+        except (OSError, RuntimeError, LookupError):
+            raise HttpJsonError(503, "remote_run_unavailable") from None
+
     def dispatch(request, action, body, query):
         if action == "watch":
-            endpoint = body.get("endpoint")
-            if not _local_endpoint(endpoint): raise HttpJsonError(400, "invalid_loopback_endpoint")
-            rid = text(body.get("run_id"))
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", rid): raise HttpJsonError(400, "invalid_run_id")
-            token = body.get("auth_token")
-            if token is not None: text(token, 4096)
-            epoch, seq, limit = body.get("after_epoch"), body.get("after_seq", 0), body.get("max_events", 100)
-            if epoch is not None: text(epoch)
-            if type(seq) is not int or seq < 0 or type(limit) is not int or not 1 <= limit <= 200 or epoch is None and seq != 0:
-                raise HttpJsonError(400, "invalid_cursor_or_limit")
+            endpoint, rid, token, epoch, seq, limit = watch_params(body)
             client = JrpLoopbackClient(timeout=1)
             try:
                 snap = client.run_snapshot(endpoint, rid, auth_token=token)
@@ -119,7 +225,8 @@ def register_runs_plugin(workbench, *, runner_factory=None):
         if action == "list":
             raw = query.get("limit", ["50"])[0]
             if not re.fullmatch(r"[0-9]{1,3}", raw) or not 1 <= int(raw) <= 200: raise HttpJsonError(400, "invalid_limit")
-            keys = ("run_id", "target_id", "stage", "attempt", "state", "revision", "progress", "signal_phase", "waiting_reason", "needs_user", "cwd", "log_path")
+            keys = ("run_id", "target_id", "stage", "attempt", "state", "revision", "progress", "signal_phase",
+                    "waiting_reason", "needs_user", "cwd", "log_path", "stop_reason", "exit_code")
             return dict(runs=[{k: v for k, v in clean(run).items() if k in keys} for run in storage.list_runs()[:int(raw)]], limit=int(raw))
         if action == "detail":
             run = snapshot(query.get("run_id", [None])[0])
@@ -200,9 +307,12 @@ def register_runs_plugin(workbench, *, runner_factory=None):
             except OSError: raise HttpJsonError(503, "runner_unavailable") from None
 
     def stop():
-        nonlocal closed
-        with lock:
+        nonlocal closed, subscription
+        with stream_lock:
             closed = True
+            subscription = None
+            manager.release(stream_owner)
+        with lock:
             with runner._lock: threads = [job["thread"] for job in runner._jobs.values()]
             runner.close()
         # Runner.close only briefly joins; the UI must await the owned observers' final cleanup.
@@ -212,4 +322,7 @@ def register_runs_plugin(workbench, *, runner_factory=None):
     for action in allowed:
         workbench.register_api_route("GET" if action in ("list", "detail") else "POST", "/api/runs/" + action,
                                      handle, plugin_name="runs", read_only=action in ("list", "detail", "watch"))
+    if manager.available:
+        for method in ("GET", "POST"):
+            workbench.register_api_route(method, "/api/runs/connection", handle_connection, plugin_name="runs")
     workbench.register_stop_hook(stop, plugin_name="runs")

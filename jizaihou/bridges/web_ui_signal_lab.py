@@ -87,7 +87,19 @@ def register_signal_lab_plugin(workbench, *, collector=None, benchmark_factory=N
         return path
 
     def summary(bundle):
-        return _redact(redact_audit(asdict(bundle.meta)))
+        result = asdict(bundle.meta)
+        if bundle.meta.source_kind == "log_file":
+            result.update(time_basis=(bundle.truth.key_variables or {}).get("time_basis", "unknown"),
+                          exit_code=bundle.truth.exit_code)
+        return _redact(redact_audit(result))
+
+    def import_options(body):
+        long_lived = body.get("long_lived", False)
+        if type(long_lived) is not bool: raise HttpJsonError(400, "invalid_boolean")
+        options = dict(long_lived=long_lived, max_lines=number(body.get("max_lines", 2000), 1, 2000))
+        if "exit_code" in body:
+            options["exit_code"] = number(body["exit_code"], -2147483648, 4294967295)
+        return options
 
     def source_files(source, datasets):
         for dataset in datasets:
@@ -240,15 +252,13 @@ def register_signal_lab_plugin(workbench, *, collector=None, benchmark_factory=N
                 if not isinstance(raw_specs, list) or len(raw_specs) > 20 or (raw_specs and tier != "a"):
                     raise HttpJsonError(400, "invalid_ingest_specs")
                 for raw in raw_specs:
-                    if not isinstance(raw, dict) or raw.keys() - (common - {"tier"} | {"log_path", "max_lines", "long_lived"}):
+                    if not isinstance(raw, dict) or raw.keys() - (allowed["ingest"] - {"tier"}):
                         raise HttpJsonError(400, "invalid_ingest_spec")
                     meta = metadata(dict(raw, tier="A")); meta.pop("tier")
                     log = local(raw.get("log_path"))
                     if not log.is_file() or log.suffix.lower() not in (".log", ".txt", ".jsonl", ".json", ".out", ".err", ".csv") or log.stat().st_size > LOGHUB_MAX_FILE_BYTES:
                         raise HttpJsonError(400, "invalid_log")
-                    long_lived = raw.get("long_lived", False)
-                    if type(long_lived) is not bool: raise HttpJsonError(400, "invalid_boolean")
-                    specs.append(dict(meta, log_path=log, max_lines=number(raw.get("max_lines", 2000), 1, 2000), long_lived=long_lived))
+                    specs.append(dict(meta, log_path=log, **import_options(raw)))
                 options = dict(fast=fast, download=download, source_dir=source, datasets=datasets, ingest_specs=specs,
                                timeout_sec=number(body.get("timeout_sec", 20), 1, 20, integer=False))
                 return submit(request, "collect-" + tier, "collect-" + tier, path, run_collect, tier, path, options)
@@ -266,10 +276,7 @@ def register_signal_lab_plugin(workbench, *, collector=None, benchmark_factory=N
                         if b"\x00" in block: raise HttpJsonError(400, "binary_log")
                         decoder.decode(block)
                     decoder.decode(b"", final=True)
-                long_lived = body.get("long_lived", False)
-                if type(long_lived) is not bool: raise HttpJsonError(400, "invalid_boolean")
-                bundle = collector.recorder.ingest_log_file(path, **meta,
-                            max_lines=number(body.get("max_lines", 2000), 1, 2000), long_lived=long_lived)
+                bundle = collector.recorder.ingest_log_file(path, **meta, **import_options(body))
                 collector._save(bundle, out, meta["tier"])
                 result = summary(bundle); engine.audit_ledger.append("signal_lab_ingested", result)
                 return dict(episode=result)
@@ -287,7 +294,7 @@ def register_signal_lab_plugin(workbench, *, collector=None, benchmark_factory=N
     allowed = {"audit": {"corpus_dir"}, "bench": {"corpus_dir", "settle_tolerance_ms", "budget_ms"},
                "extract": {"text", "template"},
                "collect": {"tier", "corpus_dir", "source_dir", "fast", "download", "confirm_download", "datasets", "ingest_specs", "timeout_sec", "confirm"},
-               "ingest": common | {"log_path", "max_lines", "long_lived"},
+               "ingest": common | {"log_path", "max_lines", "long_lived", "exit_code"},
                "record": common | {"argv", "confirm", "timeout_sec", "sample_interval_ms"}, "jobs": set(), "jobs/cancel": {"job_id"}}
 
     def handle(request):

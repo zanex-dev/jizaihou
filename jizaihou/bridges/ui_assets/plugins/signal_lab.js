@@ -68,8 +68,16 @@ export function activate(ctx) {
         return () => Object.fromEntries(Object.entries(fields).map(([k, input]) => [k, input.value]));
       };
       const ingestMeta = metadata(ingest), max = field(ingest, '最大行数 1–2000', '2000'), long = field(ingest, '长期运行日志'); long.type = 'checkbox';
+      const exit = field(ingest, '实测退出码（未知时留空）'); exit.type = 'number';
       const imported = node('pre'); ingest.append(imported);
-      button(ingest, '导入隔离语料库', async () => { const result = await api('signal-lab/ingest', {...ingestMeta(), log_path: path.value, max_lines: Number(max.value), long_lived: long.checked}); if (!disposed) imported.textContent = JSON.stringify(result, null, 2); });
+      button(ingest, '导入隔离语料库', async () => {
+        const data = {...ingestMeta(), log_path: path.value, max_lines: Number(max.value), long_lived: long.checked};
+        if (exit.value !== '') data.exit_code = Number(exit.value);
+        const result = await api('signal-lab/ingest', data);
+        if (disposed) return;
+        const notice = result.episode.time_basis === 'ordinal' ? '时间戳缺失或不一致，按行序回放。时间间隔仅作占位。\n' : '';
+        imported.textContent = notice + JSON.stringify(result, null, 2);
+      });
       const record = section('异步受控录制'), argv = field(record, 'argv（JSON 数组，1–16 项）', '[]'), recordMeta = metadata(record);
       const timeout = field(record, '超时秒数 1–30', '10'), interval = field(record, '采样间隔 ms 50–1000', '100'), confirm = field(record, '手输 record 确认执行');
       button(record, '提交录制任务', async () => {

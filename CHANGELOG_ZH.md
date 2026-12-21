@@ -10,6 +10,13 @@
 
 ## [Unreleased]
 
+### 应用接入与工作台
+
+- 新增 `python -m jizaihou.cli trainer demo`，用临时农场演示两次只读采样。[C# 示例](docs/JRP_PROTOCOL_QUICKSTART.md#zh)和[检查脚本](tools/check_jrp.py)覆盖只实现握手与根读取的应用。
+- 工作台和 MCP 可从每次采样的一份根快照中比较多个字段，区分缺失字段、截断响应和 JSON 空值。
+- Python 安装包补齐工作台资源。浏览器连接复用可按需开启。通过[可选保活插件](docs/connection_keepalive.md)可维持已建立的浏览器连接或 JRP 运行事件订阅。
+- [日志导入](docs/signal_observation.md#zh)区分真实时间戳与行序，实时观测保留首次确认的进程退出时间。
+
 ### 修复与 CI
 - **跨平台 CI 与单测确定性加固（`jizaihou/bridges/web_ui.py`、`tests/`）**：
   - 修复 Windows 8.3 短临时目录路径解析与 Linux 平台/`WINFUNCTYPE` 测试桩兼容问题。

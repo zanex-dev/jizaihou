@@ -4,3 +4,7 @@
 .jz-runs pre { max-height: 24em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); }
 .jz-runs summary { cursor: pointer; color: var(--accent); }
 .jz-runs-watch { margin-block: 16px; padding: 12px; border: 1px solid var(--grid); }
+.jz-runs .jz-run-connection { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; margin-block: 10px; }
+.jz-runs .jz-run-connection input { width: 9em; max-width: 100%; }
+.jz-runs .jz-run-connection [hidden] { display: none; }
+.jz-runs .jz-run-connection p { flex-basis: 100%; overflow-wrap: anywhere; }

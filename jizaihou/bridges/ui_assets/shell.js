@@ -1,5 +1,6 @@
 import * as kit from './ui_kit.js';
 const hash = new URLSearchParams(location.hash.slice(1));
+const initialPanel = (hash.get('panel') || '').trim();
 if (hash.has('token')) sessionStorage.setItem('jizai_token', hash.get('token'));
 history.replaceState(null, '', location.pathname + location.search);
 const token = sessionStorage.getItem('jizai_token') || '';
@@ -294,14 +295,17 @@ async function boot() {
     ['扩展面板', []]
   ];
   const sortedPanels = [...panels].sort((a, b) => (a[1].order ?? 100) - (b[1].order ?? 100));
+  const defaultPanel = (initialPanel && panels.has(initialPanel)) ? initialPanel : (sortedPanels[0]?.[0] || '');
   const shortNames = ['观测', '修改', '运行', '审计', '扩展'];
+  const navIcons = $('nav-icons')?.content;
+  const svgNs = navIcons?.firstElementChild?.namespaceURI || '';
   for (const [index, [title, ids]] of groups.entries()) {
     const entries = sortedPanels.filter(([id]) => ids.includes(id) ||
       (title === '扩展面板' && !groups.some(([, members]) => members.includes(id))));
     if (!entries.length) continue;
     const group = document.createElement('details'), summary = document.createElement('summary');
     const items = document.createElement('div');
-    group.className = 'jz-nav-group'; group.open = !popoutId && entries.some(([id]) => id === sortedPanels[0][0]);
+    group.className = 'jz-nav-group'; group.open = !popoutId && entries.some(([id]) => id === defaultPanel);
     const name = document.createElement('span'), short = document.createElement('span'), count = document.createElement('span');
     name.textContent = title; short.textContent = shortNames[index]; count.textContent = String(entries.length);
     summary.title = title; summary.append(name, short, count); items.className = 'jz-nav-items';
@@ -310,8 +314,17 @@ async function boot() {
       const button = document.createElement('button');
       const icon = document.createElement('span'), label = document.createElement('span');
       icon.className = 'jz-nav-icon'; icon.setAttribute('aria-hidden', 'true');
-      const glyph = $('nav-icons').content.getElementById('nav-' + id);
+      const glyph = navIcons?.getElementById?.('nav-' + id);
       if (glyph) icon.append(glyph);
+      else if (svgNs && typeof document.createElementNS === 'function'
+               && typeof spec.iconPath === 'string' && /^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\s]{1,1024}$/.test(spec.iconPath)) {
+        const svg = document.createElementNS(svgNs, 'svg');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        const path = document.createElementNS(svgNs, 'path');
+        path.setAttribute('d', spec.iconPath);
+        svg.append(path);
+        icon.append(svg);
+      }
       else icon.textContent = spec.icon?.length === 1 ? spec.icon : spec.title.slice(0, 1);
       label.textContent = spec.title; button.append(icon, label);
       button.title = spec.title;
@@ -333,7 +346,7 @@ async function boot() {
     }
   }
   if (popoutId) await showView(popoutId, true);
-  else if (panels.size) await showView([...panels].sort((a, b) => (a[1].order ?? 100) - (b[1].order ?? 100))[0][0]);
+  else if (defaultPanel) await showView(defaultPanel);
   else $('main').textContent = '当前没有启用的面板。';
   ready = true;
   channel.postMessage({type: 'sync-request'});

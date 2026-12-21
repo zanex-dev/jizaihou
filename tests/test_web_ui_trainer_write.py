@@ -231,6 +231,10 @@ for (const role of ['read_only','admin']) {
     subscribeSSE:(topic,fn)=>{receive=fn;return()=>off++;},
     api:async(path,options)=>{
       const body=options?JSON.parse(options.body):null; calls.push({path,body});
+      if(path.endsWith('/slots') && current==='farm') return {slots:[{slot_id:current,slot_type:'jrp',
+        capabilities:['inspect'],jrp:{methods:['jrp.handshake','jrp.inspect'],access_mode:'inspect_only',
+        capabilities:{root_kind:'snapshot',path_mode:'root'}}}]};
+      if(path.endsWith('/inspect')) return {results:{'stock.bait':{rev:1,value:13}},errors:{}};
       if(path.endsWith('/slots')) return {slots:[{slot_id:current,slot_type:'native'}]};
       if(path.includes('/processes')) return {processes:[]};
       if(path.endsWith('/watches')) return {watches:[{watch_id:'w',target:current}]};
@@ -293,6 +297,12 @@ for (const role of ['read_only','admin']) {
     await stale.onkeydown({key:'Enter',preventDefault(){}});
     assert.equal(calls.filter(c=>c.path.endsWith('/mutate')).length,before,'stale editor must not write to a new target');
   }
+  ctx.target.set('farm'); await flush();
+  assert.equal(findButton(host,'启动后台监视').disabled,false);
+  assert.equal(findButton(host,'执行差分').disabled,false);
+  field(host,'监视路径（每行一个）').value='stock.bait';
+  await findButton(host,'读取当前值').onclick();
+  assert.deepEqual(calls.find(c=>c.path.endsWith('/inspect')).body.paths,['stock.bait']);
   dispose(); assert.equal(off,2); assert.equal(timers.size,0);
 }
 '''

@@ -49,6 +49,7 @@ _PID_DEGRADED_REASONS = frozenset({
     'identity_unavailable',
     'process_unavailable_or_access_denied',
     'pid_identity_changed',
+    'exit_status_unavailable',
 })
 _SKETCH_SPIKE = re.compile(r'(?:^|;\s*)spike=([1-9]\d*)(?:;|\s|$)')
 
@@ -365,6 +366,8 @@ class PidAttachSource(_ContextSource):
                 return self._inactive(ts_ms)
             self._last = sample
             self._exited = not sample.alive
+            if self._exited and sample.exit_code is None:
+                self._caps['required']['process'] = _status('degraded', 'exit_status_unavailable')
             return (sample,)
         except (OSError, ValueError, IndexError):
             self._caps['required']['process'] = _status('degraded', 'process_unavailable_or_access_denied')
@@ -494,6 +497,23 @@ class SignalFactPacket:
         return asdict(self)
 
 
+def observed_process_signal(prediction, pulse, *, unavailable=False, error_pending=False):
+    """Reconcile a live observation with process evidence, without changing offline replay."""
+    phase, settled = prediction.final_phase, prediction.settled_at_ms
+    sketch = prediction.cold_start_sketch
+    if unavailable or (pulse is not None and not pulse.alive and pulse.exit_code is None):
+        phase, settled = SignalPhase.STALLED_DRIFT, None
+    elif pulse is not None and not pulse.alive and phase == SignalPhase.BLOCKED_YIELD:
+        # A closed process cannot be waiting on stdin. Keep unresolved failures.
+        if pulse.exit_code == 0 and not error_pending:
+            phase, settled = SignalPhase.SETTLED_DONE, pulse.ts_ms
+        else:
+            phase, settled = SignalPhase.STALLED_DRIFT, None
+    if phase != prediction.final_phase and sketch.startswith(f'phase={prediction.final_phase};'):
+        sketch = f'phase={phase};' + sketch.partition(';')[2]
+    return phase, settled, sketch
+
+
 class LiveSignalSession(_ContextSource):
     def __init__(self, *, pid: int | None = None, log_paths: Sequence[str | Path] = (),
                  extra_sources: Sequence[SignalSourceProtocol] = (), enable_recommended: bool = True,
@@ -513,7 +533,7 @@ class LiveSignalSession(_ContextSource):
         self._sources = []
         self._times = deque(maxlen=window_size)
         self._start = time.monotonic()
-        self._ts_ms, self._vitals = 0, None
+        self._ts_ms, self._pulse = 0, None
         try:
             if pid_source is not None:
                 self._sources.append(pid_source)
@@ -562,12 +582,19 @@ class LiveSignalSession(_ContextSource):
                 events.append(event)
         events.sort(key=lambda event: (event.ts_ms, isinstance(event, ProcessPulseSample)))
         for event in events:
-            self.kernel.feed(event)
             if isinstance(event, LogLineEvent):
                 self._times.append(event.ts_ms)
             else:
-                self._vitals = asdict(event)
-                self._vitals.pop('ts_ms')
+                # Polling still returns the latest vitals. Feed only the first
+                # confirmed exit, never an unavailable probe's placeholder.
+                previous = self._pulse
+                if (not event.alive and previous is not None and not previous.alive
+                        and previous.pid == event.pid and previous.exit_code == event.exit_code):
+                    continue
+                self._pulse = event
+                if not event.alive and event.exit_code is None:
+                    continue
+            self.kernel.feed(event)
         self._ts_ms = max(ts_ms, self.kernel.ts_ms)
         prediction = self.kernel.snapshot(self._ts_ms)
         counts = Counter(prediction.template_ids)
@@ -598,14 +625,13 @@ class LiveSignalSession(_ContextSource):
                     pid_degraded = True
         diagnostics = getattr(self.kernel.phase, 'diagnostics', None)
         facts = diagnostics(self._ts_ms) if diagnostics else {}
-        phase = prediction.final_phase
-        settled_at_ms = prediction.settled_at_ms
-        sketch_raw = prediction.cold_start_sketch
-        if pid_degraded and phase == SignalPhase.SETTLED_DONE:
-            phase = SignalPhase.STALLED_DRIFT
-            settled_at_ms = None
-            if sketch_raw.startswith('phase=SETTLED_DONE;'):
-                sketch_raw = 'phase=STALLED_DRIFT;' + sketch_raw[len('phase=SETTLED_DONE;'):]
+        phase, settled_at_ms, sketch_raw = observed_process_signal(
+            prediction, self._pulse, unavailable=pid_degraded,
+            error_pending=getattr(self.kernel.phase, 'crash', True))
+        prompt = bool(facts.get('prompt_detected')) and (self._pulse is None or self._pulse.alive)
+        vitals = asdict(self._pulse) if self._pulse is not None else None
+        if vitals is not None:
+            vitals.pop('ts_ms')
         raw_spike = getattr(self.kernel.sketch, 'last_spike', None)
         if raw_spike is None:
             raw_spike = getattr(self.kernel.sketch, 'spike', None)
@@ -616,8 +642,8 @@ class LiveSignalSession(_ContextSource):
             spike = 1 if _SKETCH_SPIKE.search(header) else 0
         sketch = self._clean(sketch_raw).encode('utf-8')[:512].decode('utf-8', errors='ignore')
         return SignalFactPacket(self._ts_ms, phase, prediction.quiet_ms,
-                                prediction.net_waiting, bool(facts.get('prompt_detected', False)),
-                                settled_at_ms, self._clean(self._vitals), sketch,
+                                prediction.net_waiting, prompt,
+                                settled_at_ms, self._clean(vitals), sketch,
                                 self._clean(top), self._clean(capabilities), spike)
 
     def close(self):

@@ -34,6 +34,16 @@ class SignalCliE2ETests(unittest.TestCase):
         return ["--episode-id", episode_id, "--track", "dual",
                 "--software", "python", "--log-format", "text"]
 
+    def test_ingest_observed_exit_code_and_clock(self):
+        path = self.root / "export.log"
+        path.write_text('{"ts_ms":200}\n{"ts_ms":3300}\n', encoding="utf-8")
+        code, data = self.run_cli("ingest", str(path), *self.metadata("export"),
+                                  "--expected-phase", "STALLED_DRIFT", "--exit-code", "7")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["truth"]["exit_code"], 7)
+        self.assertEqual(data["truth"]["key_variables"]["time_basis"], "ts_ms")
+        self.assertEqual(data["meta"]["duration_ms"], 3100)
+
     def test_public_exports(self):
         import jizaihou.signal as signal
 

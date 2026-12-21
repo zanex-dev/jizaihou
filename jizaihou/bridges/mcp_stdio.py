@@ -12,6 +12,7 @@ from typing import Any, Callable, Mapping
 import uuid
 
 from jizaihou import __version__
+from jizaihou.cdp_connections import ConnectionOwner
 from jizaihou.core.contracts import ActionIntent
 from jizaihou.engine import JizaiEngine
 from jizaihou.protocol.jrp import parse_json_bounded
@@ -85,12 +86,27 @@ def build_jizai_tool_specs(
     *,
     read_only: bool = False,
     desktop_only: bool = False,
+    cdp_owner=None,
 ) -> list[JizaiToolSpec]:
+    local = getattr(engine, "__dict__", {})
+    manager = local.get("cdp_connections")
+    managed = bool(manager or local.get("cdp_reuse")) and not (read_only or desktop_only)
+    owner = (cdp_owner or ConnectionOwner()) if managed else None
+
+    def check_fields(args, required):
+        if owner is None or not manager:
+            raise PermissionError("Full MCP with --cdp-reuse required")
+        if set(args) != set(required.split()):
+            raise ValueError("Invalid browser arguments")
+
     def _dispatch(intent: ActionIntent) -> dict[str, Any]:
         if desktop_only:
             # Macro expansion must not broaden the requested operation.
             scope = CapabilityScope(allowed_operations=(intent.operation,))
             return engine.execute(intent, scope=scope).to_dict()
+        if owner and manager:
+            with engine.cdp_scope(owner):
+                return engine.execute(intent).to_dict()
         return engine.execute(intent).to_dict()
 
     def _signal_snapshot(args: Mapping[str, Any]) -> Any:
@@ -172,6 +188,18 @@ def build_jizai_tool_specs(
         return _dispatch(intent)
 
     def _cdp_eval(args: Mapping[str, Any]) -> Any:
+        if "slot_id" in args:
+            check_fields(args, "slot_id expression")
+            sid = args["slot_id"]
+            with engine.cdp_scope(owner):
+                if not isinstance(sid, str) or not engine.cdp_slot(sid):
+                    raise ValueError("Unknown managed slot")
+                receipt = engine.execute(ActionIntent(
+                    f"mcp-cdp-{uuid.uuid4().hex[:8]}", "cdp", "evaluate_js", sid,
+                    {"expression": str(args["expression"])}))
+                return receipt.output if receipt.ok else {"ok":False, "error":receipt.error, "details":receipt.output}
+        if managed:
+            check_fields(args, "ws_url expression")
         ws_url = str(args["ws_url"])
         receipt = engine.execute(ActionIntent(
             intent_id=f"mcp-cdp-{uuid.uuid4().hex[:8]}", domain="cdp", operation="evaluate_js",
@@ -498,6 +526,16 @@ def build_jizai_tool_specs(
         }
 
     def _cdp_targets(args: Mapping[str, Any]) -> Any:
+        if "status_only" in args:
+            check_fields(args, "status_only")
+            if args["status_only"] is not True:
+                raise ValueError("Expected status_only=true")
+            return manager.status(owner)
+        if "connection_id" in args:
+            check_fields(args, "connection_id")
+            return {"targets": manager.pages(owner, args["connection_id"])}
+        if args.keys() - {"ports", "timeout"}:
+            raise ValueError("Invalid discovery arguments")
         raw_ports = args.get("ports")
         ports = [int(p) for p in raw_ports] if raw_ports else None
         timeout = float(args.get("timeout", 0.5))
@@ -505,6 +543,20 @@ def build_jizai_tool_specs(
 
     def _trainer_attach(args: Mapping[str, Any]) -> Any:
         action = str(args["action"]).strip().lower()
+        if action == "cdp_connect":
+            check_fields(args, "action port")
+            return manager.connect(owner, args["port"])
+        if action == "cdp_keepalive":
+            check_fields(args, "action connection_id hold_s")
+            return manager.set_hold(owner, args["connection_id"], args["hold_s"])
+        if action == "cdp_disconnect":
+            check_fields(args, "action connection_id")
+            return manager.disconnect(owner, args["connection_id"])
+        if action == "mount_cdp" and ("connection_id" in args or "target_ref" in args):
+            check_fields(args, "action connection_id target_ref slot_id")
+            with engine.cdp_scope(owner):
+                slot = engine.mount_cdp_page(args["connection_id"], args["target_ref"], args["slot_id"])
+                return {"slot_id": slot.slot_id, "connection_id": args["connection_id"]}
         is_native = bool(args.get("native", False))
         if action == "attach_pid":
             if is_native:
@@ -542,6 +594,8 @@ def build_jizai_tool_specs(
                 wait_timeout=float(args.get("wait_timeout", 3.0)),
             )
         if action == "mount_cdp":
+            if managed and args.keys() - {"action", "slot_id", "ws_url", "app_name", "root_expr"}:
+                raise ValueError("Invalid page binding arguments")
             slot_id = str(args["slot_id"])
             ws_url = str(args["ws_url"])
             app_name = str(args.get("app_name") or "cdp_app")
@@ -1381,6 +1435,26 @@ def build_jizai_tool_specs(
             handler=_demo_compile,
         ),
     ]
+    if managed:
+        schemas = {s.name:s.input_schema for s in all_specs}
+        attach = schemas["jizai_trainer_attach"]["properties"]
+        attach["action"]["enum"].extend(["cdp_connect", "cdp_keepalive", "cdp_disconnect"])
+        attach.update(port={"type":"integer", "minimum":1, "maximum":65535},
+                      connection_id={"type":"string"}, target_ref={"type":"string"},
+                      hold_s={"type":"integer", "minimum":0, "description":"Seconds to hold. Zero stops keepalive."})
+        schemas["jizai_cdp_targets"]["properties"].update(
+            status_only={"type":"boolean", "description":"Return current connection status only."},
+            connection_id={"type":"string", "description":"List approved pages for this connection."})
+        evaluation = schemas["jizai_cdp_eval"]
+        evaluation["properties"]["slot_id"] = {"type":"string"}
+        evaluation["required"] = ["expression"]
+        evaluation["oneOf"] = [{"required":["slot_id"]}, {"required":["ws_url"]}]
+        for index, spec in enumerate(all_specs):
+            if spec.name == "jizai_trainer_attach":
+                all_specs[index] = replace(spec, description=spec.description +
+                    " To connect a CDP browser such as Chrome or Edge use cdp_connect(port), then jizai_cdp_targets(status_only=true) "
+                    "and jizai_cdp_targets(connection_id). Use mount_cdp(connection_id,target_ref,slot_id), "
+                    "cdp_keepalive(connection_id,hold_s), cdp_disconnect(connection_id).")
     annotated_specs = [
         replace(s, annotations=_resolve_tool_annotations(s))
         for s in all_specs
@@ -1410,6 +1484,7 @@ class JizaiMcpServer:
         read_only: bool = False,
         desktop_only: bool = False,
         framing: str = "auto",
+        cdp_owner=None,
     ) -> None:
         if desktop_only:
             from jizaihou.bridges.engine_daemon import DaemonEngineClient
@@ -1419,9 +1494,12 @@ class JizaiMcpServer:
         self._engine = engine
         self._read_only = bool(read_only)
         self._framing = framing
+        self._owns_cdp = cdp_owner is None and not (read_only or desktop_only)
+        self.cdp_owner = cdp_owner or ConnectionOwner()
         self._specs = {
             spec.name: spec
-            for spec in build_jizai_tool_specs(engine, read_only=self._read_only, desktop_only=desktop_only)
+            for spec in build_jizai_tool_specs(engine, read_only=self._read_only, desktop_only=desktop_only,
+                                               cdp_owner=self.cdp_owner)
         }
 
     @property
@@ -1504,6 +1582,13 @@ class JizaiMcpServer:
         }
 
     def serve_stdio(self, stdin: Any = None, stdout: Any = None) -> None:
+        try:
+            self._serve_stdio(stdin, stdout)
+        finally:
+            if self._owns_cdp and isinstance(self._engine, JizaiEngine) and self._engine.cdp_connections:
+                self._engine.cdp_connections.release(self.cdp_owner)
+
+    def _serve_stdio(self, stdin, stdout):
         in_stream = stdin or sys.stdin.buffer
         out_stream = stdout or sys.stdout.buffer
         detected = self._framing

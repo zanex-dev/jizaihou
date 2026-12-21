@@ -471,21 +471,30 @@ class ChannelWaterfallRouter:
                     effective_ok = raw_receipt.ok
                     effective_error = raw_receipt.error
 
-                outcomes = (raw_receipt.post_diff, raw_receipt.output)
-                stop_retry = not raw_receipt.ok and any(
+                # A failed expectation does not roll back a completed write. Respect
+                # driver metadata even then, without interpreting successful payloads.
+                failed_output = raw_receipt.output if not raw_receipt.ok else None
+                outcomes = (post_diff, failed_output)
+                if isinstance(failed_output, Mapping) and failed_output.get("execution_state") == "outcome_unknown":
+                    # Signal triggers and macro parents use post_diff across rounds.
+                    post_diff.update(execution_outcome_meta(
+                        "outcome_unknown", retryable=False, fallback_allowed=False,
+                        reason_code=str(failed_output.get("reason_code") or post_diff.get("reason_code") or "outcome_unknown"),
+                    ))
+                stop_retry = any(
                     isinstance(meta, Mapping) and (
                         meta.get("execution_state") == "outcome_unknown"
                         or meta.get("retryable") is False
                         or meta.get("reason_code") in (*_SAFETY_REASONS, "rev_conflict")
                     ) for meta in outcomes
                 )
-                stop_fallback = intent.operation == "set_value" or (not raw_receipt.ok and any(
+                stop_fallback = intent.operation == "set_value" or any(
                     isinstance(meta, Mapping) and (
                         meta.get("fallback_allowed") is False
                         or meta.get("execution_state") == "outcome_unknown"
                         or meta.get("reason_code") in _SAFETY_REASONS
                     ) for meta in outcomes
-                ))
+                )
 
                 final_receipt = ActionReceipt(
                     intent_id=raw_receipt.intent_id,

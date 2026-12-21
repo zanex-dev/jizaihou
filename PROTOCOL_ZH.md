@@ -391,6 +391,8 @@ with tempfile.TemporaryDirectory() as tmp:
 - RPC 白名单：`status`、`list_windows`、`list_targets`、`get_target`、`list_live_slots`、`signal_snapshot`、`open_signal_session`、`poll_signal_session`、`close_signal_session`、`verify_audit`、`list_candidates`、`list_signal_rules`、`list_ooda_loops`、`render_pulse_banner`、`discover_cdp_targets`、`watch_diff`、`read_window_roi`；特殊方法为 `metadata`、`execute`、`mcp`、`state_slots`、`compiler.list_skills`、`web_open`、`web_request`、`web_events`、`web_close`。不开放任意引擎方法派发。
 - `web_open` 为每个客户端创建一个 owner 侧工作台（`client_id`，最多 8 个）及 256 帧事件队列。`web_request` 按 `command/path/role/body/arm` 转发精确注册的插件路由，附着 HTTP 端与 owner 两侧都校验只读角色。引擎共享，布防、监视及追踪归属仍按客户端隔离。`web_close` 仅释放本客户端 UI 资源，不停止 owner 或其他客户端；远端关闭失败时，附着端仍先回收本地 HTTP 资源。
 - CLI 装配：`jizai ui --with-mcp`、`jizai daemon --with-ui`、`jizai ui --attach-daemon [URL]`、`jizai mcp --attach-daemon [URL]`，可用 `--daemon-token` 显式提供凭据。只有明确装配/附着时 UI 与 MCP 才共享同一引擎。`manifest.engine_mode` 为 `standalone`、`with_mcp`、`daemon_host`、`attached_daemon`。
+- 持有引擎的 `jizai mcp`、`jizai ui` 或 `jizai daemon` 可加 `--cdp-reuse`，默认关闭。`metadata.cdp_reuse` 表示宿主是否支持，附着端显式要求而宿主未开启时启动失败。本地 `jizai ui --with-mcp --cdp-reuse` 让管理员工作台和完整 MCP 共用一个任务。`--mcp-read-only`、`mcp-desktop` 和其他客户端不继承这项授权。
+- 复用模式下，守护进程增加经认证的 `mcp_open` 和 `mcp_close`。完整 MCP 客户端由宿主分配私有句柄，`mcp` 转发沿用该句柄。工作台沿用 `web_open` 与 `web_close`。客户端关闭只释放自己的连接，异常退出后连接受空闲期限或已设置的截止时间限制。浏览器地址、授权和句柄不写入发现文件。
 
 ## 7. 工作台传输、注册与鉴权
 
@@ -567,8 +569,10 @@ Scan Lab 要求原生槽（否则 400 `unsupported_slot`），真实请求参数
 | `DELETE /api/ct/tables` | body 或 query 的 `app_name` | `deleted, app_name`；A |
 | `POST /api/ct/bind` | `app_name, target` | `entries`，含 resolved/value/status；R |
 | `POST /api/ct/apply-entry` | `target, action=mutate\|freeze\|unfreeze, path?, value?, value_type?, interval_ms?, rule_id?, dry_run?, expected_rev?` | 原 trainer 响应；A+T，保留 WAL/审计/冻结限制 |
-| `GET /api/launcher/cdp/targets` | `ports<=16?, timeout=0.1..1?` | 本地 `targets`，含 title/ws_url；R，省略带凭据 query |
-| `POST /api/launcher/cdp/mount` | `slot_id, ws_url, app_name?, root_expr?` | `slot_id, target`；A，已有槽/目标返回 409 |
+| `GET /api/launcher/cdp/status` | 无参数，仅复用模式 | R 只返回 `state, keepalive_available`。A 另有 `connection_id, remaining_s, last_response_age_s, rtt_ms, reason` |
+| `POST /api/launcher/cdp/connection` | `action=connect, port` 或 `action=keepalive, connection_id, hold_s` 或 `action=disconnect, connection_id` | A，返回当前状态。过期标识返回 409，缺少保活策略时开启保活返回 503 |
+| `GET /api/launcher/cdp/targets` | `ports<=16?, timeout=0.1..1?` | R 可查本地 `title, ws_url`，省略带凭据的查询。已连接的 A 收到 `connection_id` 与各页 `target_ref, title` |
+| `POST /api/launcher/cdp/mount` | `slot_id, ws_url, app_name?, root_expr?` 或 `slot_id, connection_id, target_ref` | A，返回 `slot_id, target`。两种挂载方式互斥 |
 | `POST /api/launcher/cdp/eval` | `target, expression<=4096, confirm=slot_id` | `result` 或有界截断预览；A+T |
 | `GET /api/launcher/python/processes` | — | 本端托管 `processes`；R |
 | `POST /api/launcher/python/start` | `script or module, args<=32?, app_name?, cwd?, root_expr?, wait_timeout=1..15?, confirm=launch` | `launch_id, pid, slot_id, access_mode=inspect_only`；A，最多 4 项 |
@@ -649,13 +653,37 @@ Trainer 扫描与 Scan Lab session 暴露 `unknown`、`utf8`、`utf16le`、`case
 
 编译默认隔离至 Approval（`pending_review`）；`stage_candidate=false` 显式直接保存技能，仍须 skills 布防及确认。七域单步 act 经既有引擎策略、层级上限与 live guard，拒绝 `expect` 重试、匹配宏及目标绑定覆盖。Observe 使用独立布防与有界 COM 成员/参数校验。Signal A 使用固定命令或显式授权日志，B 默认本地官方数据集文件，下载另需两项明确布尔确认，C 使用内置受控目标；worker 错误仅暴露异常类型。目标管理发布 `targets` 事件（`target_id, kind=registered|closed`），不含凭据，客户端刷新目标快照。Profile 路由不接受 HTTP argv，命令来自 home 内已校验 profile。
 
+#### JRP 运行事件长连接
+
+可选插件 `connection_keepalive` 可供 `jizai run watch --endpoint <回环地址> --run-id <任务> --hold-s 3600` 使用。正整数秒数指定固定期限。命令沿用 `JIZAIHOU_JRP_TOKEN`，只在原连接上发出 `jrp.snapshot`、`jrp.listen` 和只读探测 `jrp.handshake`。按 JSON-RPC 请求编号核对响应，单独处理 `jrp.event`。省略 `--hold-s` 沿用原监听方式。显式要求保活但缺少插件时，在连接前报错。
+
+运行卡片注册时如有该策略，工作台增加两个管理员接口。仅允许本机回环 JRP，拒绝查询串。普通 `POST /api/runs/watch` 仍可用于只读短拉取。
+
+| 接口 | 操作 | 行为 |
+| --- | --- | --- |
+| `GET /api/runs/connection` | 无参数 | 只查本端状态。连接期间含 `run_id`。来源断开且仍有未读通知时，关闭状态带有 `run_id` 和 `pending_connection_id` |
+| `POST /api/runs/connection` | `action=connect, endpoint, run_id, hold_s, auth_token?, after_epoch?, after_seq?` | 显式订阅并保活。返回 `connection_id`、状态和初始事件。每个工作台最多一条 |
+| 同上 | `action=events, connection_id` | 每次取最多 100 条通知。队列超过 128 条时通过 `resync_required` 重新同步。来源断开后可将 `pending_connection_id` 作为 `connection_id` 分页取回未读通知，每条只能取一次。取完或建立新订阅后该字段消失 |
+| 同上 | `action=keepalive, connection_id, hold_s` 或 `action=disconnect, connection_id` | 0 恢复 300 秒空闲回收。断开只结束监听，不会取消任务。陈旧标识返回 409 |
+
+详见[通用连接管理和适配器契约](docs/connection_keepalive.md)。
+
 ### 8.9 Wave 6：浏览器回退发现与用户辅助聚焦
 
-CDP 发现仍优先 `/json/list`。失败或为空时，`CdpPortScanner.scan()` 与 `engine.discover_cdp_targets()` 接受显式 `devtools_active_port`；否则仅从 `LOCALAPPDATA` 派生 Chrome、Edge、Chromium 候选。只读本地文件最多读取 4097 字节，超过 4096 字节即拒绝；文件端口须匹配被探端口，浏览器路径须为 `/devtools/browser/<id>`。回环 `PersistentCdpSession` 调用 `Target.getTargets`；普通目标保留 `id/type/title/url/webSocketDebuggerUrl/host/port`，增加 `discovery="browser_ws"`，页面端点为 `/devtools/page/<targetId>`，可沿用虚拟槽挂载。诊断记录使用 `reason_code=cdp_active_port_invalid|cdp_browser_ws_refused` 与 `host_hint`，不作为可挂载目标；Launcher 单独返回 `diagnostics`。调试确认必须由用户批准，发现流程不点击或绕过提示。
+默认模式下，CDP 发现仍优先 `/json/list`。失败或为空时，`CdpPortScanner.scan()` 与 `engine.discover_cdp_targets()` 接受显式 `devtools_active_port`；否则先检查 `LOCALAPPDATA` 下 Chrome、Edge 和 Chromium 的标准用户数据目录，再按顺序检查宿主环境变量 `JIZAIHOU_CDP_USER_DATA_DIRS` 指定的本机绝对目录（Windows 用分号分隔）。每个目录只读取 `DevToolsActivePort`。单个文件异常时继续查找其他候选。显式指定的文件具有排他优先级。只读本地文件最多读取 4097 字节，超过 4096 字节即拒绝；文件端口须匹配被探端口，浏览器路径须为 `/devtools/browser/<id>`。回环 `PersistentCdpSession` 调用 `Target.getTargets`；普通目标保留 `id/type/title/url/webSocketDebuggerUrl/host/port`，增加 `discovery="browser_ws"`，页面端点为 `/devtools/page/<targetId>`，可沿用虚拟槽挂载。诊断记录使用 `reason_code=cdp_active_port_invalid|cdp_browser_ws_refused` 与 `host_hint`，不作为可挂载目标；Launcher 单独返回 `diagnostics`。调试确认必须由用户批准，发现流程不点击或绕过提示。
 
 Desktop 单步动作接受 `params.await_user_focus_ms`：整数 0..30000，默认 0，拒绝布尔值。正值的同一预算覆盖两个等待阶段：先以不超过 100ms 的间隔轮询目标 HWND 是否前台，每轮检查 corner failsafe/取消，不调用 `check_safe_to_act`；再等待输入静止至少 0.8 秒，期间保持目标前台。前台离开、corner 或取消立即中止。继续前照常执行完整 `HumanYieldGuard` 与 `PreDispatchLiveGuard`，阈值不变。默认 0 保持立即返回。聚焦被拒含 `needs_user_focus=true`、`hwnd`、`reason_code`、`host_hint`；有界等待另含 `waited_ms`、`phase`（`focus`、`idle` 或 `ready`），超时为 `foreground_lock` 或 `human_input_active`。MCP `jizai_act` 描述此参数，Web automation 沿原作用域 `params` 接线透传；不绕过前台锁，不修改 security 或增设守卫例外。
 
 最终守卫检查耗尽预算时，回执使用 `phase="guards"` 并拒绝派发；其他最终守卫拒绝保留既有回执格式。现有 router 已按层级优先尝试受支持的 CDP 操作，再到 Tier 3。Desktop 物理坐标不自动翻译为 CDP CSS 视口坐标；调用方显式使用受支持的 CDP 操作及绑定。
+
+#### 显式连接与可选保活
+
+启用 `--cdp-reuse` 时，扫描只做 HTTP 发现和本地文件校验。需要浏览器授权时返回 `cdp_connect_required`。状态查询不发起扫描。当前独立工作台启用全部内置插件时，默认有 133 个方法与路径组合，含 `POST /api/providers/refresh`。CDP 复用和 JRP 事件流保活各增加两条路由，单独启用时 135 条，同时启用时 137 条。客户端应检查 `manifest.api_routes`。
+
+1. 完整 MCP 调 `jizai_trainer_attach(action="cdp_connect", port=...)`，拿到 `pending` 和 `connection_id`。若目标浏览器提示调试授权，由本人确认，等待上限 60 秒。通过 `jizai_cdp_targets(status_only=true)` 查状态。拒绝、取消或超时后须手动重连。
+2. 状态为 `connected` 后，用 `jizai_cdp_targets(connection_id=...)` 选页，再调 `jizai_trainer_attach(action="mount_cdp", connection_id=..., target_ref=..., slot_id=...)`。同一任务中的 `jizai_state_inspect(target=..., path=...)`、`jizai_cdp_eval(slot_id=..., expression=...)` 和支持的页面动作复用该槽位。原有 `ws_url` 直连方式独立使用。Launcher 求值仍需布防并手输槽位 ID。
+3. 普通空闲 300 秒后释放。可选插件 `connection_keepalive` 通过 `connection.keepalive.plan` 提供策略。用 `jizai_trainer_attach(action="cdp_keepalive", connection_id=..., hold_s=3600)` 设固定期限，传 0 关闭保活并恢复普通计时。空闲 30 秒发一次 Ping，5 秒未收到匹配的 Pong 进入 `suspect` 并暂停操作，等 5 秒复核一次。忙碌时推迟探测。状态查询和心跳不续期。
+4. 用 `jizai_trainer_attach(action="cdp_disconnect", connection_id=...)` 取消等待或立即断开。收到关闭帧、EOF、复核失败或到期时状态变为 `closed`，旧绑定失效，结果未知的操作不重放。安装、回退和模拟测量见[操作指南](docs/launcher_cdp_session_reuse.md)。
 
 ## 9. 前端上下文、主题与 SSE
 

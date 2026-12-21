@@ -81,6 +81,8 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument('--run-id', required=True)
     watch.add_argument('--after-epoch')
     watch.add_argument('--after-seq', type=int)
+    watch.add_argument('--hold-s', type=int, default=None,
+                       help='Hold the JRP subscription for a fixed number of seconds (requires connection_keepalive)')
     watch.add_argument('--json', action='store_true', dest='as_json')
     for name in ('card', 'snapshot'):
         command = run_sub.add_parser(name)
@@ -154,12 +156,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument("--framing", choices=("auto", "ndjson", "content-length"), default="auto")
     p_mcp.add_argument("--attach-daemon", nargs="?", const="", default=None)
     p_mcp.add_argument("--daemon-token", default=None)
+    for command in (p_mcp, p_ui, p_daemon):
+        command.add_argument("--cdp-reuse", action="store_true",
+                             help="Use explicit browser consent and task-scoped CDP connections")
     # A distinct command fails closed on older CLIs that ignore unknown mcp flags.
     desktop = sub.add_parser("mcp-desktop", help="Run local MCP with diagnostics and desktop actions only")
     desktop.add_argument("--framing", choices=("auto", "ndjson", "content-length"), default="auto")
 
-    p_trainer = sub.add_parser("trainer", help="Reality trainer & JRP/1.0 live state utilities")
+    p_trainer = sub.add_parser("trainer", help="Reality trainer & JRP/1.1 live state utilities")
     trainer_sub = p_trainer.add_subparsers(dest="trainer_cmd")
+    trainer_sub.add_parser("demo", help="Read two snapshots from a temporary read-only JRP host")
 
     p_tr_scan = trainer_sub.add_parser("scan", help="Quick-scan a Python repo into a JizaiTrainerTable")
     p_tr_scan.add_argument("repo")
@@ -170,23 +176,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_dig.add_argument("goal")
     p_tr_dig.add_argument("--top-k", type=int, default=5)
 
-    p_tr_hs = trainer_sub.add_parser("handshake", help="Handshake with a JRP/1.0 loopback endpoint")
+    p_tr_hs = trainer_sub.add_parser("handshake", help="Handshake with a JRP/1.1 loopback endpoint")
     p_tr_hs.add_argument("--endpoint", default=None)
     p_tr_hs.add_argument("--target", default=None)
     p_tr_hs.add_argument("--auth-token", default=None)
 
-    p_tr_tbl = trainer_sub.add_parser("table", help="Fetch trainer table from a JRP/1.0 endpoint")
+    p_tr_tbl = trainer_sub.add_parser("table", help="Fetch trainer table from a JRP/1.1 endpoint")
     p_tr_tbl.add_argument("--endpoint", default=None)
     p_tr_tbl.add_argument("--target", default=None)
     p_tr_tbl.add_argument("--auth-token", default=None)
 
-    p_tr_insp = trainer_sub.add_parser("inspect", help="Inspect live state at a JRP/1.0 endpoint")
+    p_tr_insp = trainer_sub.add_parser("inspect", help="Inspect live state at a JRP/1.1 endpoint")
     p_tr_insp.add_argument("--endpoint", default=None)
     p_tr_insp.add_argument("--target", default=None)
     p_tr_insp.add_argument("--path", default=".")
     p_tr_insp.add_argument("--auth-token", default=None)
 
-    p_tr_mut = trainer_sub.add_parser("mutate", help="Mutate live state at a JRP/1.0 endpoint")
+    p_tr_mut = trainer_sub.add_parser("mutate", help="Mutate live state at a JRP/1.1 endpoint")
     p_tr_mut.add_argument("--endpoint", default=None)
     p_tr_mut.add_argument("--target", default=None)
     p_tr_mut.add_argument("--path", default="")
@@ -198,22 +204,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_mut.add_argument("--effect", default="")
     p_tr_mut.add_argument("--auth-token", default=None)
 
-    p_tr_undo = trainer_sub.add_parser("undo", help="Undo last mutation on a JRP/1.0 endpoint")
+    p_tr_undo = trainer_sub.add_parser("undo", help="Undo last mutation on a JRP/1.1 endpoint")
     p_tr_undo.add_argument("--endpoint", default=None)
     p_tr_undo.add_argument("--target", default=None)
     p_tr_undo.add_argument("--auth-token", default=None)
 
-    p_tr_redo = trainer_sub.add_parser("redo", help="Redo undone mutation on a JRP/1.0 endpoint")
+    p_tr_redo = trainer_sub.add_parser("redo", help="Redo undone mutation on a JRP/1.1 endpoint")
     p_tr_redo.add_argument("--endpoint", default=None)
     p_tr_redo.add_argument("--target", default=None)
     p_tr_redo.add_argument("--auth-token", default=None)
 
-    p_tr_commit = trainer_sub.add_parser("commit", help="Commit mutations on a JRP/1.0 endpoint")
+    p_tr_commit = trainer_sub.add_parser("commit", help="Commit mutations on a JRP/1.1 endpoint")
     p_tr_commit.add_argument("--endpoint", default=None)
     p_tr_commit.add_argument("--target", default=None)
     p_tr_commit.add_argument("--auth-token", default=None)
+    for history in (p_tr_undo, p_tr_redo, p_tr_commit):
+        history.add_argument("--expected-rev", type=int, help="Revision from the latest read or write")
 
-    p_tr_slots = trainer_sub.add_parser("slots", help="List active discovered JRP/1.0 slots")
+    p_tr_slots = trainer_sub.add_parser("slots", help="List active discovered JRP/1.1 slots")
     p_tr_slots.add_argument("--app-name", default=None)
     p_tr_slots.add_argument("--probe", action="store_true")
 
@@ -252,7 +260,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ct_imp.add_argument("--min-confidence", type=float, default=0.65)
     p_ct_imp.add_argument("--no-save", action="store_true")
 
-    p_tr_launch = trainer_sub.add_parser("launch", help="Launch an unmodified Python target with JRP/1.0")
+    p_tr_launch = trainer_sub.add_parser("launch", help="Launch an unmodified Python target with JRP/1.1")
     p_tr_launch.add_argument("--script", default=None)
     p_tr_launch.add_argument("--module", default=None)
     p_tr_launch.add_argument("--app-name", default=None)
@@ -262,7 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_launch.add_argument("--access-mode", choices=("mutable", "inspect_only"), default="mutable")
     p_tr_launch.add_argument("--wait-timeout", type=float, default=5.0)
 
-    p_tr_emit = trainer_sub.add_parser("emit-adapter", help="Emit a single-file JRP/1.0 bridge adapter")
+    p_tr_emit = trainer_sub.add_parser("emit-adapter", help="Emit a single-file JRP/1.1 bridge adapter")
     p_tr_emit.add_argument(
         "kind",
         choices=("node_preload", "blender_addon", "godot_autoload", "python_embed"),
@@ -271,7 +279,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_emit.add_argument("--app-name", default="app")
     p_tr_emit.add_argument("--port", type=int, default=0)
 
-    p_tr_att = trainer_sub.add_parser("attach", help="Hot-attach JRP/1.0 to a live Python PID or attach a native OS PID")
+    p_tr_att = trainer_sub.add_parser("attach", help="Hot-attach JRP/1.1 to a live Python PID or attach a native OS PID")
     p_tr_att.add_argument("--pid", type=int, required=True)
     p_tr_att.add_argument("--native", action="store_true", help="Attach via NativeProcessSlot (Win32 physical memory)")
     p_tr_att.add_argument("--slot-id", default=None)
@@ -281,7 +289,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_att.add_argument("--access-mode", choices=("mutable", "inspect_only"), default=None)
     p_tr_att.add_argument("--wait-timeout", type=float, default=5.0)
 
-    p_tr_det = trainer_sub.add_parser("detach", help="Detach JRP/1.0 from a live Python PID or detach a native slot")
+    p_tr_det = trainer_sub.add_parser("detach", help="Detach JRP/1.1 from a live Python PID or detach a native slot")
     p_tr_det.add_argument("--pid", type=int, default=None)
     p_tr_det.add_argument("--native", action="store_true", help="Detach a mounted NativeProcessSlot")
     p_tr_det.add_argument("--slot-id", default=None)
@@ -327,7 +335,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_unwat.add_argument("--rule-id", required=True)
     p_tr_unwat.add_argument("--auth-token", default=None)
 
-    p_tr_rules = trainer_sub.add_parser("rules", help="List active freeze/watch rules on a JRP/1.0 endpoint")
+    p_tr_rules = trainer_sub.add_parser("rules", help="List active freeze/watch rules on a JRP/1.1 endpoint")
     p_tr_rules.add_argument("--endpoint", default=None)
     p_tr_rules.add_argument("--target", default=None)
     p_tr_rules.add_argument("--auth-token", default=None)
@@ -392,7 +400,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr_wd.add_argument("--delay", type=float, default=0.0)
     p_tr_wd.add_argument("--auth-token", default=None)
 
-    p_tr_ts = trainer_sub.add_parser("trace-start", help="Start live what-writes call/state tracing on a JRP/1.0 slot")
+    p_tr_ts = trainer_sub.add_parser("trace-start", help="Start live what-writes call/state tracing on a JRP/1.1 slot")
     p_tr_ts.add_argument("--endpoint", default=None)
     p_tr_ts.add_argument("--target", default=None)
     p_tr_ts.add_argument("--watch-paths", default="", help="Comma-separated state paths to watch")
@@ -480,6 +488,7 @@ def build_parser() -> argparse.ArgumentParser:
                                         choices=("STREAMING", "DEEP_COMPUTING", "BLOCKED_YIELD",
                                                  "SETTLED_DONE", "STALLED_DRIFT"))
             command_parser.add_argument("--long-lived", action="store_true")
+            command_parser.add_argument("--exit-code", type=int, help="该次运行的实测退出码，未知时省略")
         elif command in {"collect-c", "collect-a"}:
             command_parser.add_argument("--fast", action="store_true")
             if command == "collect-a":
@@ -528,7 +537,7 @@ def _run_signal(args: argparse.Namespace) -> int:
             else:
                 bundle = collector.recorder.ingest_log_file(
                     args.log_path, expected_phase=args.expected_phase,
-                    long_lived=args.long_lived, **metadata,
+                    long_lived=args.long_lived, exit_code=args.exit_code, **metadata,
                 )
             collector._save(bundle, corpus, args.tier)
             payload = asdict(bundle)
@@ -562,6 +571,27 @@ def _run_signal(args: argparse.Namespace) -> int:
     return code
 
 
+def _trainer_demo() -> int:
+    """Run the same Tier 0 watch as the workbench using only local sample data."""
+    from tempfile import TemporaryDirectory
+    from jizaihou.protocol.jrp import Tier0RealityProtocolDriver, mount_reality_slot
+
+    farm = {"time": 740, "stock": {"bait": 10}}
+    fields = ["time", "stock.bait"]
+    with TemporaryDirectory(prefix="jizai-demo-") as home:
+        with (JizaiEngine(home=home, drivers=[Tier0RealityProtocolDriver()], load_plugins=False) as engine,
+              mount_reality_slot(farm, app_name="farm", access_mode="inspect_only",
+                                 auto_announce=False, home=home) as host):
+            hello = engine.jrp_client.handshake(host.endpoint)
+            engine.watch_diff("farm", fields, endpoint=host.endpoint)
+            farm["stock"]["bait"] += 3
+            diff = engine.watch_diff("farm", fields, endpoint=host.endpoint)
+    diff["protocol"] = f"{hello['protocol']}/{hello['version']}"
+    diff["access_mode"] = hello["access_mode"]
+    print(json.dumps(diff, indent=2))
+    return 0 if diff["ok"] and diff["changed_count"] == 1 and diff["changes"][1]["delta"] == 3 else 1
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -574,6 +604,11 @@ def main(
         parser.print_help()
         return 0
 
+    if args.command == "trainer" and args.trainer_cmd == "demo":
+        if remainder:
+            parser.error("unrecognized arguments: " + " ".join(remainder))
+        return _trainer_demo()
+
     if args.command == "signal":
         if remainder:
             parser.error("unrecognized arguments: " + " ".join(remainder))
@@ -583,7 +618,7 @@ def main(
         if remainder:
             parser.error('unrecognized arguments: ' + ' '.join(remainder))
         from jizaihou.launcher.cli_runner import run_cli
-        return run_cli(args)
+        return run_cli(args, engine=engine)
 
     owns_engine = engine is None
     if getattr(args, "attach_daemon", None) is not None:
@@ -592,9 +627,14 @@ def main(
         from jizaihou.bridges.engine_daemon import DaemonEngineClient
         engine_ctx = DaemonEngineClient(args.attach_daemon or None, home=args.home, token=args.daemon_token)
     else:
-        engine_ctx = nullcontext(engine) if engine is not None else JizaiEngine(home=args.home)
+        engine_ctx = nullcontext(engine) if engine is not None else JizaiEngine(
+            home=args.home, cdp_reuse=getattr(args, "cdp_reuse", False))
     with engine_ctx as active_engine:
         engine = active_engine
+        if getattr(args, "cdp_reuse", False):
+            enabled = engine.cdp_reuse if getattr(args, "attach_daemon", None) is not None else engine.cdp_connections
+            if not enabled:
+                parser.error("--cdp-reuse requires an owner engine started with --cdp-reuse")
         if args.command == "daemon":
             if remainder:
                 parser.error("unrecognized arguments: " + " ".join(remainder))
@@ -632,7 +672,9 @@ def main(
                 try:
                     if args.with_mcp:
                         from jizaihou.bridges.mcp_stdio import JizaiMcpServer
-                        JizaiMcpServer(engine, read_only=args.mcp_read_only, framing=args.mcp_framing).serve_stdio()
+                        owner = None if args.mcp_read_only else getattr(workbench, "cdp_owner", None)
+                        JizaiMcpServer(engine, read_only=args.mcp_read_only, framing=args.mcp_framing,
+                                       cdp_owner=owner).serve_stdio()
                     else:
                         workbench.wait()
                 except KeyboardInterrupt:
@@ -846,6 +888,8 @@ def main(
                     params["endpoint"] = args.endpoint
                 if args.auth_token is not None:
                     params["auth_token"] = args.auth_token
+                if args.expected_rev is not None:
+                    params["expected_rev"] = args.expected_rev
                 intent = ActionIntent(
                     intent_id=f"cli-tr-{uuid.uuid4().hex[:8]}",
                     domain="reality",

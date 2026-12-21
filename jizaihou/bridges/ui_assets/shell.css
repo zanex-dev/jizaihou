@@ -240,7 +240,7 @@ html[data-preset^="between-"] {
 .jz-trainer-stage td:nth-child(2) { font-weight: bold; color: var(--accent); font-size: 14px; }
 .jz-trainer-stage button[aria-pressed=true] { background: var(--primary, var(--accent)); color: var(--on-accent); }
 .jz-trainer-stage .jz-rescan { gap: 0; }
-.jz-rescan button { flex: 1 0 auto; border-radius: 0; }
+.jz-rescan button { flex: 1 0 auto; border-radius: 0; white-space: nowrap; }
 .jz-rescan button:first-child { border-radius: 18px 0 0 18px; }
 .jz-rescan button:last-child { border-radius: 0 18px 18px 0; }
 @media (min-width: 1100px) {

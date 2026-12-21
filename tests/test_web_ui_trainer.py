@@ -84,6 +84,40 @@ class TrainerUiTests(unittest.TestCase):
             self.assertNotIn(body["endpoint"], json.dumps(slot))
             self.assertNotIn(body["auth_token"], json.dumps(slot))
 
+    def test_root_snapshot_reads_and_watches_use_one_publication(self):
+        from jizaihou.protocol import JrpProtocolError
+
+        self.engine.router.set_drivers([Tier0RealityProtocolDriver(client=self.engine.jrp_client)])
+        publications = []
+        def rpc(endpoint, method, params=None, *, auth_token=None):
+            if method == "jrp.handshake":
+                return dict(protocol="JRP", version="1.1", inspect_only=True, methods=["jrp.handshake", "jrp.inspect"],
+                            capabilities={"root_kind": "snapshot", "path_mode": "root"})
+            if method == "jrp.inspect_batch":
+                raise JrpProtocolError(-32601, "Unsupported")
+            if method != "jrp.inspect" or params.get("path") != ".":
+                raise JrpProtocolError(-32602, "Use path .")
+            publications.append(method)
+            n = len(publications)
+            return dict(path=".", rev=n, value={"time": n, "stock": {} if n == 3 else {"bait": n}})
+
+        with patch.object(self.engine.jrp_client, "call", side_effect=rpc):
+            body = dict(mode="jrp", endpoint="127.0.0.1:32100", target_id="farm")
+            code, peer = self.request("attach", "POST", body)
+            self.assertEqual(code, 201, peer)
+            self.assertEqual(peer["capabilities"], ["inspect"])
+            paths = ["time", "stock.bait", "absent"]
+            code, data = self.request("inspect", "POST", dict(target="farm", paths=paths))
+            self.assertEqual(code, 200, data)
+            self.assertEqual(len(publications), 1)
+            self.assertEqual(data["results"]["stock.bait"]["value"], 1)
+            self.assertEqual(list(data["errors"]), ["absent"])
+            wid = self.watch("farm", paths=paths, poll_interval_ms=5000)
+            ticks = [self.request("watches/poll", "POST", {"watch_id": wid})[1] for _ in range(3)]
+            self.assertEqual(ticks[1]["changes"][1]["status"], "error")
+            self.assertEqual(ticks[2]["changes"][1]["delta"], 2)
+            self.assertEqual(len(publications), 4)
+
     def test_jrp_missing_methods_are_unknown(self):
         with patch.object(self.engine.jrp_client, "handshake", return_value={"inspect_only": True, "version": "1.1/secret"}):
             code, slot = self.request("attach", "POST", dict(mode="jrp", endpoint="127.0.0.1:32100", target_id="peer"))

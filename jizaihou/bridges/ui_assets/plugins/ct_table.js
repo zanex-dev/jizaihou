@@ -31,7 +31,7 @@ export function activate(ctx) {
           const row = node('tr'), frozen = node('input'), freezeCell = node('td'); frozen.type = 'checkbox';
           const rule = rules.find(rule => rule.path === item.path); frozen.checked = Boolean(rule); frozen.disabled = !admin;
           frozen.setAttribute('aria-label', '冻结 ' + (item.alias || item.path)); freezeCell.append(frozen); row.append(freezeCell);
-          row.append(node('td', item.alias || item.entry_id), node('td', item.path), node('td', item.value_type));
+          row.append(node('td', item.alias || item.entry_id), node('td', item.path), node('td', item.value_type || '自动'));
           const current = values.find(value => value.entry_id === item.entry_id); row.append(node('td', current ? current.resolved ? JSON.stringify(current.value) : '未解析' : '尚未绑定'));
           const actions = node('td'); row.append(actions); table.append(row);
           if (admin) {
@@ -40,7 +40,7 @@ export function activate(ctx) {
             more.append(node('summary', '⋯ 详细')); actions.append(tools);
             const input = field(tools, 'JSON 值', current?.resolved ? JSON.stringify(current.value) : '0');
             const valueType = node('select'); valueType.setAttribute('aria-label', 'value_type');
-            for (const id of ['', 'i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'f32', 'f64']) valueType.append(new Option(id || '自动类型', id));
+            for (const id of ['', 'i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'f32', 'f64', 'ruby_fixnum', 'v8_smi']) valueType.append(new Option(id || '自动类型', id));
             valueType.value = [...valueType.children].some(n => n.value === item.value_type) ? item.value_type : ''; more.append(valueType);
             const interval = field(more, 'interval_ms', '500'), ruleId = field(more, 'rule_id'); interval.type = 'number';
             const dryRun = field(more, 'dry_run 预演'); dryRun.type = 'checkbox';

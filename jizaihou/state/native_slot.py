@@ -17,6 +17,11 @@ from jizaihou.state.live_slot import RevisionConflictError
 
 _FORMATS = {"i8": "b", "u8": "B", "i16": "h", "u16": "H", "i32": "i", "u32": "I",
             "i64": "q", "u64": "Q", "f32": "f", "f64": "d"}
+_ENCODED_INT_TYPES = {
+    "ruby_fixnum": (struct.Struct("<i"), 1, -(1 << 30), (1 << 30) - 1),
+    "v8_smi": (struct.Struct("<i"), 0, -(1 << 30), (1 << 30) - 1),
+}
+_NUMERIC_TYPES = frozenset(_FORMATS) | frozenset(_ENCODED_INT_TYPES)
 _TEXT_ENCODINGS = {"utf8": "utf-8", "utf16le": "utf-16le"}
 
 
@@ -25,7 +30,9 @@ def _codec(kind):
         raise ValueError("Unsupported value_type")
     if kind in _FORMATS:
         return struct.Struct("<" + _FORMATS[kind])
-    if isinstance(kind, str) and re.fullmatch(r"bytes:[1-9][0-9]*", kind):
+    if kind in _ENCODED_INT_TYPES:
+        return _ENCODED_INT_TYPES[kind][0]
+    if re.fullmatch(r"bytes:[1-9][0-9]*", kind):
         size = int(kind[6:])
         return struct.Struct(f"<{size}s")
     raise ValueError("Unsupported value_type")
@@ -39,6 +46,13 @@ def _encode(kind, value):
         if not isinstance(value, (bytes, bytearray)) or len(value) != codec.size:
             raise ValueError("Byte value must have exactly the declared length")
         return bytes(value)
+    if kind in _ENCODED_INT_TYPES:
+        if type(value) is not int:
+            raise TypeError("Value has the wrong numeric type")
+        raw_codec, tag, low, high = _ENCODED_INT_TYPES[kind]
+        if not low <= value <= high:
+            raise ValueError(f"Value does not fit {kind}")
+        return raw_codec.pack((value << 1) | tag)
     if type(value) not in ((int, float) if kind.startswith("f") else (int,)):
         raise TypeError("Value has the wrong numeric type")
     try:
@@ -48,7 +62,15 @@ def _encode(kind, value):
 
 
 def _decode(kind, data):
-    return list(data) if kind.startswith("bytes:") else _codec(kind).unpack(data)[0]
+    if kind.startswith("bytes:"):
+        return list(data)
+    if kind in _ENCODED_INT_TYPES:
+        raw_codec, tag, _, _ = _ENCODED_INT_TYPES[kind]
+        raw = raw_codec.unpack(data)[0]
+        if (raw & 1) != tag:
+            raise ValueError(f"Invalid {kind} tag in raw value {raw:#x}")
+        return raw >> 1
+    return _codec(kind).unpack(data)[0]
 
 
 def _filter(mode, current, previous, value, low, high, tolerance):
@@ -193,7 +215,7 @@ class NativeProcessSlot:
             raise ValueError("path must be a non-empty string")
         path = path.strip()
         effective = self._entries[path]["path"] if aliases and path in self._entries else path
-        match = re.fullmatch(r"(.+?)(?::([iu](?:8|16|32|64)|f32|f64|bytes:[0-9]+))?", effective)
+        match = re.fullmatch(r"(.+?)(?::([iu](?:8|16|32|64)|f32|f64|ruby_fixnum|v8_smi|bytes:[0-9]+))?", effective)
         if match is None:
             raise ValueError("Invalid native memory path")
         body, kind = match[1], match[2] or "i32"
@@ -317,6 +339,8 @@ class NativeProcessSlot:
         try:
             self._writable()  # Callbacks can close the slot or revoke write permission.
             before = self._read(address, len(data))
+            before_value = _decode(kind, before)
+            after_value = _decode(kind, data)
             history = self._undo[-1] if action == "undo" else self._redo[-1] if action == "redo" else None
             origin = history[3] if history else source or action
             if not dry_run and not (source == "freeze" and before == data):
@@ -357,8 +381,8 @@ class NativeProcessSlot:
                         wal.finish(history[4], "rolled_back")
             ok = True
             return dict(slot_id=self.slot_id, rev=self._rev, ok=True, path=effective,
-                        dry_run=dry_run, command=None, result=_decode(kind, data), source=origin,
-                        diff={"before": _decode(kind, before), "after": _decode(kind, data)})
+                        dry_run=dry_run, command=None, result=after_value, source=origin,
+                        diff={"before": before_value, "after": after_value})
         finally:
             if audit is not None:
                 audit(action, {**copy.deepcopy(payload), "stage": "after", "rev": self._rev, "ok": ok})
@@ -603,7 +627,7 @@ class NativeProcessSlot:
                     raise ValueError("Text must encode safely") from exc
             elif ignore_case:
                 raise ValueError("ignore_case requires text")
-            if is_unknown and value_type not in _FORMATS:
+            if is_unknown and value_type not in _NUMERIC_TYPES:
                 raise ValueError("unknown requires a numeric value_type")
             if mode == "aob":
                 if not isinstance(pattern, str) or not pattern.split():
@@ -765,9 +789,32 @@ class NativeProcessSlot:
                                             next_address = addr_cur
                                             break
                                     addr_cur += step
+                        elif step == codec.size and value_type in _ENCODED_INT_TYPES:
+                            tag = _ENCODED_INT_TYPES[value_type][1]
+                            start_idx = (-base) % step
+                            end_idx = start_idx + ((len(data) - start_idx) // step) * step
+                            if end_idx > start_idx:
+                                addr_cur = base + start_idx
+                                for (raw_val,) in codec.iter_unpack(memoryview(data)[start_idx:end_idx]):
+                                    if (raw_val & 1) == tag:
+                                        current = raw_val >> 1
+                                        keep = is_unknown or _filter(mode, current, None, value, min_value, max_value, 0)
+                                        if keep:
+                                            total += 1
+                                            if len(candidates) < max_results:
+                                                candidates.append(dict(path=f"{addr_cur:#x}:{path_type}", address=addr_cur,
+                                                                       value_type=value_type, value=current, previous=None))
+                                            elif is_unknown:
+                                                incomplete, stop = True, True
+                                                next_address = addr_cur
+                                                break
+                                    addr_cur += step
                         else:
                             for index in range((-base) % step, len(data) - codec.size + 1, step):
-                                current = _decode(value_type, data[index:index + codec.size])
+                                try:
+                                    current = _decode(value_type, data[index:index + codec.size])
+                                except ValueError:
+                                    continue
                                 keep = is_unknown or _filter(mode, current, None, value, min_value, max_value, 0)
                                 if keep:
                                     total += 1
@@ -816,7 +863,7 @@ class NativeProcessSlot:
                 raise ValueError("Start a scan first and use a supported scan mode")
             if type(tolerance) not in (int, float) or not math.isfinite(tolerance) or tolerance < 0:
                 raise ValueError("tolerance must be finite and nonnegative")
-            numeric = self._scan_type in _FORMATS
+            numeric = self._scan_type in _NUMERIC_TYPES
             text = self._scan_type in _TEXT_ENCODINGS
             if not numeric and mode in ("increased", "decreased", "range"):
                 raise ValueError("This value_type has no numeric ordering")
@@ -830,7 +877,7 @@ class NativeProcessSlot:
                 try:
                     raw = self._read(candidate["address"], self._scan_size)
                     current = raw.decode(_TEXT_ENCODINGS[self._scan_type]) if text else _decode(self._scan_type, raw)
-                except (MemoryAccessError, UnicodeDecodeError):
+                except (MemoryAccessError, UnicodeDecodeError, ValueError):
                     continue  # A previously readable allocation may have disappeared.
                 previous = candidate["value"]
                 if _filter(mode, current, previous, value, min_value, max_value, tolerance):

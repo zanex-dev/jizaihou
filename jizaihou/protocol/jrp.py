@@ -1,4 +1,4 @@
-"""Jizai Reality Protocol (JRP/1.0): NDJSON over Loopback TCP JSON-RPC 2.0 server, client, and Tier 0 driver."""
+"""Jizai Reality Protocol (JRP/1.1): NDJSON over Loopback TCP JSON-RPC 2.0 server, client, and Tier 0 driver."""
 
 from __future__ import annotations
 
@@ -6,13 +6,14 @@ from collections.abc import Callable, Mapping, MutableMapping, Sequence
 import hmac
 import json
 from pathlib import Path
+import re
 import socket
 import socketserver
 import threading
 import time
 from typing import Any, Self
 
-from jizaihou.core.contracts import ActionIntent, ActionReceipt, ChannelTier
+from jizaihou.core.contracts import ActionIntent, ActionReceipt, ChannelTier, execution_outcome_meta
 from jizaihou.protocol.discovery import SlotDiscoveryRegistry
 from jizaihou.state.live_slot import (
     LiveStateSlot,
@@ -199,7 +200,7 @@ def _extract_watch_call(params: Mapping[str, Any]) -> tuple[str, str, Any, dict[
 
 
 class JrpProtocolError(RuntimeError):
-    """Raised when a JRP/1.0 JSON-RPC call fails or returns an error payload."""
+    """Raised when a JRP/1.1 JSON-RPC call fails or returns an error payload."""
 
     def __init__(self, code: int, message: str, data: Any = None) -> None:
         self.code = code
@@ -405,16 +406,16 @@ def _make_result_response(req_id: Any, result: Any) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
 
-def _run_history_operation(slot: Any, method: str, expected_rev: int | None) -> dict[str, Any]:
+def _run_revision_checked(slot: Any, method: str, expected_rev: int | None, *args: Any) -> dict[str, Any]:
     call = getattr(slot, method)
     if expected_rev is None:
-        return call()
+        return call(*args)
 
     def checked():
         actual_rev = slot.rev
         if type(expected_rev) is not int or expected_rev != actual_rev:
             raise RevisionConflictError(expected_rev, actual_rev, slot.slot_id)
-        return call()
+        return call(*args)
 
     if isinstance(slot, LiveStateSlot):
         return slot._run_in_dispatch(checked)
@@ -423,7 +424,7 @@ def _run_history_operation(slot: Any, method: str, expected_rev: int | None) -> 
 
 
 class JrpSlotServer:
-    """Loopback-only NDJSON JSON-RPC 2.0 server exposing a LiveStateSlot via JRP/1.0."""
+    """Loopback-only NDJSON JSON-RPC 2.0 server exposing a LiveStateSlot via JRP/1.1."""
 
     def __init__(
         self,
@@ -665,6 +666,10 @@ class JrpSlotServer:
                     f"Slot {self._slot.slot_id!r} is in inspect_only mode; heap mounting is forbidden"
                 )
 
+        if method in {"jrp.mutate", "jrp.undo", "jrp.redo", "jrp.commit", "jrp.register_entry"}:
+            if "expected_rev" in params and type(params["expected_rev"]) is not int:
+                raise RevisionConflictError(params["expected_rev"], self._slot.rev, self._slot.slot_id)
+
         with self._lock:
             if method == "jrp.handshake":
                 # Run decisions belong to the bridge, independently of slot access_mode.
@@ -685,6 +690,9 @@ class JrpSlotServer:
                     "inspect_only": self._access_mode == "inspect_only",
                     "capabilities": {
                         "inspect_batch": True, "dry_run": True, "strict_expected_rev": True,
+                        "expected_rev_required": False,
+                        "commit_mode": getattr(self._slot, "commit_mode", "none"),
+                        "root_kind": "snapshot", "path_mode": "indexed", "rev_scope": "slot",
                     },
                 }
             if method == "jrp.table":
@@ -763,16 +771,16 @@ class JrpSlotServer:
                     mutate_kwargs["effect"] = params["effect"]
                 return self._slot.mutate(**mutate_kwargs)
             if method in {"jrp.undo", "jrp.redo", "jrp.commit"}:
-                return _run_history_operation(self._slot, method[4:], params.get("expected_rev"))
+                return _run_revision_checked(self._slot, method[4:], params.get("expected_rev"))
             if method == "jrp.register_entry":
                 entry = params.get("entry")
                 if entry is None:
                     entry = {
                         k: v
                         for k, v in params.items()
-                        if k not in ("auth_token", "token")
+                        if k not in ("auth_token", "token", "expected_rev")
                     }
-                return self._slot.register_table_entry(entry)
+                return _run_revision_checked(self._slot, "register_table_entry", params.get("expected_rev"), entry)
             if method == "jrp.freeze":
                 path = params.get("path") if "path" in params else params.get("address", "")
                 freeze_kwargs: dict[str, Any] = {
@@ -807,14 +815,17 @@ def mount_reality_slot(
     slot_id: str | None = None,
     host: str = "127.0.0.1",
     commit_hook: Callable[[Any], Any] | None = None,
+    history_hooks: Mapping[str, Callable[[Any, str], bool]] | None = None,
     max_history: int = 50,
     start: bool = True,
     home: str | Path | None = None,
     auto_announce: bool = True,
     access_mode: str = "mutable",
 ) -> JrpSlotServer:
-    """Convenience 1-call helper for host apps to mount a LiveStateSlot over JRP/1.0."""
+    """Convenience 1-call helper for host apps to mount a LiveStateSlot over JRP/1.1."""
     if isinstance(root, LiveStateSlot):
+        if history_hooks is not None:
+            raise ValueError("Configure history_hooks on the existing LiveStateSlot")
         slot = root
     else:
         slot = LiveStateSlot(
@@ -824,6 +835,7 @@ def mount_reality_slot(
             table=table,
             max_history=max_history,
             commit_hook=commit_hook,
+            history_hooks=history_hooks,
         )
     server = JrpSlotServer(
         slot,
@@ -884,7 +896,7 @@ def _raise_jrp_error(err, auth_token):
 
 
 class JrpLoopbackClient:
-    """Loopback-only NDJSON JSON-RPC 2.0 client for JRP/1.0 slots (SSRF-hardened)."""
+    """Loopback-only NDJSON JSON-RPC 2.0 client for JRP/1.1 slots (SSRF-hardened)."""
 
     def __init__(self, *, timeout: float = 5.0) -> None:
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
@@ -892,6 +904,7 @@ class JrpLoopbackClient:
         self._timeout = float(timeout)
         self._req_counter = 0
         self._counter_lock = threading.Lock()
+        self._read_modes: dict[str, tuple[float, bool]] = {}
 
     @property
     def timeout(self) -> float:
@@ -910,7 +923,7 @@ class JrpLoopbackClient:
         *,
         auth_token: str | None = None,
     ) -> dict[str, Any]:
-        """Send a single JRP/1.0 JSON-RPC 2.0 request to a loopback endpoint."""
+        """Send a single JRP/1.1 JSON-RPC 2.0 request to a loopback endpoint."""
         host, port = parse_loopback_endpoint(endpoint)
         req_id = self._next_id()
         payload: dict[str, Any] = {
@@ -934,16 +947,19 @@ class JrpLoopbackClient:
             raise JrpProtocolError(-32603, "Empty response from JRP server")
         if len(raw_response) > _MAX_LINE_BYTES:
             raise JrpProtocolError(-32603, "Response exceeds maximum line size")
+        if not raw_response.endswith(b"\n"):
+            raise JrpProtocolError(-32603, "Incomplete JRP response frame")
 
         try:
             response = json.loads(raw_response.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise JrpProtocolError(-32700, 'Malformed JSON response') from None
 
-        if not isinstance(response, Mapping):
-            raise JrpProtocolError(-32603, "Invalid JSON-RPC response object")
-
-        if "error" in response and response["error"] is not None:
+        if (not isinstance(response, Mapping) or response.get("jsonrpc") != "2.0"
+                or type(response.get("id")) is not int or response["id"] != req_id
+                or ("result" in response) == ("error" in response)):
+            raise JrpProtocolError(-32603, "Invalid or mismatched JSON-RPC response")
+        if "error" in response:
             _raise_jrp_error(response['error'], auth_token)
 
         result = response.get("result")
@@ -956,7 +972,35 @@ class JrpLoopbackClient:
         return result
 
     def handshake(self, endpoint: str, *, auth_token: str | None = None) -> dict[str, Any]:
-        return self.call(endpoint, "jrp.handshake", {}, auth_token=auth_token)
+        hello = self.call(endpoint, "jrp.handshake", {}, auth_token=auth_token)
+        # Keep a bounded hint about addressing only. Every read still goes to the
+        # host with the caller's credentials and fetches a fresh publication.
+        with self._counter_lock:
+            if len(self._read_modes) >= 64 and endpoint not in self._read_modes:
+                self._read_modes.pop(next(iter(self._read_modes)))
+            self._read_modes[endpoint] = (time.monotonic() + 5, _root_snapshot_only(hello))
+        return hello
+
+    def read_state(self, endpoint: str, method: str, params: Mapping[str, Any], *,
+                   auth_token: str | None = None) -> dict[str, Any]:
+        """Tier 0 field reads. The low-level inspect methods remain exact wire calls."""
+        if method not in ("jrp.inspect", "jrp.inspect_batch"):
+            raise ValueError("Expected an inspect method")
+        single = method == "jrp.inspect"
+        path = params.get("path", params.get("address", "."))
+        if single and path == ".":
+            return self.call(endpoint, method, params, auth_token=auth_token)
+        with self._counter_lock:
+            expires, via_root = self._read_modes.get(endpoint, (0, False))
+        if expires <= time.monotonic():
+            via_root = _root_snapshot_only(self.handshake(endpoint, auth_token=auth_token))
+        if not via_root:
+            return self.call(endpoint, method, params, auth_token=auth_token)
+        paths = [path] if single else params.get("paths")
+        if not isinstance(paths, (list, tuple)) or not all(isinstance(p, str) for p in paths):
+            raise ValueError("Expected a list of paths")
+        snapshot = self.inspect(endpoint, ".", auth_token=auth_token)
+        return _project_snapshot(snapshot, paths, single=single)
 
     def run_snapshot(self, endpoint, run_id, *, auth_token=None) -> dict[str, Any]:
         return self.call(endpoint, 'jrp.snapshot', dict(run_id=run_id), auth_token=auth_token)
@@ -1186,14 +1230,13 @@ class JrpLoopbackClient:
         endpoint: str,
         entry: Mapping[str, Any],
         *,
+        expected_rev: int | None = None,
         auth_token: str | None = None,
     ) -> dict[str, Any]:
-        return self.call(
-            endpoint,
-            "jrp.register_entry",
-            {"entry": dict(entry)},
-            auth_token=auth_token,
-        )
+        params: dict[str, Any] = {"entry": dict(entry)}
+        if expected_rev is not None:
+            params["expected_rev"] = expected_rev
+        return self.call(endpoint, "jrp.register_entry", params, auth_token=auth_token)
 
     def freeze(
         self,
@@ -1296,8 +1339,75 @@ class JrpLoopbackClient:
         return self.call(endpoint, "jrp.rules", {}, auth_token=auth_token)
 
 
+def _root_snapshot_only(hello: Mapping[str, Any]) -> bool:
+    caps, methods = hello.get("capabilities"), hello.get("methods")
+    return (isinstance(caps, Mapping) and caps.get("root_kind") == "snapshot"
+            and caps.get("path_mode") == "root" and isinstance(methods, list) and "jrp.inspect" in methods)
+
+
+def _snapshot_value(root: Any, path: str) -> Any:
+    """Walk only public JSON keys and nonnegative array indices, never Python attributes."""
+    if path == ".":
+        return root
+    value, pos = root, 0
+    for part in re.finditer(r"(?:^|\.)([^.\[\]]+)|\[([0-9]+)\]", path):
+        key, index = part.groups()
+        if part.start() != pos:
+            break
+        if key is not None:
+            if key.startswith(("_", "@")) or not isinstance(value, dict) or key not in value:
+                break
+            value = value[key]
+        else:
+            if not isinstance(value, list) or len(index) > 18 or int(index) >= len(value):
+                break
+            value = value[int(index)]
+        pos = part.end()
+    if not pos or pos != len(path):
+        raise ObjectAddressError(f"Path not available in snapshot: {path}")
+    return value
+
+
+def _project_snapshot(snapshot: Mapping[str, Any], paths: Sequence[str], *, single: bool) -> dict[str, Any]:
+    rev = snapshot.get("rev")
+    if (snapshot.get("path") != "." or "value" not in snapshot or type(rev) is not int or rev < 0
+            or type(snapshot.get("truncated", False)) is not bool):
+        raise JrpProtocolError(-32603, "Invalid root snapshot")
+    result = {"rev": rev, "read_source": "snapshot"}
+    if snapshot.get("truncated"):
+        result["truncated"] = True
+    if single:
+        try:
+            return dict(result, path=paths[0], value=_snapshot_value(snapshot["value"], paths[0]))
+        except ObjectAddressError as exc:
+            raise JrpProtocolError(-32003, str(exc)) from exc
+    values, errors = {}, {}
+    for path in paths:
+        try:
+            values[path] = _snapshot_value(snapshot["value"], path)
+        except ObjectAddressError as exc:
+            errors[path] = str(exc)
+    return dict(result, values=values, errors=errors)
+
+
+def _write_failure(exc: Exception) -> dict[str, Any]:
+    """Only a known refusal proves that a host write never started."""
+    code = exc.code if isinstance(exc, JrpProtocolError) else None
+    if isinstance(exc, RevisionConflictError) or code == -32002:
+        state, reason = "not_started", "rev_conflict"
+    elif isinstance(exc, ReadOnlyAddressError) or code == -32004:
+        state, reason = "not_started", "readonly_reject"
+    elif code == -32001:
+        state, reason = "not_started", "auth_failed"
+    elif isinstance(exc, ObjectAddressError) or code in (-32003, -32601, -32602):
+        state, reason = "failed", "jrp_write_rejected"
+    else:
+        state, reason = "outcome_unknown", "jrp_write_unconfirmed"
+    return execution_outcome_meta(state, retryable=False, fallback_allowed=False, reason_code=reason)
+
+
 class Tier0RealityProtocolDriver:
-    """Tier 0 ChannelDriver routing state_* intents to in-memory LiveStateSlots or JRP/1.0 endpoints."""
+    """Tier 0 ChannelDriver routing state_* intents to in-memory LiveStateSlots or JRP/1.1 endpoints."""
 
     def __init__(
         self,
@@ -1343,6 +1453,9 @@ class Tier0RealityProtocolDriver:
 
         params = dict(intent.params)
         slot = self._slots.get(intent.target) if intent.target else None
+        write = _OPERATION_TO_METHOD[intent.operation] in JRP_WRITE_METHODS and not (
+            intent.operation == "state_mutate" and params.get("dry_run") is True
+        )
 
         try:
             if slot is not None:
@@ -1362,11 +1475,15 @@ class Tier0RealityProtocolDriver:
                         elapsed_ms=(time.perf_counter() - started) * 1000.0,
                     )
                 result = self._execute_remote(str(endpoint), intent.operation, params)
-        except (JrpProtocolError, RevisionConflictError, ObjectAddressError, ValueError, TypeError, OSError) as exc:
+        except Exception as exc:
+            # A local application hook can fail after performing its side effect.
+            if not write and not isinstance(exc, (JrpProtocolError, RevisionConflictError, ValueError, TypeError, OSError)):
+                raise
             return ActionReceipt(
                 intent_id=intent.intent_id,
                 ok=False,
                 channel_used=self.tier,
+                post_diff=_write_failure(exc) if write else None,
                 error=str(exc),
                 elapsed_ms=(time.perf_counter() - started) * 1000.0,
             )
@@ -1375,6 +1492,12 @@ class Tier0RealityProtocolDriver:
         ok = bool(result.get("ok", True))
         error = None if ok else str(result.get("error") or "State operation failed")
         post_diff = _extract_post_diff(result)
+        if write:
+            post_diff = post_diff or {}
+            post_diff.update(execution_outcome_meta(
+                "completed" if ok else "failed", retryable=False, fallback_allowed=False,
+                reason_code="jrp_write_completed" if ok else "jrp_write_rejected",
+            ))
 
         return ActionReceipt(
             intent_id=intent.intent_id,
@@ -1510,12 +1633,12 @@ class Tier0RealityProtocolDriver:
                 mutate_kwargs["effect"] = params["effect"]
             return slot.mutate(**mutate_kwargs)
         if operation in {"state_undo", "state_redo", "state_commit"}:
-            return _run_history_operation(slot, operation[6:], params.get("expected_rev"))
+            return _run_revision_checked(slot, operation[6:], params.get("expected_rev"))
         if operation == "state_register_entry":
             entry = params.get("entry")
             if entry is None:
-                entry = {k: v for k, v in params.items() if k not in ("endpoint", "auth_token")}
-            return slot.register_table_entry(entry)
+                entry = {k: v for k, v in params.items() if k not in ("endpoint", "auth_token", "expected_rev")}
+            return _run_revision_checked(slot, "register_table_entry", params.get("expected_rev"), entry)
         if operation == "state_freeze":
             path = params.get("path") if "path" in params else params.get("address", "")
             freeze_kwargs: dict[str, Any] = {
@@ -1548,6 +1671,8 @@ class Tier0RealityProtocolDriver:
         method = _OPERATION_TO_METHOD[operation]
         auth_token = params.get("auth_token")
         rpc_params = {k: v for k, v in params.items() if k not in ("endpoint", "auth_token")}
+        if method in ("jrp.inspect", "jrp.inspect_batch"):
+            return self._client.read_state(endpoint, method, rpc_params, auth_token=auth_token)
         return self._client.call(endpoint, method, rpc_params, auth_token=auth_token)
 
 

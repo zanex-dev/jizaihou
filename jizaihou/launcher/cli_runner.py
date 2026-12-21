@@ -136,6 +136,7 @@ class ControlledCliRunner:
             return
         self.bridge.update(run_id, state='running', pid=proc.pid,
                            process_created=process_identity(proc.pid), waiting_reason='',
+                           signal_phase='', signal_sketch='', exit_code=None, stop_reason=None,
                            last_action='运行实现' if stage == 'implementation' else '只读评审冻结输入')
         job = dict(process=proc, cancel=threading.Event(), thread=None, profile=profile,
                    frozen=frozen, base=base, started=time.monotonic())
@@ -150,7 +151,7 @@ class ControlledCliRunner:
         from types import SimpleNamespace
         from jizaihou.signal.detector import JointSignalDetector
         from jizaihou.signal.schema import LogLineEvent, ProcessPulseSample
-        from jizaihou.signal.sources import _NativePidProbe
+        from jizaihou.signal.sources import _NativePidProbe, observed_process_signal
 
         proc = job['process']
         profile = job['profile']
@@ -217,26 +218,36 @@ class ControlledCliRunner:
                         sample = ProcessPulseSample(ts, proc.pid, True, None, None, None, None)
                 signal.feed(sample)
                 prediction = signal.snapshot(ts)
+                if code is not None:
+                    break
                 if raw != previous or prediction.final_phase != self.bridge.snapshot(run_id)['signal_phase']:
                     self.bridge.update(run_id, log_tail=raw.decode('utf-8', errors='ignore'),
                                        progress=stage + ': 收到输出', signal_phase=prediction.final_phase.value,
                                        signal_sketch=prediction.cold_start_sketch)
                     previous = raw
-                if code is None and profile is not None and profile.timeout_sec is not None and not job['cancel'].is_set() and ts >= profile.timeout_sec * 1000:
-                    self.cancel(run_id)
-                if code is not None:
-                    break
+                if (profile is not None and profile.timeout_sec is not None
+                        and not job['cancel'].is_set() and ts >= profile.timeout_sec * 1000):
+                    self.cancel(run_id, timed_out=True)
                 time.sleep(.02)
             with tail_lock:
                 raw = b'\n'.join(tails.values())
+            incomplete = any(reader.is_alive() for reader in readers) or bool(read_errors)
+            phase, _, sketch = observed_process_signal(
+                prediction, sample, error_pending=getattr(signal.phase, 'crash', True))
+            stopped = job['cancel'].is_set()
             self.bridge.update(run_id, log_tail=raw.decode('utf-8', errors='ignore'),
+                               exit_code=code, stop_reason=job.get('stop_reason'),
+                               signal_phase='' if incomplete or stopped else phase.value,
+                               signal_sketch='' if incomplete or stopped else sketch,
                                progress=f'{stage}: exit={code}', pid=None, process_created=None)
-            if any(reader.is_alive() for reader in readers) or read_errors:
+            if incomplete:
                 self.bridge.update(run_id, state='unknown', waiting_reason='output drain incomplete',
                                    needs_user='核查子进程与日志')
             elif job['cancel'].is_set():
                 self.bridge.update(run_id, kind='finished', state='cancelled', pending=None,
-                                   waiting_reason='', needs_user='无需操作', last_action='进程已确认退出')
+                                   waiting_reason='', needs_user='无需操作', signal_phase='', signal_sketch='',
+                                   last_action='运行超时，已确认退出' if job.get('stop_reason') == 'timeout'
+                                   else '已取消，进程已确认退出')
             elif code != 0:
                 self.bridge.update(run_id, kind='finished', state='failed', waiting_reason='非零退出码',
                                    needs_user='检查日志并接管')
@@ -319,7 +330,7 @@ class ControlledCliRunner:
             self._launch(run_id, 'review', cwd, profile=profile)
             return True
 
-    def cancel(self, run_id):
+    def cancel(self, run_id, *, timed_out=False):
         with self._lock:
             snap = self.bridge.snapshot(run_id)
             job = self._jobs.get(run_id)
@@ -330,9 +341,11 @@ class ControlledCliRunner:
                 # A recovered/unowned PID is never killed by numeric PID alone.
                 return self.bridge.update(run_id, state='cancelled' if snap['pid'] is None else 'unknown',
                                           pending=None, needs_user='核查未托管进程' if snap['pid'] else '无需操作')['state']
+            job.setdefault('stop_reason', 'timeout' if timed_out else 'cancel')
             job['cancel'].set()
             if not unknown:
                 self.bridge.update(run_id, state='cancelling', pending=None, waiting_reason='等待确认进程退出',
+                                   stop_reason=job['stop_reason'], signal_phase='', signal_sketch='',
                                    needs_user='若持续未退出，请接管')
         try:
             job['process'].terminate()
@@ -356,7 +369,78 @@ class ControlledCliRunner:
         return {run_id: self.bridge.snapshot(run_id)['state'] for run_id, _ in jobs}
 
 
-def run_cli(args):
+def _follow_watch(args, snap, next_event, snapshot, *, show_initial=True, terminal_event=None):
+    import shlex
+    from jizaihou.protocol.run_events import render_run_card
+
+    while True:
+        if show_initial and snap['state'] in TERMINAL_STATES | {'waiting'}:
+            print(render_run_card(snap), flush=True)
+            if snap['pending']:
+                print(shlex.join(['jizai', 'run', 'respond', '--endpoint', args.endpoint, '--run-id', args.run_id,
+                      '--decision-id', snap['pending']['decision_id'], '--expected-revision', str(snap['revision']),
+                      '--answer', snap['pending']['choices'][0]]), flush=True)
+            if snap['state'] in TERMINAL_STATES:
+                return 0 if snap['state'] == 'finished' else 1
+        show_initial = True
+        event = next_event()
+        if event is None:
+            return 1
+        if args.as_json:
+            print(json.dumps(event, ensure_ascii=False), flush=True)
+        if terminal_event and event.get('state') not in TERMINAL_STATES and 'snapshot' not in event:
+            show_initial = False
+            continue
+        try:
+            snap = event.get('snapshot') or snapshot()
+        except OSError:
+            if event.get('state') not in TERMINAL_STATES:
+                if terminal_event:
+                    # The source closed after delivering a complete tail. Consume
+                    # it in order before deciding the outcome of this job.
+                    show_initial = False
+                    continue
+                raise
+            snap = {**snap, **{k: event[k] for k in ('stage', 'state', 'revision', 'cursor') if k in event}, 'pending': None}
+
+
+def _held_watch(args, engine, token, after):
+    from contextlib import ExitStack
+    from jizaihou.connections import ConnectionManager, ConnectionOwner
+    from jizaihou.core.kernel import JizaiKernel
+    from jizaihou.protocol.jrp import JrpProtocolError
+    from jizaihou.protocol.jrp_subscription import JrpRunSubscription
+
+    if not 0 < args.hold_s <= 2**31 - 1:
+        raise ValueError('--hold-s must be a positive number of seconds')
+    with ExitStack() as stack:
+        if engine is None:
+            kernel = stack.enter_context(JizaiKernel(home=args.home, db_path=":memory:"))
+            manager = ConnectionManager(kernel)
+            stack.callback(manager.close)
+        else:
+            manager = engine.connections
+        if not manager.available:
+            print('run watch --hold-s requires connection_keepalive', file=sys.stderr)
+            return 2
+        owner = ConnectionOwner()
+        try:
+            stream = JrpRunSubscription(args.endpoint, args.run_id, after=after, auth_token=token)
+            stack.callback(stream.close)
+            if not stream.complete_on_open:
+                manager.attach(owner, stream, hold_s=args.hold_s)
+                stack.callback(manager.release, owner)
+            result = _follow_watch(args, stream.initial, stream.next_event, stream.snapshot,
+                                   show_initial=stream.show_initial, terminal_event=stream.terminal_event)
+        except (OSError, JrpProtocolError, LookupError):
+            print('JRP subscription unavailable', file=sys.stderr)
+            return 1
+        if result and not stream.complete_on_open and not stream.terminal_event and not stream.poll_open():
+            print('JRP subscription ended:', manager.status(owner)['reason'] or 'disconnected', file=sys.stderr)
+        return result
+
+
+def run_cli(args, *, engine=None):
     from jizaihou.core.storage import JizaiSQLiteHub, resolve_jizai_home
     from jizaihou.protocol.jrp import JrpLoopbackClient, JrpSlotServer
     from jizaihou.protocol.run_events import RunEventBridge, render_run_card
@@ -381,37 +465,20 @@ def run_cli(args):
         return 0
     client = JrpLoopbackClient(timeout=2)
     if args.run_cmd == 'watch':
-        import shlex
-
         if (args.after_epoch is None) != (args.after_seq is None):
             raise ValueError('after-epoch and after-seq must be supplied together')
-        snap = client.run_snapshot(args.endpoint, args.run_id, auth_token=token)
-        if args.after_epoch is None and snap['state'] in TERMINAL_STATES:
+        after = dict(epoch=args.after_epoch, seq=args.after_seq) if args.after_epoch is not None else None
+        if args.hold_s is not None:
+            return _held_watch(args, engine, token, after)
+        def snapshot():
+            return client.run_snapshot(args.endpoint, args.run_id, auth_token=token)
+        snap = snapshot()
+        if after is None and snap['state'] in TERMINAL_STATES:
             print(render_run_card(snap))
             return 0 if snap['state'] == 'finished' else 1
-        after = dict(epoch=args.after_epoch, seq=args.after_seq) if args.after_epoch is not None else snap['cursor']
-        events = client.iter_run_events(args.endpoint, args.run_id, after=after, auth_token=token)
+        events = client.iter_run_events(args.endpoint, args.run_id, after=after or snap['cursor'], auth_token=token)
         try:
-            while True:
-                if snap['state'] in TERMINAL_STATES | {'waiting'}:
-                    print(render_run_card(snap), flush=True)
-                    if snap['pending']:
-                        print(shlex.join(['jizai', 'run', 'respond', '--endpoint', args.endpoint, '--run-id', args.run_id,
-                              '--decision-id', snap['pending']['decision_id'], '--expected-revision', str(snap['revision']),
-                              '--answer', snap['pending']['choices'][0]]), flush=True)
-                    if snap['state'] in TERMINAL_STATES:
-                        return 0 if snap['state'] == 'finished' else 1
-                event = next(events, None)
-                if event is None:
-                    return 1
-                if args.as_json:
-                    print(json.dumps(event, ensure_ascii=False), flush=True)
-                try:
-                    snap = event.get('snapshot') or client.run_snapshot(args.endpoint, args.run_id, auth_token=token)
-                except OSError:
-                    if event.get('state') not in TERMINAL_STATES:
-                        raise
-                    snap = {**snap, **{k: event[k] for k in ('stage', 'state', 'revision', 'cursor')}, 'pending': None}
+            return _follow_watch(args, snap, lambda: next(events, None), snapshot)
         finally:
             events.close()
     if args.run_cmd == 'respond':

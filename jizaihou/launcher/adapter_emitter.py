@@ -74,22 +74,47 @@ const METHODS = [
 ];
 
 const rootState = (globalThis.__JIZAIHOU_ROOT__ ??= globalThis);
+const rootKind = rootState === globalThis ? "keys" : "snapshot";
+// Only the host may opt public, pure getters on its explicit root into snapshots.
+const snapshotGetters = new Set(rootKind === "snapshot" && Array.isArray(globalThis.__JIZAIHOU_SNAPSHOT_GETTERS__)
+  ? globalThis.__JIZAIHOU_SNAPSHOT_GETTERS__ : []);
 const table = Object.create(null);
 const undoStack = [];
 const redoStack = [];
 let rev = 0;
 
-function safeValue(value, depth = 0, seen = new WeakSet()) {{
+function safeValue(value, info = {{}}, depth = 0, seen = new WeakSet()) {{
   if (typeof value === "string") return AUTH_TOKEN ? value.split(AUTH_TOKEN).join("[REDACTED]") : value;
   if (value === null || typeof value === "boolean" || typeof value === "number") return value;
   if (typeof value !== "object") return null;
-  if (depth >= 8 || seen.has(value)) return "[TRUNCATED]";
+  if (depth >= 8 || seen.has(value)) {{
+    info.truncated = true;
+    return "[TRUNCATED]";
+  }}
   seen.add(value);
   const result = Array.isArray(value) ? [] : Object.create(null);
-  for (const key of Object.keys(value).slice(0, 128)) {{
+  const keys = Object.keys(value);
+  if (keys.length > 128) info.truncated = true;
+  for (const key of keys.slice(0, 128)) {{
+    if (info.publicOnly && depth >= 0 && key.startsWith("_")) continue;
+    const safeKey = safeValue(key);
+    if (["JIZAIHOU_AUTH_TOKEN", "AUTH_TOKEN"].includes(key)) {{
+      result[safeKey] = "[REDACTED]";
+      continue;
+    }}
     const item = Object.getOwnPropertyDescriptor(value, key);
-    result[safeValue(key)] = ["JIZAIHOU_AUTH_TOKEN", "AUTH_TOKEN"].includes(key)
-      ? "[REDACTED]" : safeValue(item?.value, depth + 1, seen);
+    let field;
+    if (item && "value" in item) {{
+      field = item.value;
+    }} else if (info.publicOnly && value === rootState && snapshotGetters.has(key) && item?.get) {{
+      try {{ field = item.get.call(value); }}
+      catch {{ info.truncated = true; continue; }}
+    }} else {{
+      // An unevaluated accessor is missing data, never a JSON null.
+      info.truncated = true;
+      continue;
+    }}
+    result[safeKey] = safeValue(field, info, depth + 1, seen);
   }}
   seen.delete(value);
   return result;
@@ -106,9 +131,9 @@ function resolveParent(pathStr) {{
     err.jrpCode = -32003;
     throw err;
   }}
-  const parts = String(pathStr).split(".").filter(Boolean);
-  if (parts.length === 0) {{
-    const err = new Error("Empty address path");
+  const parts = String(pathStr).replace(/\\[([0-9]+)\\](?=\\[|\\.|$)/g, ".$1").split(".").filter(Boolean);
+  if (!parts.length || parts.some(key => key.includes("[") || key.includes("]"))) {{
+    const err = new Error("Invalid address path");
     err.jrpCode = -32003;
     throw err;
   }}
@@ -124,13 +149,17 @@ function resolveParent(pathStr) {{
   return [cur, parts[parts.length - 1]];
 }}
 
-function inspectPath(pathStr) {{
+function inspectPath(pathStr, info) {{
   if (!pathStr || pathStr === ".") {{
-    const keys = Object.keys(rootState).filter((k) => !k.startsWith("_")).slice(0, 64);
-    return {{ path: ".", keys, rev }};
+    const names = Object.keys(rootState).filter((k) => !k.startsWith("_"));
+    const keys = names.slice(0, 64);
+    if (rootKind === "keys" && keys.length < names.length) info.truncated = true;
+    // The global root only publishes names. An explicit root opts in to values.
+    return {{ path: ".", keys, value: rootKind === "keys" ? keys : rootState, rev }};
   }}
   const [parent, leaf] = resolveParent(pathStr);
-  return {{ path: pathStr, value: ["JIZAIHOU_AUTH_TOKEN", "AUTH_TOKEN"].includes(leaf) ? "[REDACTED]" : safeValue(parent[leaf]), rev }};
+  if (!(leaf in Object(parent))) throw Object.assign(new Error("Address not found"), {{ jrpCode: -32003 }});
+  return {{ path: pathStr, value: ["JIZAIHOU_AUTH_TOKEN", "AUTH_TOKEN"].includes(leaf) ? "[REDACTED]" : parent[leaf], rev }};
 }}
 
 function mutatePath(params) {{
@@ -139,15 +168,19 @@ function mutatePath(params) {{
   const oldVal = parent[leaf];
   const newVal = params.value;
   if (!params.dry_run) {{
+    const existed = Object.hasOwn(parent, leaf);
+    const oldLength = Array.isArray(parent) ? parent.length : null;
     parent[leaf] = newVal;
-    undoStack.push({{ path: pathStr, oldVal, newVal }});
+    undoStack.push({{ path: pathStr, oldVal, newVal, existed, oldLength }});
     redoStack.length = 0;
     rev += 1;
   }}
-  return {{ path: pathStr, old_value: oldVal, value: newVal, rev, dry_run: Boolean(params.dry_run) }};
+  const after = params.dry_run ? newVal : parent[leaf];
+  return {{ path: pathStr, old_value: oldVal, value: after, rev, dry_run: Boolean(params.dry_run),
+           diff: {{ before: oldVal, after }} }};
 }}
 
-function dispatch(method, params) {{
+function dispatch(method, params, info) {{
   if (!READ_METHODS.has(method)) {{
     if (!ALLOW_WRITES && KNOWN_JRP_WRITE_METHODS.has(method)) throw Object.assign(new Error("EXPERIMENTAL adapter is inspect_only"), {{ jrpCode: -32004 }});
     if (!KNOWN_JRP_WRITE_METHODS.has(method) && !METHODS.includes(method)) throw Object.assign(new Error("Method not found"), {{ jrpCode: -32601 }});
@@ -164,16 +197,20 @@ function dispatch(method, params) {{
   }}
   switch (method) {{
     case "jrp.handshake":
-      return {{ protocol: "JRP", version: PROTOCOL_VERSION, slot_id: SLOT_ID, app_name: APP_NAME, rev, methods: METHODS, auth_required: ALLOW_WRITES, inspect_only: !ALLOW_WRITES, access_mode: ALLOW_WRITES ? "mutable" : "inspect_only", capabilities: {{ inspect_batch: true, dry_run: true, strict_expected_rev: true }} }};
+      return {{ protocol: "JRP", version: PROTOCOL_VERSION, slot_id: SLOT_ID, app_name: APP_NAME, rev, methods: METHODS,
+               auth_required: ALLOW_WRITES, inspect_only: !ALLOW_WRITES, access_mode: ALLOW_WRITES ? "mutable" : "inspect_only",
+               capabilities: {{ inspect_batch: true, dry_run: true, strict_expected_rev: true,
+                                expected_rev_required: true, commit_mode: "none",
+                                root_kind: rootKind, path_mode: "indexed", rev_scope: "slot" }} }};
     case "jrp.table":
       return {{ slot_id: SLOT_ID, app_name: APP_NAME, rev, table }};
     case "jrp.inspect":
-      return inspectPath(params.path ?? params.address ?? ".");
+      return inspectPath(params.path ?? params.address ?? ".", info);
     case "jrp.inspect_many":
     case "jrp.inspect_batch": {{
       const values = Object.create(null), errors = Object.create(null);
       for (const path of params.paths ?? []) {{
-        try {{ values[path] = inspectPath(path).value; }}
+        try {{ values[path] = inspectPath(path, info).value; }}
         catch (err) {{ errors[path] = String(err.message); }}
       }}
       return {{ rev, values, errors }};
@@ -181,25 +218,32 @@ function dispatch(method, params) {{
     case "jrp.mutate":
       return mutatePath(params);
     case "jrp.undo": {{
-      const rec = undoStack.pop();
+      const rec = undoStack.at(-1);
       if (!rec) return {{ undone: false, rev }};
       const [parent, leaf] = resolveParent(rec.path);
-      parent[leaf] = rec.oldVal;
+      if (rec.existed) parent[leaf] = rec.oldVal;
+      else {{
+        delete parent[leaf];
+        if (rec.oldLength !== null && Number(leaf) >= rec.oldLength && parent.length === Number(leaf) + 1)
+          parent.length = rec.oldLength;
+      }}
+      undoStack.pop();
       redoStack.push(rec);
       rev += 1;
       return {{ undone: true, path: rec.path, rev }};
     }}
     case "jrp.redo": {{
-      const rec = redoStack.pop();
+      const rec = redoStack.at(-1);
       if (!rec) return {{ redone: false, rev }};
       const [parent, leaf] = resolveParent(rec.path);
       parent[leaf] = rec.newVal;
+      redoStack.pop();
       undoStack.push(rec);
       rev += 1;
       return {{ redone: true, path: rec.path, rev }};
     }}
     case "jrp.commit":
-      return {{ committed: true, rev }};
+      return {{ committed: false, commit_mode: "none", rev }};
     case "jrp.register_entry": {{
       const entry = params.entry ?? Object.fromEntries(Object.entries(params).filter(([key]) => !["auth_token", "token", "expected_rev"].includes(key)));
       const key = String(entry.alias || entry.key || entry.path || "entry");
@@ -247,8 +291,14 @@ const server = net.createServer((socket) => {{
         for (const key of ["auth_token", "token"]) {{
           if (req[key] != null) {{ params.auth_token = req[key]; break; }}
         }}
-        const result = dispatch(req.method, params);
-        socket.write(`${{JSON.stringify(safeValue({{ jsonrpc: "2.0", id: reqId, result }}))}}\\n`);
+        const single = req.method === "jrp.inspect";
+        const batch = req.method === "jrp.inspect_batch" || req.method === "jrp.inspect_many";
+        const info = {{ publicOnly: rootKind === "snapshot" && (single || batch) }};
+        const result = dispatch(req.method, params, info);
+        // Count depth from the inspected value, independent of the result envelope.
+        const safe = safeValue(result, info, single ? -1 : batch ? -2 : 0);
+        if (info.truncated) safe.truncated = true;
+        socket.write(JSON.stringify({{ jsonrpc: "2.0", id: safeValue(reqId), result: safe }}) + "\\n");
       }} catch (err) {{
         const code = typeof err?.jrpCode === "number" ? err.jrpCode : -32603;
         socket.write(`${{JSON.stringify({{ jsonrpc: "2.0", id: reqId, error: {{ code, message: String(err?.message || err) }} }})}}\\n`);
@@ -260,7 +310,9 @@ const server = net.createServer((socket) => {{
 server.on("close", cleanup);
 process.once("exit", cleanup);
 
-server.listen(LISTEN_PORT, "127.0.0.1");
+server.listen(LISTEN_PORT, "127.0.0.1", () => {{
+  if (!LISTEN_PORT) console.error("JRP/1.1 listening on 127.0.0.1:" + server.address().port);
+}});
 server.unref();
 '''
 
@@ -286,6 +338,7 @@ import os
 import queue
 import selectors
 import socket
+import sys
 import threading
 
 import bpy
@@ -360,6 +413,13 @@ def _resolve_parent(path: str):
     return cur, parts[-1]
 
 
+def _inspect_value(path):
+    if path in ("", "."):
+        return bpy.context.scene.name
+    parent, leaf = _resolve_parent(path)
+    return getattr(parent, leaf)
+
+
 def _run_on_main_thread(fn):
     done = queue.Queue(maxsize=1)
     task = {{"state": "queued", "lock": threading.Lock(), "generation": _GENERATION}}
@@ -419,7 +479,9 @@ def _dispatch(method: str, params: dict):
             "auth_required": ALLOW_WRITES,
             "inspect_only": not ALLOW_WRITES,
             "access_mode": "mutable" if ALLOW_WRITES else "inspect_only",
-            "capabilities": {{"inspect_batch": True, "dry_run": True, "strict_expected_rev": True}},
+            "capabilities": {{"inspect_batch": True, "dry_run": True, "strict_expected_rev": True,
+                             "expected_rev_required": True, "commit_mode": "none",
+                             "root_kind": "scene", "path_mode": "dotted", "rev_scope": "slot"}},
         }}
     if method == "jrp.table":
         return {{"slot_id": SLOT_ID, "app_name": APP_NAME, "rev": _REV, "table": _TABLE}}
@@ -428,8 +490,7 @@ def _dispatch(method: str, params: dict):
             values, errors = {{}}, {{}}
             for path in params.get("paths", []):
                 try:
-                    parent, leaf = _resolve_parent(path)
-                    values[path] = getattr(parent, leaf)
+                    values[path] = _inspect_value(path)
                 except (ValueError, AttributeError) as exc:
                     errors[path] = str(exc)
             return {{"rev": _REV, "values": values, "errors": errors}}
@@ -437,10 +498,10 @@ def _dispatch(method: str, params: dict):
     if method == "jrp.inspect":
         path = params.get("path", params.get("address", "."))
         def _do():
+            value = _inspect_value(path)
             if path in ("", "."):
-                return {{"path": ".", "scene": bpy.context.scene.name, "rev": _REV}}
-            parent, leaf = _resolve_parent(path)
-            return {{"path": path, "value": getattr(parent, leaf), "rev": _REV}}
+                return {{"path": ".", "scene": value, "value": value, "rev": _REV}}
+            return {{"path": path, "value": value, "rev": _REV}}
         return _run_on_main_thread(_do)
     if method == "jrp.mutate":
         path = params.get("path", params.get("address", ""))
@@ -456,7 +517,9 @@ def _dispatch(method: str, params: dict):
                 _UNDO_STACK.append((path, old_val, value))
                 _REDO_STACK.clear()
                 _REV += 1
-            return {{"path": path, "old_value": old_val, "value": value, "rev": _REV, "dry_run": dry_run}}
+            after = value if dry_run else getattr(parent, leaf)
+            return {{"path": path, "old_value": old_val, "value": after, "rev": _REV, "dry_run": dry_run,
+                    "diff": {{"before": old_val, "after": after}}}}
         return _run_on_main_thread(_do)
     if method == "jrp.undo":
         def _do():
@@ -487,7 +550,7 @@ def _dispatch(method: str, params: dict):
     if method == "jrp.commit":
         def _do():
             _check_write(params, method)
-            return {{"committed": True, "rev": _REV}}
+            return {{"committed": False, "commit_mode": "none", "rev": _REV}}
         return _run_on_main_thread(_do)
     if method == "jrp.register_entry":
         def _do():
@@ -514,6 +577,8 @@ def _serve_loop():
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", LISTEN_PORT))
         sock.listen(MAX_CLIENTS)
+        if not LISTEN_PORT:
+            print(f"JRP/1.1 listening on 127.0.0.1:{{sock.getsockname()[1]}}", file=sys.stderr, flush=True)
         sock.setblocking(False)
         selector.register(sock, selectors.EVENT_READ)
         _SERVER = sock
@@ -572,7 +637,7 @@ def _serve_loop():
                             resp = {{"jsonrpc": "2.0", "id": req_id, "result": result}}
                         except _RpcError as exc:
                             resp = {{"jsonrpc": "2.0", "id": req_id, "error": {{"code": exc.code, "message": str(exc)}}}}
-                        except ValueError as exc:
+                        except (ValueError, AttributeError) as exc:
                             resp = {{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32003, "message": str(exc)}}}}
                         except LookupError as exc:
                             resp = {{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32601, "message": str(exc)}}}}
@@ -664,7 +729,12 @@ var _redo_stack: Array = []
 
 
 func _ready() -> void:
-\t_server.listen(LISTEN_PORT, "127.0.0.1")
+\tvar status := _server.listen(LISTEN_PORT, "127.0.0.1")
+\tif status != OK:
+\t\tpush_error("JRP listen failed: %s" % status)
+\t\tset_process(false)
+\telif LISTEN_PORT == 0:
+\t\tprint("JRP/1.1 listening on 127.0.0.1:%d" % _server.get_local_port())
 
 
 func _process(_delta: float) -> void:
@@ -772,7 +842,7 @@ func _assign_path(path_str: String, value, dry_run: bool = false) -> Dictionary:
 \tvar old_value = location["parent"][location["leaf"]]
 \tif not dry_run:
 \t\tlocation["parent"][location["leaf"]] = value
-\treturn {{"old_value": old_value}}
+\treturn {{"old_value": old_value, "value": value if dry_run else location["parent"][location["leaf"]]}}
 
 
 func _handle_line(peer: StreamPeerTCP, line: String) -> void:
@@ -810,7 +880,9 @@ func _dispatch(req_id, method: String, params: Dictionary) -> Dictionary:
 \t\t\t"slot_id": _slot_id,
 \t\t\t"app_name": APP_NAME, "rev": _rev, "methods": METHODS, "auth_required": ALLOW_WRITES, "inspect_only": not ALLOW_WRITES,
 \t\t\t"access_mode": "mutable" if ALLOW_WRITES else "inspect_only",
-\t\t\t"capabilities": {{"inspect_batch": true, "dry_run": true, "strict_expected_rev": true}}
+\t\t\t"capabilities": {{"inspect_batch": true, "dry_run": true, "strict_expected_rev": true,
+\t\t\t\t"expected_rev_required": true, "commit_mode": "none",
+\t\t\t\t"root_kind": "scene", "path_mode": "dotted", "rev_scope": "slot"}}
 \t\t}}}}
 \tif method == "jrp.table":
 \t\treturn {{"jsonrpc": "2.0", "id": req_id, "result": {{"slot_id": _slot_id, "app_name": APP_NAME, "rev": _rev, "table": _table}}}}
@@ -838,11 +910,13 @@ func _dispatch(req_id, method: String, params: Dictionary) -> Dictionary:
 \t\tif assigned.has("error"):
 \t\t\treturn {{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32003, "message": assigned["error"]}}}}
 \t\tvar old_val = assigned["old_value"]
+\t\tnew_val = assigned["value"]
 \t\tif not dry_run:
 \t\t\t_undo_stack.append({{"path": path_str, "old": old_val, "new": new_val}})
 \t\t\t_redo_stack.clear()
 \t\t\t_rev += 1
-\t\treturn {{"jsonrpc": "2.0", "id": req_id, "result": {{"path": path_str, "old_value": old_val, "value": new_val, "rev": _rev, "dry_run": dry_run}}}}
+\t\treturn {{"jsonrpc": "2.0", "id": req_id, "result": {{"path": path_str, "old_value": old_val,
+\t\t\t"value": new_val, "rev": _rev, "dry_run": dry_run, "diff": {{"before": old_val, "after": new_val}}}}}}
 \tif method == "jrp.undo":
 \t\tif _undo_stack.is_empty():
 \t\t\treturn {{"jsonrpc": "2.0", "id": req_id, "result": {{"undone": false, "rev": _rev}}}}
@@ -866,7 +940,7 @@ func _dispatch(req_id, method: String, params: Dictionary) -> Dictionary:
 \t\t_rev += 1
 \t\treturn {{"jsonrpc": "2.0", "id": req_id, "result": {{"redone": true, "path": rec["path"], "rev": _rev}}}}
 \tif method == "jrp.commit":
-\t\treturn {{"jsonrpc": "2.0", "id": req_id, "result": {{"committed": true, "rev": _rev}}}}
+\t\treturn {{"jsonrpc": "2.0", "id": req_id, "result": {{"committed": false, "commit_mode": "none", "rev": _rev}}}}
 \tif method == "jrp.register_entry":
 \t\tvar entry: Dictionary = params.get("entry", params).duplicate()
 \t\tfor key in ["auth_token", "token", "expected_rev"]:
@@ -908,6 +982,7 @@ def attach_jizaihou_slot(
     slot_id=None,
     host="127.0.0.1",
     commit_hook=None,
+    history_hooks=None,
     max_history=50,
     start=True,
     home=None,
@@ -923,7 +998,7 @@ def attach_jizaihou_slot(
         port=port,
         auth_token=auth_token,
         table=table, slot_id=slot_id, host=host, commit_hook=commit_hook,
-        max_history=max_history, start=start, home=home, auto_announce=auto_announce,
+        history_hooks=history_hooks, max_history=max_history, start=start, home=home, auto_announce=auto_announce,
         access_mode="mutable" if allow_writes else "inspect_only",
     )
 '''

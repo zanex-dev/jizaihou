@@ -216,7 +216,10 @@ class SignalUiTests(unittest.TestCase):
         shell = self.request("/shell.js")[1]
         self.assertIn("topic ?", shell)
         self.assertNotIn("showView(panels.keys().next().value)", shell)
-        self.assertIn("showView([...panels].sort", shell)
+        self.assertIn("const initialPanel = (hash.get('panel') || '').trim()", shell)
+        self.assertIn("const sortedPanels = [...panels].sort((a, b) => (a[1].order ?? 100) - (b[1].order ?? 100))", shell)
+        self.assertIn("const defaultPanel = (initialPanel && panels.has(initialPanel)) ? initialPanel : (sortedPanels[0]?.[0] || '')", shell)
+        self.assertIn("else if (defaultPanel) await showView(defaultPanel)", shell)
 
     @unittest.skipUnless(shutil.which("node"), "Node required for DOM runtime probe")
     def test_frontend_dom_stream_bound_filter_xss_and_cleanup(self):

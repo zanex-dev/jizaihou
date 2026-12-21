@@ -97,7 +97,7 @@ export function activate(ctx) {
     scan.append(node('h2', 'Step 2 · 搜值 / 变化筛选'), scanControls); stage.append(scan);
     const type = node('select'), mode = node('select');
     type.setAttribute('aria-label', '值类型'); mode.setAttribute('aria-label', '扫描方式');
-    options(type, ['i32', 'u32', 'i64', 'u64', 'f32', 'f64', 'bytes', 'utf8', 'utf16le'].map(v => [v, v]), 'i32');
+    options(type, ['i32', 'u32', 'i64', 'u64', 'f32', 'f64', 'ruby_fixnum', 'v8_smi', 'bytes', 'utf8', 'utf16le'].map(v => [v, v]), 'i32');
     options(mode, [['exact', '精确值'], ['range', '范围'], ['aob', 'AOB 字节模式'], ['unknown', '未知初值'], ['utf8', 'UTF-8 文本'], ['utf16le', 'UTF-16LE 文本']], 'exact');
     scanControls.append(type, mode);
     const valueField = node('div'), rangeFields = node('div', '', 'jz-controls');
@@ -116,6 +116,14 @@ export function activate(ctx) {
     let firstLimit, limited = false, currentSlot, targetVersion = 0;
     const scanButtons = new Map();
     const supports = name => !currentSlot?.jrp?.methods || currentSlot.jrp.methods.includes('jrp.' + name);
+    const rootSnapshot = () => currentSlot?.jrp?.capabilities?.path_mode === 'root'
+      && currentSlot.jrp.capabilities.root_kind === 'snapshot' && supports('inspect');
+    const canCommit = () => supports('commit') && (currentSlot?.jrp?.capabilities?.commit_mode ?? currentSlot?.commit_mode) !== 'none';
+    const revision = rev => {
+      if (!currentSlot?.jrp?.capabilities?.expected_rev_required) return {};
+      if (!Number.isSafeInteger(rev)) throw new Error('请先读取当前版本');
+      return {expected_rev: rev};
+    };
     const supportsEdit = () => {
       const flags = currentSlot?.jrp?.capabilities;
       return supports('mutate') && flags?.dry_run !== false && flags?.strict_expected_rev !== false;
@@ -162,18 +170,18 @@ export function activate(ctx) {
     const writeCall = (action, body) => ctx.api('/api/trainer/write/' + action, {
       method: 'POST', headers: {'Content-Type': 'application/json', 'X-Jizai-Arm': armToken}, body: JSON.stringify(body)
     });
-    const historyAction = async (action, sid) => {
-      await writeCall(action, {target: sid});
+    const historyAction = async (action, sid, rev) => {
+      await writeCall(action, {target: sid, ...revision(rev)});
       if (watchSelect.value) renderTick(await post(ctx, 'watches/poll', {watch_id: watchId()}));
       await refreshWal(sid);
     };
-    const watchRow = (change, sid) => {
+    const watchRow = (change, sid, rev, truncated) => {
       const row = node('tr'), trend = node('td');
       const delta = typeof change.delta === 'number' ? (change.delta > 0 ? '+' : '') + change.delta : change.status;
-      trend.append(node('span', change.error || delta, 'jz-badge'));
+      trend.append(node('span', change.error || (truncated ? '结果已截断，请缩小读取范围' : delta), 'jz-badge'));
       row.append(node('td', change.path), node('td', display(change.after)), trend);
       row.children[1].title = '上次值 ' + display(change.before);
-      if (!canWrite() || sid !== slot.value) return row;
+      if (truncated || change.error || !canWrite() || sid !== slot.value) return row;
       const valueCell = row.children[1], controls = node('td');
       controls.dataset.write = 'true';
       if (supportsEdit()) valueCell.ondblclick = () => run(async () => {
@@ -192,7 +200,7 @@ export function activate(ctx) {
             try {
               const body = {target: sid, path: change.path, value: JSON.parse(input.value)};
               if (!preview) {
-                preview = await writeCall('mutate', {...body, dry_run: true});
+                preview = await writeCall('mutate', {...body, ...revision(rev), dry_run: true});
                 if (disposed || slot.value !== sid) return;
                 previewText.textContent = `${display(preview.before)} → ${display(preview.after)}；再次回车确认`;
               } else {
@@ -211,7 +219,7 @@ export function activate(ctx) {
           : {target: sid, path: change.path, value: change.after, interval_ms: 500});
         activeRules = (await ctx.api('/api/trainer/write/rules?' + new URLSearchParams({target: sid}))).rules;
         if (watchSelect.value) renderTick(await post(ctx, 'watches/poll', {watch_id: watchId()}));
-      }], ['撤销', 'undo', () => historyAction('undo', sid)], ['重做', 'redo', () => historyAction('redo', sid)]]) {
+      }], ['撤销', 'undo', () => historyAction('undo', sid, rev)], ['重做', 'redo', () => historyAction('redo', sid, rev)]]) {
         if (!supports(method) || (method.endsWith('freeze') && (!supports('rules') || !supports('unfreeze')))) continue;
         const control = button(controls, title, () => run(action)); control.dataset.armed = 'true';
         if (title === '冻结' || title === '解冻') control.setAttribute('aria-pressed', String(Boolean(frozen)));
@@ -242,7 +250,7 @@ export function activate(ctx) {
       const app = field(writeControls, '应用名'), filename = field(writeControls, '导出文件名', 'text', 'trainer.jct.json');
       const author = field(writeControls, '作者'), notes = field(writeControls, '备注'), receipt = node('pre'); drawer.append(receipt);
       const commit = button(writeControls, '提交事务', () => run(async () => {
-        const result = await writeCall('commit', {target: target()});
+        const result = await writeCall('commit', {target: target(), ...revision(currentSlot?.rev)});
         if (!disposed) receipt.textContent = JSON.stringify(result, null, 2);
       }));
       commit.dataset.armed = 'true'; commit.disabled = true;
@@ -299,7 +307,7 @@ export function activate(ctx) {
         writeBar.hidden = !writesEnabled || (remote && !canWrite());
         lock.hidden = unlock.hidden = confirmation.hidden = remote;
         lock.disabled = unlock.disabled = confirm.disabled = !!currentSlot && !native;
-        commit.hidden = !supports('commit');
+        commit.hidden = !canCommit();
         watchEditor.hidden = !supports('rules');
         addWatch.hidden = !supports('watch') || !supports('unwatch');
         ruleRows.replaceChildren();
@@ -310,7 +318,8 @@ export function activate(ctx) {
     const renderTick = tick => {
       if (!disposed && !paused && tick.watch_id === watchSelect.value) {
         if (document.activeElement?.dataset.write === 'true') return;
-        watchRows.replaceChildren(...tick.changes.map(change => watchRow(change, tick.target)));
+        if (currentSlot?.slot_id === tick.target) currentSlot.rev = tick.rev;
+        watchRows.replaceChildren(...tick.changes.map(change => watchRow(change, tick.target, tick.rev, tick.truncated)));
         updateArm();
       }
     };
@@ -387,23 +396,29 @@ export function activate(ctx) {
       detailPath.disabled = !supportsTree;
       describeButton.title = supportsTree ? '' : '当前槽位不支持路径树，请在监视区按路径读取';
       for (const option of mode.children) option.disabled = !!sid && !native && !['exact', 'range'].includes(option.value);
-      for (const option of type.children) option.disabled = !!sid && !native && ['bytes', 'utf8', 'utf16le'].includes(option.value);
+      for (const option of type.children) option.disabled = !!sid && !native && ['ruby_fixnum', 'v8_smi', 'bytes', 'utf8', 'utf16le'].includes(option.value);
       if (sid && !native) {
         if (!['exact', 'range'].includes(mode.value)) mode.value = 'exact';
-        if (['bytes', 'utf8', 'utf16le'].includes(type.value)) type.value = 'i32';
+        if (['ruby_fixnum', 'v8_smi', 'bytes', 'utf8', 'utf16le'].includes(type.value)) type.value = 'i32';
         mode.onchange();
       }
       const available = name => !remote || (peer?.methods ? currentSlot.capabilities.includes(name)
         : peer?.capabilities?.[name] !== false);
+      const rootOnly = peer?.capabilities?.path_mode === 'root';
+      const project = rootSnapshot();
+      pathLabel.hidden = rootOnly && !project;
+      paths.placeholder = project ? '留空读取整份快照，或输入 stock.bait 等路径' : '';
+      inspect.textContent = pathLabel.hidden ? '读取根值 (.)' : '读取当前值';
       inspect.disabled = !available('inspect');
-      startWatch.disabled = diffButton.disabled = !available('inspect_batch');
+      startWatch.disabled = diffButton.disabled = !available('inspect_batch') && !project;
       for (const [control, name] of scanButtons) control.disabled = !available(name);
       connection.hidden = !remote;
       if (remote) {
-        const labels = {inspect: '按路径读取', inspect_batch: '监视与差分', scan_first: '精确值或范围首扫',
+        const labels = {inspect: project ? '从根快照读取字段、监视与差分' : rootOnly ? '仅读取根路径 (.)' : '按路径读取', inspect_batch: '监视与差分', scan_first: '精确值或范围首扫',
           scan_next: '复扫', scan_reset: '重置'};
         const access = {inspect_only: '只读', mutable: '读写'}[peer?.access_mode] || '模式未知';
-        const flags = Object.entries(peer?.capabilities || {}).map(([k, v]) => k + (v ? ' ✓' : ' ×'));
+        const flags = Object.entries(peer?.capabilities || {}).map(([k, v]) =>
+          typeof v === 'boolean' ? k + (v ? ' ✓' : ' ×') : k + '=' + v);
         const reads = peer?.methods ? currentSlot.capabilities.map(k => labels[k]).join('、') || '无' : '未确认';
         const writes = [];
         if (canWrite() && peer?.methods) {
@@ -412,7 +427,7 @@ export function activate(ctx) {
           if (available('inspect_batch') && supports('redo')) writes.push('重做');
           if (available('inspect_batch') && supports('rules') && supports('freeze') && supports('unfreeze')) writes.push('冻结');
           if (supports('rules') && supports('watch') && supports('unwatch')) writes.push('Watch 规则');
-          if (supports('commit')) writes.push('提交事务');
+          if (canCommit()) writes.push('提交事务');
         }
         connection.replaceChildren(
           node('summary', 'JRP' + (peer?.version ? '/' + peer.version : ' 版本未知') + ' · 对端' + access
@@ -531,7 +546,10 @@ export function activate(ctx) {
         action === 'first' ? 'jz-btn' : '');
       scanButtons.set(control, 'scan_' + action);
     }
-    const pathList = () => [...new Set(paths.value.split(/\r?\n/).map(p => p.trim()).filter(Boolean))];
+    const pathList = () => {
+      if (pathLabel.hidden || (rootSnapshot() && !paths.value.trim())) return ['.'];
+      return [...new Set(paths.value.split(/\r?\n/).map(p => p.trim()).filter(Boolean))];
+    };
     const inspect = button(watchActions, '读取当前值', () => run(async () => {
       const sid = target(), version = targetVersion, requested = pathList();
       if (!requested.length || requested.length > 32) throw new Error('一次读取需要 1–32 条路径');
@@ -542,8 +560,9 @@ export function activate(ctx) {
         if (disposed || version !== targetVersion || slot.value !== sid) return;
         readRows.replaceChildren(...requested.map(path => {
           const row = node('tr'), result = Object.hasOwn(results, path) ? results[path] : null;
+          if (currentSlot && result) currentSlot.rev = result.rev;
           row.append(node('td', path), node('td', display(result?.value)), node('td', result?.rev ?? '—'),
-            node('td', Object.hasOwn(errors, path) ? errors[path] : '', 'jz-danger'));
+            node('td', Object.hasOwn(errors, path) ? errors[path] : result?.truncated ? '结果已截断，请缩小读取范围' : '', 'jz-danger'));
           return row;
         }));
         readout.hidden = false;
@@ -574,7 +593,14 @@ export function activate(ctx) {
     const diffButton = button(diffControls, '执行差分', () => run(async () => {
       const sid = target(), result = await post(ctx, 'watch-diff', {target: sid, paths: diffPaths.value.split(/\r?\n/).map(p => p.trim()).filter(Boolean),
         sample_delay_sec: Number(delay.value), ...(baseline.value ? {baseline: JSON.parse(baseline.value)} : {})});
-      if (!disposed && slot.value === sid) { diffCurrent = result.current; diffTarget = sid; diffRows.replaceChildren(...result.changes.map(changeRow)); }
+      if (!disposed && slot.value === sid) {
+        if (result.truncated) {
+          diffCurrent = null;
+          diffRows.replaceChildren();
+          throw new Error('差分数据已截断，请缩小读取范围');
+        }
+        diffCurrent = result.current; diffTarget = sid; diffRows.replaceChildren(...result.changes.map(changeRow));
+      }
     }));
     button(diffControls, '将 current 设为新基线', () => run(() => {
       if (!diffCurrent || diffTarget !== target()) throw new Error('请先采样当前目标');

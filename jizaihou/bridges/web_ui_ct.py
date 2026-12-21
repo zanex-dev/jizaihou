@@ -112,9 +112,9 @@ def register_ct_plugin(workbench):
                         raise HttpJsonError(400, "invalid_entry")
                     path = text(item.get("path"), name="path")
                     kind = text(item.get("value_type", ""), empty=True, name="value_type")
-                    if not re.fullmatch(r"(?:int|float|str|bool|json|[iu](?:8|16|32|64)|f32|f64|bytes:[1-9][0-9]*)?", kind):
+                    if not re.fullmatch(r"(?:int|float|str|bool|json|[iu](?:8|16|32|64)|f32|f64|ruby_fixnum|v8_smi|bytes:[1-9][0-9]*)?", kind):
                         raise HttpJsonError(400, "invalid_value_type")
-                    if not re.fullmatch(r"(?:0[xX][0-9a-fA-F]+|[\w.-]+\+0[xX][0-9a-fA-F]+)(?::(?:[iu](?:8|16|32|64)|f32|f64|bytes:[1-9][0-9]*))?", path):
+                    if not re.fullmatch(r"(?:0[xX][0-9a-fA-F]+|[\w.-]+\+0[xX][0-9a-fA-F]+)(?::(?:[iu](?:8|16|32|64)|f32|f64|ruby_fixnum|v8_smi|bytes:[1-9][0-9]*))?", path):
                         ObjectGraphResolver().parse(path)
                     elif kind and kind not in ("int", "float", "str", "bool", "json"):
                         if ":" not in path: path += ":" + kind

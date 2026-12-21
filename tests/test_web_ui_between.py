@@ -123,3 +123,63 @@ await ctx.navigate('trainer');assert.equal(timers.size,0);
         result = subprocess.run(["node", "--input-type=module", "-", str(assets)], input=script, text=True,
                                 encoding="utf-8", capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for DOM runtime probe")
+    def test_external_panel_icon_path_validation(self):
+        assets = Path(__file__).parents[1] / "jizaihou/bridges/ui_assets"
+        script = r"""
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import {readFile} from 'node:fs/promises';
+import {pathToFileURL} from 'node:url';
+const root=process.argv[2];
+globalThis.kit=await import(pathToFileURL(root+'/ui_kit.js'));
+class E {
+  constructor(tag, ns=''){this.tag=tag;this.namespaceURI=ns;this.children=[];this.dataset={};this.value='';this.attrs={};}
+  append(...nodes){this.children.push(...nodes);}
+  replaceChildren(...nodes){this.children=nodes;}
+  get firstElementChild(){return this.children[0];}
+  setAttribute(k,v){this.attrs[k]=String(v);this[k]=v;}
+  addEventListener(k,fn){this[k]=fn;}
+  querySelectorAll(){return [];}
+  showModal(){this.open=true;}
+}
+const elements={}, all=e=>[e,...e.children.flatMap(all)];
+globalThis.document={documentElement:new E('html'),body:new E('body'),createElement:t=>new E(t),
+  createElementNS:(ns,t)=>new E(t,ns), getElementById:id=>elements[id]??=new E('div')};
+document.getElementById('nav-icons').content={
+  firstElementChild:{namespaceURI:'svg-mock-ns'},
+  getElementById:id=>id==='nav-overview'?{id,children:[]}:null,
+};
+globalThis.location={origin:'http://localhost',pathname:'/',search:'',hash:''};
+globalThis.window={addEventListener(){}};
+globalThis.history={replaceState(){}};
+globalThis.localStorage=globalThis.sessionStorage={getItem:()=>null,setItem(){}};
+globalThis.BroadcastChannel=class{postMessage(){}};
+const manifest={plugins:[],themes:[{id:'pack',css_url:'/test.css',presets:['between-light']}]};
+globalThis.fetch=async url=>{
+  if(String(url).startsWith('/api/events')) return new Promise(()=>{});
+  const data={'/api/ui/manifest':manifest,'/api/targets':{targets:[],slots:[]},
+    '/api/status':{slots:[],status:{targets:0,audit_entries:0,audit_ok:true}}}[url.pathname];
+  assert(data);return {ok:true,json:async()=>data};
+};
+const src=(await readFile(root+'/shell.js','utf8')).replace(/^import .*ui_kit.*;$/m,'').replace(/export /g,'').replace('boot().catch(report);','');
+const {ctx,boot}=vm.runInThisContext(src+';({ctx,boot})');
+ctx.registerPanel('overview',{title:'总览',order:0,mount(){}});
+ctx.registerPanel('ext_vec',{title:'Ext Vector',icon:'X',iconPath:'M6 6H18V18H6Z',order:50,mount(){}});
+ctx.registerPanel('ext_bad',{title:'Ext Bad',icon:'✦',iconPath:'M0 0"><script>',order:51,mount(){}});
+await boot();
+const buttons=new Map(all(elements.panels).filter(n=>n.dataset?.panel).map(b=>[b.dataset.panel,b]));
+const vecIcon=buttons.get('ext_vec').firstElementChild;
+assert.equal(vecIcon.firstElementChild.tag,'svg');
+assert.equal(vecIcon.firstElementChild.namespaceURI,'svg-mock-ns');
+assert.equal(vecIcon.firstElementChild.attrs.viewBox,'0 0 24 24');
+assert.equal(vecIcon.firstElementChild.firstElementChild.tag,'path');
+assert.equal(vecIcon.firstElementChild.firstElementChild.attrs.d,'M6 6H18V18H6Z');
+const badIcon=buttons.get('ext_bad').firstElementChild;
+assert.equal(badIcon.children.length,0);
+assert.equal(badIcon.textContent,'✦');
+"""
+        result = subprocess.run(["node", "--input-type=module", "-", str(assets)], input=script, text=True,
+                                encoding="utf-8", capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)

@@ -46,6 +46,17 @@ class SignalLabTests(unittest.TestCase):
                          {"Authorization": "Bearer " + ("reader" if reader else "admin"), "Content-Type": "application/json"})
             with conn.getresponse() as response: return response.status, json.loads(response.read())
 
+    def test_import_shows_clock_and_exit_without_exposing_log_contents(self):
+        self.collector.recorder = ScopeFlightRecorder()
+        (self.home / "probe.log").write_text("private line\n", encoding="utf-8")
+        payload = self.meta | {"log_path": "probe.log", "exit_code": 0}
+        self.assertEqual(self.call("ingest", payload | {"exit_code": False})[0], 400)
+        code, result = self.call("ingest", payload)
+        self.assertEqual(code, 200, result)
+        self.assertEqual(result["episode"]["exit_code"], 0)
+        self.assertEqual(result["episode"]["time_basis"], "ordinal")
+        self.assertNotIn("private line", repr(result))
+
     def record(self, **fields):
         return self.call("record", self.meta | dict(argv=["mock-command"], confirm="record") | fields)
 

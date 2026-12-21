@@ -5,10 +5,13 @@ from __future__ import annotations
 import codecs
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import json
 import math
 import os
 from pathlib import Path
 import queue
+import re
 import signal
 import subprocess
 import threading
@@ -237,6 +240,53 @@ class _LogFrames:
             self._pending = ""
 
 
+_ISO_PREFIX = re.compile(
+    r"^\s*\[?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
+    r"(?:[.,]\d{1,6})?(?:Z|[+-]\d{2}:?\d{2})?)(?=\s|\]|$)"
+)
+
+
+def _log_time(line: str) -> tuple[str, int] | None:
+    """Accept explicit clocks only. Never guess the unit of a bare number."""
+    if line.lstrip().startswith("{"):
+        try:
+            data = json.loads(line)
+        except (ValueError, RecursionError):
+            return None
+        ms = data.get("ts_ms")
+        if type(ms) is int and ms >= 0:
+            return "ts_ms", ms
+        line = data.get("timestamp")
+        if not isinstance(line, str):
+            return None
+    match = _ISO_PREFIX.match(line)
+    if not match:
+        return None
+    try:
+        stamp = datetime.fromisoformat(match[1])
+    except ValueError:
+        return None
+    zone = timezone.utc if stamp.tzinfo is not None else None
+    delta = stamp - datetime(1970, 1, 1, tzinfo=zone)
+    return ("iso8601" if zone else "iso8601_local"), delta // timedelta(milliseconds=1)
+
+
+def _import_clock(logs: list[LogLineEvent]) -> str:
+    # Preserve the entire ordinal timeline if any timestamp is missing,
+    # ambiguous or out of order. Never mix line numbers with elapsed time.
+    basis = "ordinal"
+    times = []
+    for log in logs:
+        point = _log_time(log.raw_line)
+        if point is None or (times and (point[0] != basis or point[1] < times[-1])):
+            return "ordinal"
+        basis, ms = point
+        times.append(ms)
+    for i, ms in enumerate(times):
+        logs[i] = replace(logs[i], ts_ms=ms - times[0])
+    return basis
+
+
 class ScopeFlightRecorder:
     """按块读取两个输出流；无 stdin_text 时保留打开的 stdin 以观测等待输入。"""
 
@@ -391,6 +441,9 @@ class ScopeFlightRecorder:
             input_thread.start()
 
         def pulse() -> None:
+            # Pipe readers can still be draining after the process has exited.
+            if pulses and not pulses[-1].alive:
+                return
             ts = elapsed()
             try:
                 sample = self.probe.sample(process.pid, ts)
@@ -459,12 +512,15 @@ class ScopeFlightRecorder:
                 thread.join(timeout=0.2)
         logs.sort(key=lambda event: event.ts_ms)
         duration = elapsed()
-        final_phase = phase or (SignalPhase.STALLED_DRIFT if timed_out else SignalPhase.SETTLED_DONE)
+        failed = timed_out or process.returncode != 0
+        final_phase = phase or (SignalPhase.STALLED_DRIFT if failed else SignalPhase.SETTLED_DONE)
+        # Duration includes draining and cleanup. The first observed exit does not.
+        outcome_ms = pulses[-1].ts_ms if final_phase == SignalPhase.SETTLED_DONE else duration
         return self._finish(EpisodeBundle(
             EpisodeMeta(episode_id, tier, track, software, log_format, timed_out,
                         final_phase, duration, len(logs), "command"),
             tuple(pulses), tuple(logs),
-            self._truth(final_phase, process.returncode, duration, extra_truth, timed_out=timed_out),
+            self._truth(final_phase, process.returncode, outcome_ms, extra_truth, timed_out=timed_out),
         ), out_dir)
 
     def ingest_log_file(
@@ -472,6 +528,7 @@ class ScopeFlightRecorder:
         software: str, log_format: str, expected_phase: SignalPhase | str,
         out_dir: str | Path | None = None, max_lines: int = 2000,
         long_lived: bool = False, extra_truth: Mapping[str, Any] | None = None,
+        exit_code: int | None = None,
     ) -> EpisodeBundle:
         path = Path(log_path)
         if path.suffix.lower() not in {".log", ".txt", ".jsonl", ".json", ".out", ".err", ".csv"}:
@@ -480,6 +537,8 @@ class ScopeFlightRecorder:
         phase = SignalPhase(expected_phase)
         if type(max_lines) is not int or max_lines <= 0:
             raise ValueError("max_lines 必须是正整数")
+        if exit_code is not None and type(exit_code) is not int:
+            raise ValueError("exit_code 必须为整数或 None")
         parser = _LogFrames(errors="strict")
         logs: list[LogLineEvent] = []
         with path.open("rb") as handle:
@@ -488,15 +547,16 @@ class ScopeFlightRecorder:
                 if b"\x00" in block:
                     raise ValueError("日志含二进制 NUL，拒绝导入")
                 for line, carriage in parser.feed(block, final=not block):
-                    # 存量日志没有进程时间证据，采用事件序号作为相对毫秒。
                     logs.append(LogLineEvent(len(logs), "file", line, "import", carriage))
                     if len(logs) >= max_lines:
                         break
                 if not block:
                     break
-        duration = max(0, len(logs) - 1)
+        basis = _import_clock(logs)
+        duration = logs[-1].ts_ms if logs else 0
+        truth = self._truth(phase, exit_code, duration, {**(extra_truth or {}), "time_basis": basis})
         return self._finish(EpisodeBundle(
             EpisodeMeta(episode_id, tier, track, software, log_format, long_lived, phase,
                         duration, len(logs), "log_file"),
-            (), tuple(logs), self._truth(phase, None, duration, extra_truth),
+            (), tuple(logs), truth,
         ), out_dir)

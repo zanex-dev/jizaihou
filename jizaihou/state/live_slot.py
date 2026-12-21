@@ -65,6 +65,7 @@ def _to_json_safe(
     _seen: set[int] | None = None,
     _depth: int = 0,
     _max_depth: int = 16,
+    _meta: dict[str, Any] | None = None,
 ) -> Any:
     """Convert arbitrary runtime Python objects into JSON-serializable structures."""
     if value is None or isinstance(value, (bool, int, str)):
@@ -74,21 +75,25 @@ def _to_json_safe(
             return value
         return str(value)
     if isinstance(value, Enum):
-        return _to_json_safe(value.value, _seen=_seen, _depth=_depth + 1, _max_depth=_max_depth)
+        return _to_json_safe(value.value, _seen=_seen, _depth=_depth + 1, _max_depth=_max_depth, _meta=_meta)
 
     if _depth >= _max_depth:
+        if _meta is not None:
+            _meta["truncated"] = True
         return "<max-depth>"
 
     seen = set() if _seen is None else _seen
     obj_id = id(value)
     if obj_id in seen:
+        if _meta is not None:
+            _meta["truncated"] = True
         return "<circular>"
 
     if isinstance(value, Mapping):
         seen.add(obj_id)
         try:
             return {
-                str(k): _to_json_safe(v, _seen=seen, _depth=_depth + 1, _max_depth=_max_depth)
+                str(k): _to_json_safe(v, _seen=seen, _depth=_depth + 1, _max_depth=_max_depth, _meta=_meta)
                 for k, v in value.items()
             }
         finally:
@@ -98,7 +103,7 @@ def _to_json_safe(
         seen.add(obj_id)
         try:
             return [
-                _to_json_safe(item, _seen=seen, _depth=_depth + 1, _max_depth=_max_depth)
+                _to_json_safe(item, _seen=seen, _depth=_depth + 1, _max_depth=_max_depth, _meta=_meta)
                 for item in value
             ]
         finally:
@@ -108,7 +113,7 @@ def _to_json_safe(
         seen.add(obj_id)
         try:
             items = [
-                _to_json_safe(item, _seen=seen, _depth=_depth + 1, _max_depth=_max_depth)
+                _to_json_safe(item, _seen=seen, _depth=_depth + 1, _max_depth=_max_depth, _meta=_meta)
                 for item in value
             ]
             return sorted(items, key=repr)
@@ -127,6 +132,7 @@ def _to_json_safe(
                     _seen=seen,
                     _depth=_depth + 1,
                     _max_depth=_max_depth,
+                    _meta=_meta,
                 )
             return result
         finally:
@@ -137,7 +143,7 @@ def _to_json_safe(
         seen.add(obj_id)
         try:
             return _to_json_safe(
-                to_dict_fn(), _seen=seen, _depth=_depth + 1, _max_depth=_max_depth
+                to_dict_fn(), _seen=seen, _depth=_depth + 1, _max_depth=_max_depth, _meta=_meta
             )
         finally:
             seen.discard(obj_id)
@@ -146,7 +152,7 @@ def _to_json_safe(
         seen.add(obj_id)
         try:
             return {
-                k: _to_json_safe(v, _seen=seen, _depth=_depth + 1, _max_depth=_max_depth)
+                k: _to_json_safe(v, _seen=seen, _depth=_depth + 1, _max_depth=_max_depth, _meta=_meta)
                 for k, v in vars(value).items()
                 if not k.startswith("_")
             }
@@ -277,11 +283,12 @@ class ObjectGraphResolver:
                 raise ObjectAddressError(
                     f"Key '{segment.name}' not found while resolving '{full_path}'"
                 )
-            if hasattr(current, segment.name):
+            try:
                 return getattr(current, segment.name)
-            raise ObjectAddressError(
-                f"Attribute '{segment.name}' not found on {type(current).__name__} in '{full_path}'"
-            )
+            except AttributeError as exc:
+                raise ObjectAddressError(
+                    f"Attribute '{segment.name}' not found on {type(current).__name__} in '{full_path}'"
+                ) from exc
 
         if isinstance(segment, _IndexSegment):
             if isinstance(current, Mapping):
@@ -764,6 +771,7 @@ class LiveStateSlot:
         table: Mapping[str, Any] | None = None,
         max_history: int = 50,
         commit_hook: Callable[[Any], Any] | None = None,
+        history_hooks: Mapping[str, Callable[[Any, str], bool]] | None = None,
         dispatch_hook: Callable[[Callable[[], Any]], Any] | None = None,
         audit_callback: Callable[[str, Mapping[str, Any]], Any] | None = None,
     ) -> None:
@@ -778,6 +786,10 @@ class LiveStateSlot:
         self._rev = 1
         self._max_history = max_history
         self._commit_hook = commit_hook
+        self._history_hooks = dict(history_hooks or {})
+        for path, hook in self._history_hooks.items():
+            if not isinstance(path, str) or path in ("", ".") or not callable(hook):
+                raise ValueError("history_hooks must map field paths to callables")
         self._dispatch_hook = dispatch_hook
         self._lock = threading.RLock()
         self._resolver = ObjectGraphResolver()
@@ -1321,12 +1333,9 @@ class LiveStateSlot:
             effective_path = resolved_path if resolved_path else "."
             target_root, sub_path = self._resolve_target_root(effective_path)
             value = self._resolver.inspect(target_root, sub_path)
-            return {
-                "slot_id": self._slot_id,
-                "rev": self._rev,
-                "path": effective_path,
-                "value": _to_json_safe(value),
-            }
+            result = {"slot_id": self._slot_id, "rev": self._rev, "path": effective_path}
+            result["value"] = _to_json_safe(value, _meta=result)
+            return result
 
         return self._run_in_dispatch(_do_inspect)
 
@@ -1335,6 +1344,7 @@ class LiveStateSlot:
         def _do_inspect_many() -> dict[str, Any]:
             values: dict[str, Any] = {}
             errors: dict[str, str] = {}
+            meta = {}
             for raw in paths:
                 key = str(raw)
                 try:
@@ -1342,7 +1352,7 @@ class LiveStateSlot:
                     effective_path = resolved_path if resolved_path else "."
                     target_root, sub_path = self._resolve_target_root(effective_path)
                     val = self._resolver.inspect(target_root, sub_path)
-                    values[key] = _to_json_safe(val)
+                    values[key] = _to_json_safe(val, _meta=meta)
                 except Exception as exc:
                     errors[key] = str(exc)
             return {
@@ -1350,6 +1360,7 @@ class LiveStateSlot:
                 "rev": self._rev,
                 "values": values,
                 "errors": errors,
+                **meta,
             }
 
         return self._run_in_dispatch(_do_inspect_many)
@@ -1644,6 +1655,29 @@ class LiveStateSlot:
             except Exception as audit_exc:
                 exc.add_note(f"Failure audit callback raised {type(audit_exc).__name__}")
 
+    def _apply_host_history(self, record: _UndoRecord, *, reverse: bool) -> None:
+        """Run the host's own history entry, never replay an assignment after a refusal."""
+        root, path = self._resolve_target_root(record.path)
+        action = "undo" if reverse else "redo"
+        current, target = (record.after, record.before) if reverse else (record.before, record.after)
+
+        def matches(expected: Any) -> bool:
+            actual = self._resolver.inspect(root, path)
+            return type(actual) is type(expected) and actual == expected
+
+        if not matches(current):
+            raise ReadOnlyAddressError(f"Cannot {action}: host value changed at {record.path}")
+        try:
+            applied = self._history_hooks[record.path](self._root, action)
+            if applied is True and matches(target):
+                return
+            if applied is not False or not matches(current):
+                raise RuntimeError(f"Host {action} did not confirm the expected state at {record.path}")
+        except BaseException as exc:
+            self._assignment_failed(record.path, exc)
+            raise
+        raise ReadOnlyAddressError(f"Host declined {action} at {record.path}")
+
     def _apply_record(self, record: _UndoRecord, *, reverse: bool) -> None:
         """Apply an undo/redo record in-place."""
         _resolved, entry = self._resolve_alias(record.path)
@@ -1651,6 +1685,9 @@ class LiveStateSlot:
         if record.kind == "root":
             self._root = record.before if reverse else record.after
         elif record.kind == "assign":
+            if record.existed and record.path in self._history_hooks:
+                self._apply_host_history(record, reverse=reverse)
+                return
             target_root, sub_path = self._resolve_target_root(record.path)
             if reverse:
                 if record.existed:
@@ -1728,6 +1765,10 @@ class LiveStateSlot:
 
         return self._run_in_dispatch(_do_redo)
 
+    @property
+    def commit_mode(self) -> str:
+        return "hook" if self._commit_hook is not None else "none"
+
     def commit(self) -> dict[str, Any]:
         """Invoke the optional commit_hook on the current runtime root."""
         def _do_commit() -> dict[str, Any]:
@@ -1735,7 +1776,8 @@ class LiveStateSlot:
             return {
                 "slot_id": self._slot_id,
                 "rev": self._rev,
-                "committed": True,
+                "commit_mode": self.commit_mode,
+                "committed": self._commit_hook is not None,
                 "result": _to_json_safe(hook_result),
             }
 

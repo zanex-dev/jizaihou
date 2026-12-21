@@ -41,6 +41,10 @@ def register_trainer_write_plugin(workbench):
 
     def resolve(target):
         target = text(target)
+        if getattr(workbench, "cdp_owner", None) is not None:
+            page = engine.cdp_slot(target)
+            if page is not None:
+                return target, page
         mounted = slots()
         handle = engine.get_target(target)
         sid = target if target in mounted else handle.slot_id if handle else target
@@ -262,11 +266,13 @@ def register_trainer_write_plugin(workbench):
             return dict(target=sid, inspect_only=slot.inspect_only)
         sid, slot = authorize(request, sid)
         params = {k: v for k, v in body.items() if k != "target"}
+        if "expected_rev" in params and type(params["expected_rev"]) is not int:
+            raise HttpJsonError(400, "invalid_expected_rev")
         if action == "mutate":
             path = text(body.get("path"))
             kind = params.pop("value_type", None)
             if kind is not None:
-                if not isinstance(kind, str) or not re.fullmatch(r"[iu](8|16|32|64)|f32|f64|bytes:[1-9][0-9]*", kind):
+                if not isinstance(kind, str) or not re.fullmatch(r"[iu](8|16|32|64)|f32|f64|ruby_fixnum|v8_smi|bytes:[1-9][0-9]*", kind):
                     raise HttpJsonError(400, "invalid_value_type")
                 if getattr(slot, "slot_type", "") == "native" and path in slot.table["entries"]:
                     if slot.inspect(path)["value_type"] != kind:
@@ -277,8 +283,6 @@ def register_trainer_write_plugin(workbench):
                     raise HttpJsonError(400, "value_type_mismatch")
             if type(params.get("dry_run", False)) is not bool:
                 raise HttpJsonError(400, "invalid_dry_run")
-            if "expected_rev" in params and type(params["expected_rev"]) is not int:
-                raise HttpJsonError(400, "invalid_expected_rev")
             if "value" not in params:
                 raise HttpJsonError(400, "value_required")
         if action == "freeze":
@@ -346,7 +350,7 @@ def register_trainer_write_plugin(workbench):
 
     allowed = {"arm": {"target"}, "disarm": {"target"}, "toggle-writable": {"target", "writable", "confirm"},
                "mutate": {"target", "path", "value", "value_type", "expected_rev", "dry_run"},
-               "undo": {"target"}, "redo": {"target"}, "commit": {"target"},
+               "undo": {"target", "expected_rev"}, "redo": {"target", "expected_rev"}, "commit": {"target", "expected_rev"},
                "freeze": {"target", "path", "value", "interval_ms", "rule_id"}, "unfreeze": {"target", "rule_id"},
                "watch": {"target", "watch_path", "op", "threshold", "action_path", "action_value", "action_command", "action_args", "interval_ms", "cooldown_sec", "max_triggers", "rule_id"},
                "unwatch": {"target", "rule_id"},
@@ -363,6 +367,10 @@ def register_trainer_write_plugin(workbench):
             with lock:
                 if closed:
                     raise HttpJsonError(503, "trainer_write_stopped")
+                owner = getattr(workbench, "cdp_owner", None)
+                if owner and action == "arm" and request.token_role == "admin":
+                    with engine.cdp_scope(owner):
+                        return dispatch(request, action, body, parse_qs(parsed.query))
                 result = dispatch(request, action, body, parse_qs(parsed.query))
                 return result if action == "arm" else _redact(result)
         except HttpJsonError:

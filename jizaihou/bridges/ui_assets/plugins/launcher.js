@@ -18,32 +18,141 @@ export function activate(ctx) {
     const field = (parent, title, value = '', tag = 'input') => { const label = node('label', title), input = node(tag); input.value = value; label.append(input); parent.append(label); return input; };
     const button = (parent, title, fn) => { const el = node('button', title); el.onclick = () => run(fn); parent.append(el); return el; };
     const cdp = section('CDP 发现与挂载'), ports = field(cdp, '本地端口（逗号分隔）', '9222,9229'), targets = node('div'); cdp.append(targets);
+    let startStatus;
+    const pageButtons = [];
+    const supports = (method, path) => ctx.manifest.api_routes?.some(r => r.method === method && r.path === '/api/launcher/cdp/' + path);
+    const reuse = supports('GET', 'status') && supports('POST', 'connection');
+    let connection = {}, changing = false, pollVersion = 0, timer, revision = 0, scanVersion = 0;
+    let mounted = '', scan, advanced, output, confirmSlot;
+    const reset = () => {
+      revision++; arm = ''; armedTarget = ''; armedUntil = 0;
+      if (output) output.textContent = '';
+      if (confirmSlot) confirmSlot.value = '';
+    };
+    const paused = () => changing || ['pending', 'suspect'].includes(connection.state);
+    if (reuse) {
+      const bar = node('div'), status = node('p'), info = node('p');
+      bar.className = 'jz-connection'; status.setAttribute('role', 'status');
+      cdp.append(status, info, bar);
+      const labels = {closed: '未连接', pending: '请在目标浏览器中确认', connected: '已连接', suspect: '等待复核，页面操作已暂停'};
+      const reasons = {connection_refused: '连接被拒绝或已断开', consent_timeout: '确认超时', disconnected: '连接已断开',
+        expired: '连接已到期', probe_timeout: '心跳超时', released: '任务已结束', host_closed: '宿主已停止'};
+      const render = () => {
+        const {state, last_response_age_s: age, rtt_ms: rtt, remaining_s: left, reason} = connection;
+        status.textContent = [labels[state] || '正在读取连接状态', reasons[reason]].filter(Boolean).join(' · ');
+        if (!admin) return;
+        info.textContent = [age == null ? '暂无响应记录' : '最近响应 ' + age + ' 秒前',
+          rtt == null ? '' : '往返 ' + rtt + ' ms',
+          left == null ? '' : '保活剩余 ' + Math.floor(left / 60) + ' 分 ' + left % 60 + ' 秒',
+          state === 'connected' && !connection.keepalive_available ? '保活插件未启用' : ''].filter(Boolean).join(' · ');
+        connect.hidden = portLabel.hidden = state !== 'closed';
+        stop.hidden = !state || state === 'closed';
+        stop.textContent = state === 'pending' ? '取消' : '立即断开';
+        hold.hidden = durationLabel.hidden = state !== 'connected' || left != null;
+        release.hidden = left == null || state !== 'connected';
+        connect.disabled = stop.disabled = release.disabled = changing;
+        duration.disabled = hold.disabled = changing || !connection.keepalive_available;
+        scan.disabled = paused();
+        advanced.disabled = paused();
+        for (const action of pageButtons) action.disabled = paused();
+      };
+      const apply = next => {
+        if (connection.connection_id !== next.connection_id || connection.state !== next.state) {
+          reset(); scanVersion++; targets.replaceChildren(); notice.textContent = '';
+          if (mounted && connection.connection_id !== next.connection_id) {
+            if (ctx.target.get() === mounted) ctx.target.set('');
+            mounted = '';
+          }
+        }
+        connection = next;
+        render();
+      };
+      const change = async body => {
+        if (changing || disposed) return;
+        changing = true; pollVersion++; render();
+        try {
+          const next = await api('launcher/cdp/connection', body);
+          if (!disposed) apply(next);
+        } finally {
+          changing = false;
+          if (!disposed) render();
+        }
+      };
+      let connect, stop, hold, release, duration, portLabel, durationLabel;
+      if (admin) {
+        portLabel = node('label', '连接端口');
+        const port = node('input'); port.type = 'number'; port.min = 1; port.max = 65535; port.value = '9222';
+        portLabel.append(port); bar.append(portLabel);
+        connect = button(bar, '连接浏览器', () => {
+          if (!Number.isInteger(+port.value) || +port.value < 1 || +port.value > 65535) throw new Error('请输入有效的本地端口');
+          return change({action: 'connect', port: +port.value});
+        });
+        connect.title = '支持 Chrome、Edge 及兼容 CDP 的浏览器，需先开启本机调试';
+        durationLabel = node('label', '保活时长（分钟）');
+        duration = node('input'); duration.type = 'number'; duration.min = 1; duration.value = '60';
+        durationLabel.append(duration); bar.append(durationLabel);
+        const keep = seconds => change({action: 'keepalive', connection_id: connection.connection_id, hold_s: seconds});
+        hold = button(bar, '保持连接', () => {
+          if (!Number.isInteger(+duration.value) || +duration.value < 1) throw new Error('请输入正整数分钟数');
+          return keep(+duration.value * 60);
+        });
+        release = button(bar, '关闭保活', () => keep(0));
+        stop = button(bar, '立即断开', () => change({action: 'disconnect', connection_id: connection.connection_id}));
+      }
+      const poll = async () => {
+        if (disposed) return;
+        try {
+          if (!document.hidden && !changing) {
+            const version = pollVersion, next = await api('launcher/cdp/status');
+            if (!disposed && version === pollVersion) apply(next);
+          }
+        } catch (e) {
+          if (!disposed && e.name !== 'AbortError') status.textContent = '暂时无法读取连接状态';
+        } finally {
+          if (!disposed) timer = setTimeout(poll, connection.state === 'pending' ? 1000 : 3000);
+        }
+      };
+      startStatus = () => { render(); poll(); };
+    }
     const slotId = admin ? field(cdp, '新槽位 ID', 'browser') : null;
-    button(cdp, '扫描本地 CDP', async () => {
-      const result = await api('launcher/cdp/targets?' + new URLSearchParams({ports: ports.value, timeout: '0.5'})); if (disposed) return;
+    scan = button(cdp, '扫描本地 CDP', async () => {
+      if (paused()) return;
+      const version = ++scanVersion;
+      const result = await api('launcher/cdp/targets?' + new URLSearchParams({ports: ports.value, timeout: '0.5'}));
+      if (disposed || version !== scanVersion || (result.connection_id && result.connection_id !== connection.connection_id)) return;
       targets.replaceChildren();
       for (const item of result.diagnostics || []) targets.append(node('p', item.reason_code + ' · ' + item.host_hint));
       for (const item of result.targets) {
-        const row = node('p', (item.title || 'CDP') + ' · ' + item.ws_url); targets.append(row);
+        const row = node('p', (item.title || 'CDP') + (item.ws_url ? ' · ' + item.ws_url : '')); targets.append(row);
         if (admin) button(row, '挂为虚拟槽位', async () => {
-          const result = await api('launcher/cdp/mount', {slot_id: slotId.value, ws_url: item.ws_url});
-          if (!disposed) { ctx.target.set(result.slot_id); notice.textContent = '已挂载，请切换至 Trainer / Trace'; }
+          if (paused() || version !== scanVersion) return;
+          const before = revision;
+          const page = item.target_ref ? {connection_id: result.connection_id, target_ref: item.target_ref} : {ws_url: item.ws_url};
+          const bound = await api('launcher/cdp/mount', {slot_id: slotId.value, ...page});
+          if (disposed || version !== scanVersion || before !== revision) return;
+          mounted = item.target_ref ? bound.slot_id : '';
+          ctx.target.set(bound.slot_id);
+          notice.textContent = mounted ? '已挂载 ' + mounted + '，求值前请布防并确认槽位' : '已挂载，请切换至 Trainer / Trace';
         });
       }
       if (!result.targets.length) targets.append(node('p', '未发现可用的本地目标'));
     });
     if (admin) {
-      const advanced = node('details'); advanced.append(node('summary', '受控 JS 求值')); cdp.append(advanced);
-      const expression = field(advanced, '表达式（≤4096 字符）', '', 'textarea'), confirm = field(advanced, '手输槽位 ID 确认'), output = node('pre'); advanced.append(output);
+      advanced = node('details'); advanced.append(node('summary', '受控 JS 求值')); cdp.append(advanced);
+      const expression = field(advanced, '表达式（≤4096 字符）', '', 'textarea');
+      confirmSlot = field(advanced, '手输槽位 ID 确认'); output = node('pre'); advanced.append(output);
       expression.maxLength = 4096;
-      button(advanced, '布防当前目标 60s', async () => {
-        const selected = ctx.target.get(), result = await api('trainer/write/arm', {target: selected});
-        if (!disposed && selected === ctx.target.get()) { arm = result.arm_token; armedTarget = selected; armedUntil = Date.now() + result.expires_in * 1000; notice.textContent = '已布防 60s'; }
-      });
-      button(advanced, '确认并求值', async () => {
-        const selected = ctx.target.get(), result = await api('launcher/cdp/eval', {target: selected, expression: expression.value, confirm: confirm.value}, true);
-        if (!disposed && selected === ctx.target.get()) output.textContent = JSON.stringify(result, null, 2);
-      });
+      pageButtons.push(button(advanced, '布防当前目标 60s', async () => {
+        const before = revision, selected = ctx.target.get(), result = await api('trainer/write/arm', {target: selected});
+        if (!disposed && before === revision && selected === ctx.target.get()) {
+          arm = result.arm_token; armedTarget = selected; armedUntil = Date.now() + result.expires_in * 1000; notice.textContent = '已布防 60s';
+        }
+      }));
+      pageButtons.push(button(advanced, '确认并求值', async () => {
+        const before = revision, selected = ctx.target.get();
+        const result = await api('launcher/cdp/eval', {target: selected, expression: expression.value, confirm: confirmSlot.value}, true);
+        if (!disposed && before === revision && selected === ctx.target.get()) output.textContent = JSON.stringify(result, null, 2);
+      }));
     }
     const python = section('Python 零补丁启动'), list = node('div');
     const refresh = async () => {
@@ -82,8 +191,9 @@ export function activate(ctx) {
         if (!disposed) notice.textContent = '已保存至 CT：' + result.app_name;
       });
     } else trace.append(node('p', '蒸馏、启动和求值需要管理员权限'));
-    const offTarget = ctx.target.onChange(() => { arm = ''; armedTarget = ''; armedUntil = 0; notice.textContent = '目标已切换，请重新布防'; });
+    const offTarget = ctx.target.onChange(() => { reset(); notice.textContent = '目标已切换，请重新布防'; });
+    startStatus?.();
     run(refresh);
-    return () => { disposed = true; arm = ''; controller.abort(); offTarget(); host.classList.remove('jz-launcher'); host.replaceChildren(); };
+    return () => { disposed = true; arm = ''; clearTimeout(timer); controller.abort(); offTarget(); host.classList.remove('jz-launcher'); host.replaceChildren(); };
   }});
 }

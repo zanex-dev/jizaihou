@@ -10,6 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Local app integration
+
+- Run `python -m jizaihou.cli trainer demo` to compare two fields in a temporary farm. The [C# walkthrough](docs/JRP_PROTOCOL_QUICKSTART.md) and [checker](tools/check_jrp.py) cover a host with just a handshake and a root read.
+- The workbench and MCP can compare individual fields from a single root snapshot per sample. A missing field, a truncated response and a JSON null have distinct results.
+- The Python wheel now includes the workbench assets. Browser connection reuse is opt-in. An [optional plugin](docs/connection_keepalive.md) can also keep an existing browser or JRP event connection active.
+- [Log imports](docs/signal_observation.md) distinguish recorded timestamps from line order. Live observation retains the first confirmed process exit.
+
 ### Fixed & CI
 - **Cross-Platform CI & Deterministic Test Stability (`jizaihou/bridges/web_ui.py`, `tests/`)**:
   - Resolved Windows 8.3 short temp paths and Linux platform/`WINFUNCTYPE` mocks in web/CI tests.

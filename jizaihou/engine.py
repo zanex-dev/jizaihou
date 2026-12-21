@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+from collections import ChainMap
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
+from copy import deepcopy
+from dataclasses import replace
+import re
 from pathlib import Path
 import sys
 import threading
@@ -34,7 +39,9 @@ from jizaihou.backends import (
 )
 from jizaihou.channels.base import ChannelDriver
 from jizaihou.channels.tier0_programmatic import Tier0ProgrammaticDriver
-from jizaihou.channels.tier1_cdp import LoopbackCdpClient, Tier1CdpDriver
+from jizaihou.channels.tier1_cdp import LoopbackCdpClient, Tier1CdpDriver, SUPPORTED_CDP_OPERATIONS
+from jizaihou.cdp_connections import CdpConnections
+from jizaihou.connections import ConnectionManager
 from jizaihou.channels.tier1_com import Tier1ComDriver
 from jizaihou.channels.tier2_uia import Tier2SemanticUiaDriver, UiaBackend
 from jizaihou.channels.tier3_visual import (
@@ -99,6 +106,17 @@ _STATE_ROOT_UNSET = object()
 _CDP_SLOT_CLS = CdpVirtualStateSlot
 
 
+def _same_reading(left: Any, right: Any) -> bool:
+    """Compare JSON values without treating booleans as numeric 0 and 1."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_same_reading(v, right[k]) for k, v in left.items())
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_same_reading(a, b) for a, b in zip(left, right))
+    return left == right
+
+
 def _enumerate_win32_windows(probe: WindowProbe) -> list[dict[str, Any]]:
     if sys.platform != "win32":
         return []
@@ -130,6 +148,24 @@ def _enumerate_win32_windows(probe: WindowProbe) -> list[dict[str, Any]]:
     return results
 
 
+class _BrowserSlots(Mapping):
+    """Expose only the current caller's pages to the existing state driver."""
+    def __init__(self, engine):
+        self.engine = engine
+
+    def __getitem__(self, key):
+        slot = self.engine.cdp_slot(key)
+        if slot is None:
+            raise KeyError(key)
+        return slot
+
+    def __iter__(self):
+        return iter(self.engine._browser_slots.get(self.engine.cdp_connections.owner, {}).copy())
+
+    def __len__(self):
+        return len(self.engine._browser_slots.get(self.engine.cdp_connections.owner, {}))
+
+
 class JizaiEngine:
     """High-level facade uniting kernel, security gate, waterfall router, and compiler."""
 
@@ -138,6 +174,7 @@ class JizaiEngine:
         home: str | Path | None = None,
         *,
         load_plugins: bool = True,
+        cdp_reuse: bool = False,
         drivers: Sequence[ChannelDriver] | None = None,
         probe: WindowProbe | None = None,
         capture_backend: CaptureBackend | None = None,
@@ -168,10 +205,14 @@ class JizaiEngine:
         self.python_launcher = PythonZeroPatchLauncher(home=self.kernel.home)
         self.pid_attacher = PythonLivePidAttacher(home=self.kernel.home)
         self.cdp_scanner = CdpPortScanner()
+        self._browser_slots = {}
+        self._cdp_action = ContextVar("cdp_action", default=None)
+        self.cdp_connections = CdpConnections(self.kernel, retire=self._retire_browser) if cdp_reuse else None
+        self.connections = self.cdp_connections or ConnectionManager(self.kernel)
         self.cdp_sessions: dict[str, PersistentCdpSession] = {}
         self.adapter_emitter = JrpAdapterEmitter()
         self.managed_processes: dict[str, ManagedTargetProcess] = {}
-        self._watch_baselines: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
+        self._watch_baselines: dict[tuple[str, str, tuple[str, ...]], dict[str, Any]] = {}
         self.signal_sessions: dict[str, LiveSignalSession] = {}
         self._signal_lock = threading.RLock()
         self._signal_guards = {}
@@ -248,12 +289,12 @@ class JizaiEngine:
             if drivers is not None
             else (
                 Tier0RealityProtocolDriver(
-                    slots=self.state_slots,
+                    slots=ChainMap(self.state_slots, _BrowserSlots(self)) if cdp_reuse else self.state_slots,
                     client=self.jrp_client,
                     discovery=self.slot_discovery,
                 ),
                 Tier0ProgrammaticDriver(),
-                Tier1CdpDriver(client=self.cdp_client),
+                Tier1CdpDriver(client=self.cdp_client, binding=self._cdp_action.get),
                 Tier1ComDriver(),
                 Tier2SemanticUiaDriver(backend=self.uia_backend),
                 Tier3VisualFallbackDriver(
@@ -572,6 +613,13 @@ class JizaiEngine:
                     self._auto_session_targets.discard(target_id)
 
     def close_target(self, target_id: str) -> dict[str, Any]:
+        if self.cdp_connections:
+            owner = self.cdp_connections.owner
+            with self._target_lock:
+                page = self._browser_slots.get(owner, {}).pop(target_id, None)
+            if page:
+                page.close()
+                return {"target_id": target_id, "ok": True}
         self.ooda.stop_for_target(target_id=target_id)
         with self._provider_lock, self._target_lock:
             target = self.targets.pop(target_id, None)
@@ -734,7 +782,7 @@ class JizaiEngine:
             if target in self.state_slots:
                 res = self.state_slots[target].inspect(path)
                 actual = res.get("value")
-                return actual == expected_val, {"path": path, "expected": expected_val, "actual": actual}
+                return _same_reading(actual, expected_val), {"path": path, "expected": expected_val, "actual": actual}
             endpoint = str(expect.get("endpoint") or intent.params.get("endpoint") or "")
             if not endpoint and target:
                 ann = self.slot_discovery.resolve(target)
@@ -742,13 +790,12 @@ class JizaiEngine:
                     endpoint = ann.endpoint
             if not endpoint:
                 return False, {"error": f"No JRP slot or endpoint found for target {target!r}"}
-            res = self.jrp_client.inspect(
-                endpoint,
-                path,
+            res = self.jrp_client.read_state(
+                endpoint, "jrp.inspect", {"path": path},
                 auth_token=str(expect.get("auth_token") or intent.params.get("auth_token") or "") or None,
             )
             actual = res.get("value")
-            return actual == expected_val, {"path": path, "expected": expected_val, "actual": actual}
+            return _same_reading(actual, expected_val), {"path": path, "expected": expected_val, "actual": actual}
 
         def _probe_uia_presence(
             intent: ActionIntent, receipt: ActionReceipt, expect: Mapping[str, Any], *, want_present: bool
@@ -825,6 +872,7 @@ class JizaiEngine:
 
     def close(self) -> None:
         errors: list[Exception] = []
+        self.connections.close()
         self.ooda.close()
         self.kernel.providers.remove_listener(self.refresh_providers)
         retiring: list[Any] = []
@@ -1463,6 +1511,43 @@ class JizaiEngine:
         self._close_retired_slots(retiring, extra_sessions=orphan_cdps)
         return {"detached": True, "slot_ids": matched_ids, "target": pid_or_slot_id}
 
+    def cdp_scope(self, owner):
+        if not self.cdp_connections:
+            raise RuntimeError("Browser reuse disabled")
+        return self.cdp_connections.scope(owner)
+
+    def cdp_slot(self, name):
+        if self.cdp_connections:
+            with self._target_lock:
+                return self._browser_slots.get(self.cdp_connections.owner, {}).get(name)
+        return None
+
+    def _retire_browser(self, browser):
+        with self._target_lock:
+            for owner, slots in tuple(self._browser_slots.items()):
+                for key, slot in tuple(slots.items()):
+                    if slot._session.browser is browser:
+                        del slots[key]
+                if not slots:
+                    del self._browser_slots[owner]
+
+    def mount_cdp_page(self, connection_id, target_ref, slot_id):
+        manager = self.cdp_connections
+        if not manager or manager.owner is None:
+            raise PermissionError("Missing browser task")
+        if not isinstance(slot_id, str) or not re.fullmatch(r"[\w.-]{1,128}", slot_id):
+            raise ValueError("Invalid slot")
+        page = manager.bind(manager.owner, connection_id, target_ref)
+        with self._provider_lock, self._target_lock:
+            slots = self._browser_slots.setdefault(manager.owner, {})
+            if self._closed or not page.connected or slot_id in self.state_slots or slot_id in self.targets:
+                raise ValueError("Unavailable slot")
+            if slot_id in slots or any(s._session is page for s in slots.values()):
+                raise ValueError("Slot or page already mounted")
+            slot = CdpVirtualStateSlot(slot_id, session=page, root_expr="globalThis")
+            slots[slot_id] = slot
+            return slot
+
     def discover_cdp_targets(
         self,
         ports: Sequence[int] | None = None,
@@ -1470,6 +1555,9 @@ class JizaiEngine:
         timeout: float = 0.5,
         devtools_active_port: str | Path | None = None,
     ) -> list[dict[str, Any]]:
+        if self.cdp_connections:
+            return self.cdp_scanner.scan(ports=ports, timeout=timeout,
+                                         devtools_active_port=devtools_active_port, allow_browser_ws=False)
         if devtools_active_port is not None:
             return self.cdp_scanner.scan(ports=ports, timeout=timeout, devtools_active_port=devtools_active_port)
         if ports is None:
@@ -1551,9 +1639,11 @@ class JizaiEngine:
         endpoint: str | None = None,
         auth_token: str | None = None,
     ) -> dict[str, Any]:
-        norm_paths = [str(p).strip() for p in paths if str(p).strip()]
+        norm_paths = list(dict.fromkeys(str(p).strip() for p in paths if str(p).strip()))
         if not norm_paths:
             raise ValueError("paths must contain at least one non-empty path")
+
+        sample_meta = {}
 
         def _sample() -> tuple[dict[str, Any], dict[str, str]]:
             params: dict[str, Any] = {"paths": list(norm_paths)}
@@ -1572,6 +1662,12 @@ class JizaiEngine:
             if not receipt.ok:
                 raise RuntimeError(receipt.error or "state_inspect_batch failed")
             out = receipt.output or {}
+            if type(out.get("rev")) is int:
+                sample_meta["rev"] = out["rev"]
+            if out.get("truncated") is True:
+                sample_meta["truncated"] = True
+            if out.get("read_source") == "snapshot":
+                sample_meta["read_source"] = "snapshot"
             values: dict[str, Any] = {}
             errors: dict[str, str] = {}
             items = out.get("items")
@@ -1580,16 +1676,23 @@ class JizaiEngine:
                     if not isinstance(item, Mapping):
                         continue
                     p = str(item.get("path", ""))
-                    if item.get("ok", True) and "error" not in item:
-                        values[p] = item.get("value")
+                    if item.get("ok", True) and "error" not in item and "value" in item:
+                        values[p] = item["value"]
                     else:
                         errors[p] = str(item.get("error") or "inspect error")
             elif isinstance(out.get("values"), Mapping):
                 for p, val in out["values"].items():
                     values[str(p)] = val
+                if isinstance(out.get("errors"), Mapping):
+                    errors.update({str(k): str(v) for k, v in out["errors"].items()})
+            for p in norm_paths:
+                if p in errors:
+                    values.pop(p, None)
+                elif p not in values:
+                    errors[p] = "Path missing from batch response"
             return values, errors
 
-        cache_key = (str(target or endpoint or ""), tuple(norm_paths))
+        cache_key = (str(target or endpoint or ""), str(endpoint or ""), tuple(norm_paths))
         delay = float(sample_delay_sec)
         has_baseline = True
 
@@ -1612,7 +1715,11 @@ class JizaiEngine:
                 before_values = dict(prev)
                 before_errors = {}
 
-        self._watch_baselines[cache_key] = dict(after_values)
+        if after_values and not sample_meta.get("truncated"):
+            # Keep the last good value of each field through temporary read failures.
+            self._watch_baselines[cache_key] = {
+                **self._watch_baselines.get(cache_key, {}), **deepcopy(after_values)
+            }
 
         def _is_num(v: Any) -> bool:
             return isinstance(v, (int, float)) and not isinstance(v, bool)
@@ -1648,7 +1755,7 @@ class JizaiEngine:
             b_val = before_values.get(p)
             a_val = after_values.get(p)
             delta: int | float | None = None
-            if not has_baseline or b_val == a_val:
+            if not has_baseline or p not in before_values or _same_reading(b_val, a_val):
                 status = "unchanged"
                 if _is_num(b_val) and _is_num(a_val):
                     delta = a_val - b_val
@@ -1678,6 +1785,7 @@ class JizaiEngine:
             "changed_count": changed_count,
             "changes": changes,
             "current": after_values,
+            **sample_meta,
         }
 
     def promote_scanned_address(
@@ -2002,8 +2110,21 @@ class JizaiEngine:
         intent: ActionIntent,
         scope: CapabilityScope | None = None,
     ) -> ActionReceipt:
+        routed = intent
+        page = None
+        if self.cdp_connections and intent.operation in SUPPORTED_CDP_OPERATIONS:
+            slot = self.cdp_slot(intent.target)
+            if slot:
+                page = slot._session
+                # Keep the validated loopback host visible to the policy gate.
+                addr = "" if "ws_url" in intent.params else page.ws_url
+                routed = replace(intent, target=page.ws_url, params={**intent.params, "ws_url": addr})
         self.kernel.hooks.emit("before_act", {"intent": intent.to_dict()})
-        receipt = self.router.route(intent, scope=scope)
+        token = self._cdp_action.set((routed.target, page) if page else None)
+        try:
+            receipt = self.router.route(routed, scope=scope)
+        finally:
+            self._cdp_action.reset(token)
         self.kernel.storage.record_receipt(intent, receipt)
         self.kernel.hooks.emit("after_act", {"receipt": receipt.to_dict()})
         return receipt
