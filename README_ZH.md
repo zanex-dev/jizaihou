@@ -3,17 +3,21 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="#demo">试一试</a> · <a href="GUIDE_ZH.md#connect">接入 JRP</a> · <a href="#addons">插件</a> · <a href="docs/README.md#zh">文档</a>
+  <a href="README.md">English</a> · <a href="https://github.com/zanex-dev/jizaihou/blob/caa074f02f005ecc1ff809d7a977d114bfe2e411/README_ZH.md"><strong>📖 阅读原文</strong></a> · <a href="#demo">试一试</a> · <a href="GUIDE_ZH.md#connect">接入 JRP</a> · <a href="#addons">插件</a> · <a href="docs/README.md#zh">文档</a>
 </p>
-
-**自在法是一个通用的软件桥接层。** 应用可以通过 [JRP（自在干涉协议）](docs/JRP_PROTOCOL_QUICKSTART.md#zh) 告诉自在法自己处于什么状态、允许哪些操作。你、AI 助手或其他程序据此决定下一步，再通过自在法执行操作、核对结果。
 
 > **[📖 想先看全貌？阅读原版完整导览 →](https://github.com/zanex-dev/jizaihou/blob/0421f043c3f64946b82c263d18ad88b668a2ce9e/README_ZH.md)**<br/>
 > 从设计取舍一路读到实测和接入。使用新版源码？[按原章节看新版做法](GUIDE_ZH.md)。
 
+**「出门钓鱼前，帮我把鱼饵补到 13 个吧。」**
+
+背包里已经有几个了？还差几个？自在法让 AI 助手先看一眼软件里的数据，在你允许的范围内动手，做完再看看结果。
+
+不用装游戏，也不用连模型。[一条命令就能试试](#demo)。如果你在写自己的软件，可以用 [JRP（自在干涉协议）](docs/JRP_PROTOCOL_QUICKSTART.md#zh) 告诉助手能看到什么、能做什么。
+
 ## 以《星露谷物语》为例
 
-早上 7 点 40 分，你准备出门钓鱼，随口对 AI 助手说：「帮我把背包里的鱼饵补到 13 个。」
+早上 7 点 40 分，你准备出门钓鱼。背包里有 10 个鱼饵，还差 3 个。
 
 假设你写了个模组，通过 JRP 提供背包库存和游戏时间，还加了一个「补充鱼饵」按钮。点一次，就从储物箱里拿 3 个放进背包。
 

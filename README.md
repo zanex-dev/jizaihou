@@ -3,17 +3,21 @@
 </p>
 
 <p align="center">
-  <a href="README_ZH.md">中文</a> · <a href="#demo">Try it</a> · <a href="GUIDE.md#connect">Connect with JRP</a> · <a href="#addons">Plugins</a> · <a href="docs/README.md">Docs</a>
+  <a href="README_ZH.md">中文</a> · <a href="https://github.com/zanex-dev/jizaihou/blob/caa074f02f005ecc1ff809d7a977d114bfe2e411/README.md"><strong>📖 Original README</strong></a> · <a href="#demo">Try it</a> · <a href="GUIDE.md#connect">Connect with JRP</a> · <a href="#addons">Plugins</a> · <a href="docs/README.md">Docs</a>
 </p>
-
-**Jizaihou is a general-purpose software bridge.** Apps can use the [Jizai Reality Protocol (JRP)](docs/JRP_PROTOCOL_QUICKSTART.md) to share their current state and the actions they allow. You, an AI assistant or another program can then decide what to do next and use Jizaihou to act and check the result.
 
 > **[📖 Want the big picture? Read the original guide →](https://github.com/zanex-dev/jizaihou/blob/0421f043c3f64946b82c263d18ad88b668a2ce9e/README.md)**<br/>
 > Explore permissions, design decisions, architecture, benchmarks and integration. Working with the latest source? The [updated technical guide](GUIDE.md) follows the same chapter order.
 
+**“Could you top up my bait to 13 before I go fishing?”**
+
+How much is in your backpack already? How much more do you need? Jizaihou lets an AI assistant look inside an app, do what you’ve allowed it to do and check the result.
+
+[Try it with one command](#demo). You won’t need a game or an AI model. If you’re building an app, you can use the [Jizai Reality Protocol (JRP)](docs/JRP_PROTOCOL_QUICKSTART.md) to tell the assistant what it can see and do.
+
 ## Getting ready to fish in Stardew Valley
 
-It’s 7:40 a.m. in Stardew Valley and you’re about to go fishing. You ask your AI assistant, “Can you make sure I have 13 pieces of bait in my backpack?”
+It’s 7:40 a.m. in Stardew Valley. You’re about to go fishing and you have 10 pieces of bait in your backpack. You need three more.
 
 Imagine you’ve written a mod that shares your inventory and the game clock through JRP. It also adds a “Restock bait” button that moves three pieces of bait from a chest to your backpack with each click.
 
