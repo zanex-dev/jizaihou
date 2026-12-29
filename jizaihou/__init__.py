@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from importlib import import_module as _import_module
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # analyzer

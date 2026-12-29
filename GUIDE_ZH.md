@@ -8,7 +8,7 @@
 
 [01 安全](#safety)　[02 设计取舍](#design)　[03 架构](#architecture)　[04 实测](#bench)　[05 接入](#start)　[06 验证](#checks)　[07 生态](#ecosystem)　[08 许可](#license)
 
-**版本范围**　文中使用新版源码。演示、根快照监视、浏览器连接复用和保活入口晚于 v0.10.0 标签。[查看更新记录](CHANGELOG_ZH.md)
+**版本范围**　请使用 v0.11.0 或更高版本运行演示、监视根快照或复用浏览器连接。空闲保活还需安装[可选插件](docs/connection_keepalive.md)。[查看更新记录](CHANGELOG_ZH.md)
 
 <a id="safety"></a>
 

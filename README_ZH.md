@@ -43,7 +43,7 @@
 python -m jizaihou.cli trainer demo
 ```
 
-命令会启动一个临时农场，把内存里的鱼饵从 10 个加到 13 个，时间保持在 `740`（早上 7 点 40 分）。自在法通过 JRP 只读连接比较两次数据，输出中的 `changed_count` 应为 **1**。整个过程无需游戏、模组或 AI 模型。这个演示随新版源码提供，v0.10.0 标签尚未包含它。
+命令会启动一个临时农场，把内存里的鱼饵从 10 个加到 13 个，时间保持在 `740`（早上 7 点 40 分）。自在法通过 JRP 只读连接比较两次数据，输出中的 `changed_count` 应为 **1**。整个过程无需游戏、模组或 AI 模型。[v0.11.0](https://github.com/zanex-dev/jizaihou/releases/tag/v0.11.0) 已包含这个演示。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/watch-diff-night.png">

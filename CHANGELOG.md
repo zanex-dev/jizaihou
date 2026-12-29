@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### 2026-12-29 · Backups, browser tabs and Windows controls
+## [0.11.0] - 2026-12-29 — Backups, browser tabs and Windows controls
 
 - **Back up a running workspace.** Use `jizai backup run` or the Audit panel to take a SQLite snapshot. Verify the checksum and audit chain before restoring. Automatic backups are off by default. You can limit retention by snapshot count and total size. `jizai backup restore <snapshot_id>` previews the restore. Add `--apply` to replace the database.
 - **Check resource use.** `jizai status` and the Audit panel show memory use, thread count, active sessions and SQLite write-ahead log warnings. Use `jizai status --top-processes` to include other processes.
@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Reconnect to an approved browser.** If the browser issues an authorization token, the same task can reuse it from memory on an explicit reconnect. On Windows, trusted sessions of the same client can opt into sharing one connection. Each session keeps its own page references and hold time. With [jizai-keepalive 0.2.0](https://github.com/zanex-dev/jizai-addons/blob/main/CHANGELOG.md), `jizai_cdp_targets(status_only=true, include_skill=true)` returns the browser guide alongside connection status.
 - **Inspect Windows controls.** UI Automation snapshots report match counts, truncation reasons, selected tabs and switch states. Set a switch with a Boolean value and check the readback. Keyboard and mouse actions now wait for focus without bringing the target window forward. Request `window_focus` explicitly to bring a window forward.
 - **Match related fields in one scan.** `NativeProcessSlot.scan_struct` and `jizai_trainer_radar(action="struct_scan")` can filter a bounded set of native records by several fields and extract values from matches. Windows process listings include the executable path when available.
+- **Work with tagged integers.** Native slots can now read, scan and perform authorized writes of 32-bit `ruby_fixnum` and `v8_smi` values.
 - **Startup and maintenance.** Package exports and several engine components now load on demand. Concurrent clients retry SQLite setup when the first connection is still enabling WAL. CI checks the [symbol map](AGENTS.md) against the source.
 
 ### Local app integration
@@ -26,6 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The workbench and MCP can compare individual fields from a single root snapshot per sample. A missing field, a truncated response and a JSON null have distinct results.
 - The Python wheel now includes the workbench assets. Browser connection reuse is opt-in. An [optional plugin](docs/connection_keepalive.md) can also keep an existing browser or JRP event connection active.
 - [Log imports](docs/signal_observation.md) distinguish recorded timestamps from line order. Live observation retains the first confirmed process exit.
+- The [JRP handshake](docs/JRP_SPEC.md) advertises whether `expected_rev` is required and what `commit` does. Regenerate existing Node, Blender or Godot adapters and merge your customizations. Python hosts can connect their own undo history through `history_hooks`. The driver does not replay a write after a failed post-write check.
+- Set `panel=trainer` in the workbench URL fragment to open the registered Trainer panel directly.
 
 ### Fixed & CI
 - **Cross-Platform CI & Deterministic Test Stability (`jizaihou/bridges/web_ui.py`, `tests/`)**:

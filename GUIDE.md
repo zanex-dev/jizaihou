@@ -8,7 +8,7 @@ The workbench, CLI and MCP server share the same software bridge. Apps can use [
 
 [01 Safety](#safety) · [02 Design](#design) · [03 Architecture](#architecture) · [04 Evidence](#bench) · [05 Integration](#start) · [06 Tests](#checks) · [07 Ecosystem](#ecosystem) · [08 License](#license)
 
-**Version**　Use the new source for the demo, root snapshot watches, browser connection reuse and keepalive. These features postdate the v0.10.0 tag. [Changelog](CHANGELOG.md)
+**Version**　Use v0.11.0 or later for the demo, root snapshot watches and browser connection reuse. Keeping idle connections open also requires the [optional plugin](docs/connection_keepalive.md). [Changelog](CHANGELOG.md)
 
 <a id="safety"></a>
 

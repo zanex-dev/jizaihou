@@ -1,10 +1,10 @@
-# Jizaihou（自在法）— 集成协议与架构契约（`v0.10.0`）
+# Jizaihou（自在法）— 集成协议与架构契约（`v0.11.0`）
 
 <p align="center">
   <a href="PROTOCOL.md">English</a> · <strong>简体中文</strong> · <a href="README.md">README</a> · <a href="README_ZH.md">README (中文)</a> · <a href="docs/JRP_SPEC.md">JRP/1.1 协议规范 (MIT)</a> · <a href="AGENTS.md">架构导览</a> · <a href="CHANGELOG_ZH.md">更新日志</a> · <a href="LICENSE">许可证</a>
 </p>
 
-> **契约基线**：`jizaihou` **`v0.10.0`** · **作者**：[`琢玹 (zanex-dev)`](https://github.com/zanex-dev) · **源仓**：[`zanex-dev/jizaihou`](https://github.com/zanex-dev/jizaihou) · **运行环境**：Python `>=3.15`（`dependencies = []`） · **CLI**：`jizai`
+> **契约基线**：`jizaihou` **`v0.11.0`** · **作者**：[`琢玹 (zanex-dev)`](https://github.com/zanex-dev) · **源仓**：[`zanex-dev/jizaihou`](https://github.com/zanex-dev/jizaihou) · **运行环境**：Python `>=3.15`（`dependencies = []`） · **CLI**：`jizai`
 > **双许可边界**：本仓公开协议规范文档（`*PROTOCOL*.md`）、`docs/JRP_SPEC.md` 与三个跨进程独立客户端模板的生成输出（`node_preload`、`blender_addon`、`godot_autoload`）按纯 [MIT](https://spdx.org/licenses/MIT.html) 条款开放，复制或再分发本协议规范、模板及其实质部分时须保留版权与许可声明。除上述白名单及自带声明的第三方材料外，其余全部文件均受 **`PolyForm-Noncommercial-1.0.0`** 非商业源码可见许可（[`LICENSE`](LICENSE)）约束；超出 Permitted Purpose 的使用须事先取得 zanex-dev 书面授权。`adapter_emitter.py` 生成器源码、依赖运行时的 `python_embed` helper 与整个内核均属 PolyForm NC，不享受 MIT 豁免。
 > **MIT 署名**：Copyright (c) 2026 zanex-dev。再分发时须保留版权与许可声明。
 
@@ -72,9 +72,9 @@
 4. **不做跨平台通用 GUI 鼠键注入或 OS 级进程沙箱**：原生 Win32/UIA 仅面向 Windows（`sys.platform == "win32"`）；`ControlledRunProfile` 对冻结 Git 树设置的只读文件位仅属工作流保护，而非 OS 容器沙箱。
 5. **不做模糊副作用静默重试或盲降级**：凡回执标明 `execution_state="outcome_unknown"`、`retryable=False` 或权限/安全拒写，严禁自动重放，严禁静默降级为 Tier 3 视觉盲点/盲打字。
 
-### 2.2 已知长尾问题与暂未修复清单（`v0.10.0` 实况）
+### 2.2 已知长尾问题与暂未修复清单（`v0.11.0` 实况）
 
-以下均为当前 `v0.10.0` 仓内经源码实证的真实边界与长尾项，集成方须显式适配：
+以下均为当前 `v0.11.0` 仓内经源码实证的真实边界与长尾项，集成方须显式适配：
 
 | 序号 | 所属模块 | 实证现状与限制 | 集成方建议做法 |
 | --- | --- | --- | --- |
@@ -88,7 +88,7 @@
 
 ### 2.3 二代 `Filter / Denoiser` 预留接入位（V1 零代码改动、恒等透传）
 
-在 `v0.10.0` 中，以下三个二代 `Filter / Denoiser` 槽位均处于**恒等透传（Identity Pass-Through）**状态，**零改动任何 `.py` 源码**，且**绝对不触碰冻结的 `jizaihou/signal/kernel.py`**：
+在 `v0.11.0` 中，以下三个二代 `Filter / Denoiser` 槽位均处于**恒等透传（Identity Pass-Through）**状态，**零改动任何 `.py` 源码**，且**绝对不触碰冻结的 `jizaihou/signal/kernel.py`**：
 
 ```text
   [原始只读采集源：PID / FileTail / VisionROI / 自定义源]
@@ -185,7 +185,7 @@
 | **JRP（`jizaihou/protocol/jrp.py`）** | `JRP_VERSION = "1.1"` | 回环 TCP（`127.0.0.1`/`localhost`/`::1`）+ NDJSON JSON-RPC 2.0；**`23` 个方法**（`JRP_WRITE_METHODS` 共 `11` 个状态写方法，在 `inspect_only` 下硬返 `-32004`，另含需 `auth_token` 与事件桥的 `jrp.respond` 审批写入）；Python 服务端单行上限 `4 MiB`（跨生态薄适配器 `1 MiB` / `16` 并发）；JSON 深度上限 `128`。完整规范见 [docs/JRP_SPEC.md](docs/JRP_SPEC.md)。 |
 | **JCT 攻略包（`jizaihou/analyzer/jct_bundle.py`）** | `JCT_FORMAT_VERSION = "1.0"` | 可移植 `.jct.json` 包：自动路径相对化脱敏、SHA-256 防篡改校验与跨版本 Jaccard 结构重绑。 |
 | **SQLite 中枢（`jizaihou/core/storage.py`）** | `SCHEMA_VERSION = "1"` | WAL 模式（`synchronous=NORMAL`、`foreign_keys=ON`、`busy_timeout=5000`）；**`12` 张表**：`meta`、`action_receipts`、`compiled_skills`、`audit_events`、`audit_meta`、`trainer_tables`、`skill_runtime_state`、`signal_trigger_rules`、`automation_candidates`、`cli_runs`、`cli_handoffs`、`write_wal`。 |
-| **SemVer 策略** | `0.10.0`（SemVer 2.0.0） | `0.x` 保持槽位名、`JRP/1.1` 错误码、`JCT 1.0` 与 SQLite `SCHEMA_VERSION="1"` 向后兼容；`jizaihou/signal/kernel.py` 永久冻结。 |
+| **SemVer 策略** | `0.11.0`（SemVer 2.0.0） | `0.x` 保持槽位名、`JRP/1.1` 错误码、`JCT 1.0` 与 SQLite `SCHEMA_VERSION="1"` 向后兼容；`jizaihou/signal/kernel.py` 永久冻结。 |
 
 ---
 

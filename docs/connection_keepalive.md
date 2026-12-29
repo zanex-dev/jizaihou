@@ -9,7 +9,7 @@
 
 ## 开始使用
 
-先检查宿主是否提供所需入口。JRP 看 `jizai run watch --help` 中的 `--hold-s`，浏览器看 `jizai ui --help` 中的 `--cdp-reuse`。两项都需要新版宿主，v0.10.0 标签尚未包含这些入口。
+先检查宿主是否提供所需入口。JRP 看 `jizai run watch --help` 中的 `--hold-s`，浏览器看 `jizai ui --help` 中的 `--cdp-reuse`。两项均已随自在法 v0.11.0 发布。
 
 可从[公开插件仓](https://github.com/zanex-dev/jizai-addons/blob/main/README_ZH.md)获取已发布的保活 wheel，或使用本地构建的包。下面以 0.2.0 为例，在文件所在目录使用运行自在法的 Python 3.15+ 环境安装，文件名以实际版本为准。
 

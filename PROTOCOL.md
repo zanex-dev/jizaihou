@@ -1,10 +1,10 @@
-# Jizaihou (自在法) — Integration Protocol & Architecture Contract (`v0.10.0`)
+# Jizaihou (自在法) — Integration Protocol & Architecture Contract (`v0.11.0`)
 
 <p align="center">
   <strong>English</strong> · <a href="PROTOCOL_ZH.md">简体中文</a> · <a href="README.md">README</a> · <a href="README_ZH.md">README (中文)</a> · <a href="docs/JRP_SPEC.md">JRP/1.1 Spec (MIT)</a> · <a href="AGENTS.md">Architecture Map</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="LICENSE">License</a>
 </p>
 
-> **Contract Baseline**: `jizaihou` **`v0.10.0`** · **Author**: [`zanex-dev`](https://github.com/zanex-dev) · **Repo**: [`zanex-dev/jizaihou`](https://github.com/zanex-dev/jizaihou) · **Runtime**: Python `>=3.15` (`dependencies = []`) · **CLI**: `jizai`
+> **Contract Baseline**: `jizaihou` **`v0.11.0`** · **Author**: [`zanex-dev`](https://github.com/zanex-dev) · **Repo**: [`zanex-dev/jizaihou`](https://github.com/zanex-dev/jizaihou) · **Runtime**: Python `>=3.15` (`dependencies = []`) · **CLI**: `jizai`
 > **License Boundary**: Public protocol specifications (`*PROTOCOL*.md`), `docs/JRP_SPEC.md`, and only the generated outputs of the three standalone cross-process client templates (`node_preload`, `blender_addon`, `godot_autoload`) are licensed under [MIT](https://spdx.org/licenses/MIT.html); retain the copyright and permission notice when copying or redistributing this specification, its templates, or substantial portions thereof. Except for this whitelist and third-party materials with their own notices, all other files remain under the **`PolyForm-Noncommercial-1.0.0`** Noncommercial Source-Available license ([`LICENSE`](LICENSE)); uses outside its Permitted Purpose require prior written authorization from zanex-dev. The `adapter_emitter.py` generator source, runtime-dependent `python_embed` helper, and entire kernel remain PolyForm NC and are not MIT-exempt.
 > **MIT Notice**: Copyright (c) 2026 zanex-dev. Retain the copyright and permission notice when redistributing.
 
@@ -72,9 +72,9 @@ Primary Core (jizaihou/core/: contracts · storage · kernel) ──► Python 3
 4. **No Cross-Platform Universal GUI Injection or OS Process Sandboxing**: Native Win32/UIA actuation targets Windows (`sys.platform == "win32"`); `ControlledRunProfile` read-only file flags on frozen Git trees are workflow guards, not OS-level containers/sandboxes.
 5. **No Automatic Silent Retry on Ambiguous Side Effects**: Receipts marked `execution_state="outcome_unknown"`, `retryable=False`, or security/permission denials are never silently retried or degraded to blind Tier 3 clicking/typing.
 
-### 2.2 Known Long-Tail Issues & Unresolved Limitations (`v0.10.0`)
+### 2.2 Known Long-Tail Issues & Unresolved Limitations (`v0.11.0`)
 
-Integrators **must** account for the following verified real-world limitations in `v0.10.0`:
+Integrators **must** account for the following verified real-world limitations in `v0.11.0`:
 
 | # | Area | Verified Behavior / Limitation | Required Integrator Handling |
 | --- | --- | --- | --- |
@@ -88,7 +88,7 @@ Integrators **must** account for the following verified real-world limitations i
 
 ### 2.3 Reserved V2 `Filter / Denoiser` Extension Slots (Zero V1 Code Changes)
 
-In `v0.10.0`, all three V2 `Filter / Denoiser` hooks operate as **identity pass-throughs** with **zero code modifications** and **zero edits to frozen `jizaihou/signal/kernel.py`**:
+In `v0.11.0`, all three V2 `Filter / Denoiser` hooks operate as **identity pass-throughs** with **zero code modifications** and **zero edits to frozen `jizaihou/signal/kernel.py`**:
 
 ```text
   [Raw Sources: PID / FileTail / VisionROI / Custom]
@@ -185,7 +185,7 @@ In `v0.10.0`, all three V2 `Filter / Denoiser` hooks operate as **identity pass-
 | **JRP (`jizaihou/protocol/jrp.py`)** | `JRP_VERSION = "1.1"` | Loopback TCP (`127.0.0.1`/`localhost`/`::1`) + NDJSON JSON-RPC 2.0; **`23` methods** (`JRP_WRITE_METHODS` = `11` state write methods returning `-32004` in `inspect_only`, plus `jrp.respond` approval write requiring `auth_token` + event bridge); `4 MiB` max line on Python server (`1 MiB` / `16` conns on thin adapters); JSON depth `≤ 128`. Full spec: [docs/JRP_SPEC.md](docs/JRP_SPEC.md). |
 | **JCT Bundle (`jizaihou/analyzer/jct_bundle.py`)** | `JCT_FORMAT_VERSION = "1.0"` | Portable `.jct.json` trainer bundle with relative path sanitization, SHA-256 tamper digest, and cross-version structural Jaccard rebinding. |
 | **SQLite Hub (`jizaihou/core/storage.py`)** | `SCHEMA_VERSION = "1"` | WAL mode (`synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`); **`12` tables**: `meta`, `action_receipts`, `compiled_skills`, `audit_events`, `audit_meta`, `trainer_tables`, `skill_runtime_state`, `signal_trigger_rules`, `automation_candidates`, `cli_runs`, `cli_handoffs`, `write_wal`. |
-| **SemVer Policy** | `0.10.0` (SemVer 2.0.0) | `0.x` preserves slot names, `JRP/1.1` error codes, `JCT 1.0`, and SQLite schema `1` backward compatibility; `jizaihou/signal/kernel.py` remains permanently frozen. |
+| **SemVer Policy** | `0.11.0` (SemVer 2.0.0) | `0.x` preserves slot names, `JRP/1.1` error codes, `JCT 1.0`, and SQLite schema `1` backward compatibility; `jizaihou/signal/kernel.py` remains permanently frozen. |
 
 ---
 

@@ -1,4 +1,4 @@
-# AGENTS.md — jizaihou (`v0.10.0`)
+# AGENTS.md — jizaihou (`v0.11.0`)
 
 - **Runtime**: Python `>= 3.15` pure standard library (`dependencies = []`).
 - **Testing**: Tiered verification (zero `ResourceWarning` via `-W error::ResourceWarning`; never emit real desktop input):

@@ -1068,7 +1068,7 @@ class TestBridgesAndCleanRoomGate(unittest.TestCase):
             __version__,
         )
 
-        self.assertEqual(__version__, "0.10.0")
+        self.assertEqual(__version__, "0.11.0")
         canvas = MockWindowCanvasBackend()
         canvas.register_window(1001, 128, 128, title="ClosedDemo")
 

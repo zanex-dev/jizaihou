@@ -10,7 +10,7 @@
 
 ## [Unreleased]
 
-### 2026-12-29 · 数据库备份、浏览器标签页与 Windows 控件
+## [0.11.0] - 2026-12-29 — 数据库备份、浏览器标签页与 Windows 控件
 
 - **运行中也能备份。** 用 `jizai backup run` 或工作台的 Audit 面板创建 SQLite 快照，恢复前可校验快照文件的 SHA-256 和审计链。自动备份默认关闭，可按快照数量和总容量限制保留范围。`jizai backup restore <snapshot_id>` 默认只预检，加上 `--apply` 才会替换数据库。
 - **查看资源占用。** `jizai status` 和 Audit 面板会显示自在法的内存占用、线程数和活跃会话，并在 SQLite 预写日志过大时提醒你。命令行只在指定 `--top-processes` 时采样其他进程。
@@ -18,6 +18,7 @@
 - **复用已获授权的浏览器连接。** 如果浏览器签发了授权令牌，同一任务手动重连时可以复用内存中的令牌。在 Windows 上，同一可信客户端的多个会话可选择共用一条连接，各自管理页面引用和保活时长。安装[保活插件 0.2.0](https://github.com/zanex-dev/jizai-addons/blob/main/CHANGELOG_ZH.md)后，调用 `jizai_cdp_targets(status_only=true, include_skill=true)` 可同时获取操作指南和连接状态。
 - **看清 Windows 控件状态。** UI 自动化快照会显示匹配数量、截断原因、选中的标签页和开关状态。可用布尔值设置开关并核对回读结果。键鼠操作等待焦点时不再主动切换前台窗口，需要切换时显式调用 `window_focus`。
 - **一次匹配多个相关字段。** `NativeProcessSlot.scan_struct` 和 `jizai_trainer_radar(action="struct_scan")` 支持在限定范围内按多个字段筛选原生内存中的记录，并提取匹配值。Windows 进程列表会在可用时显示可执行文件路径。
+- **支持标记整数。** 原生槽位现在可以读取、扫描和按权限写入 32 位 `ruby_fixnum` 和 `v8_smi`。
 - **启动与维护。** 包导出和部分引擎组件改为按需加载。多个客户端首次同时打开数据库时，若 SQLite 正在启用 WAL，其他客户端会重试。CI 会对照源码检查[符号索引](AGENTS.md)。
 
 ### 应用接入与工作台
@@ -26,6 +27,8 @@
 - 工作台和 MCP 可从每次采样的一份根快照中比较多个字段，区分缺失字段、截断响应和 JSON 空值。
 - Python 安装包补齐工作台资源。浏览器连接复用可按需开启。通过[可选保活插件](docs/connection_keepalive.md)可维持已建立的浏览器连接或 JRP 运行事件订阅。
 - [日志导入](docs/signal_observation.md#zh)区分真实时间戳与行序，实时观测保留首次确认的进程退出时间。
+- [JRP 适配器](docs/JRP_SPEC.md)的握手会说明是否要求 `expected_rev` 以及 `commit` 的含义。升级已有 Node、Blender 或 Godot 适配器时，请重新生成模板并合并本地改动。Python 宿主可通过 `history_hooks` 接入自己的撤销记录。实际写入后的校验失败时，驱动不会重放写入。
+- 在工作台地址的 `#` 片段中设置 `panel=trainer`，可直接打开已注册的修改器面板。
 
 ### 修复与 CI
 - **跨平台 CI 与单测确定性加固（`jizaihou/bridges/web_ui.py`、`tests/`）**：

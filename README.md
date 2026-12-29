@@ -43,7 +43,7 @@ The core uses only the Python 3.15+ standard library. [Download the main branch]
 python -m jizaihou.cli trainer demo
 ```
 
-The command starts a temporary farm that changes its bait count from 10 to 13 in memory while the clock stays at `740` (7:40 a.m.). Jizaihou compares two readings over a read-only JRP connection. Expect **1** in `changed_count`. No game, mod or AI model is required. The demo requires the new source and is absent from the v0.10.0 tag.
+The command starts a temporary farm that changes its bait count from 10 to 13 in memory while the clock stays at `740` (7:40 a.m.). Jizaihou compares two readings over a read-only JRP connection. Expect **1** in `changed_count`. No game, mod or AI model is required. The demo ships with [v0.11.0](https://github.com/zanex-dev/jizaihou/releases/tag/v0.11.0).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/watch-diff-night.png">
