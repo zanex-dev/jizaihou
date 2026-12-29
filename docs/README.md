@@ -59,6 +59,12 @@ $env:JIZAIHOU_DISABLE_PLUGINS = '0'
 python -B -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 
+**Windows · `missing config value GIT_CONFIG_VALUE_0`**
+
+If a test passes alone but fails in the full suite, restoring `os.environ` may have dropped an empty value passed to Git. In a fresh PowerShell session, set `$env:GIT_CONFIG_COUNT = '0'` and rerun the commands above. This ignores all numbered Git overrides in that session. Close it after the check.
+
+如果单独运行测试能通过，全量运行时 Git 却报这个错，可能是测试恢复 `os.environ` 时丢失了原本留空的 `GIT_CONFIG_VALUE_0`。可在临时 PowerShell 窗口执行 `$env:GIT_CONFIG_COUNT = '0'` 后重跑上面的命令。该设置会忽略当前会话中所有带编号的 Git 配置项，复测后关闭窗口即可。
+
 ## Related projects · 相关项目
 
 [Shinobu · 忍野忍](https://github.com/zanex-dev/shinobu) · [Reiji Maigo · 零时迷子](https://github.com/zanex-dev/reiji-maigo) · [Rasen Fuukin · 螺旋风琴](https://github.com/zanex-dev/rasen-fuukin) · [Acerola Orion](https://github.com/zanex-dev/acerola-orion) · [Agent Blindfold · 刃下心](https://github.com/zanex-dev/agent-blindfold) · [Kiss-Shot · 铁血](https://github.com/zanex-dev/kiss-shot)

@@ -11,3 +11,9 @@
 .jz-audit-scroll .jz-table { min-width: 760px; table-layout: auto; }
 .jz-audit-scroll td:first-child, .jz-audit-hash code { white-space: nowrap; overflow-wrap: normal; }
 .jz-controls button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.jz-audit-backup-form { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+.jz-audit-backup-form input[type="number"] { width: 88px; }
+.jz-audit-backup-note { margin: 0; }
+.jz-audit-health-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; }
+.jz-audit-section strong.jz-audit-health-badge { font-size: 13px; padding: 4px 8px; }
+.jz-audit-health-metrics { font-size: 12px; }

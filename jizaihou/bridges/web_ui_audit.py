@@ -1,12 +1,22 @@
-"""Read-only skills, receipts and audit-chain UI; no database connections or writes."""
+"""Audit-chain, skills, receipts, and opt-in auto-backup UI plugin."""
 
 from datetime import UTC, datetime
 from json import JSONDecodeError
 import re
 from urllib.parse import parse_qs, urlsplit
 
-from jizaihou.bridges.web_ui import HttpJsonError
+from jizaihou.bridges.web_ui import HttpJsonError, read_json_body
 from jizaihou.signal.sanitizer import SignalSanitizer
+
+_BACKUP_POLICY_FIELDS = frozenset({
+    "enabled",
+    "min_interval_sec",
+    "audit_delta_threshold",
+    "backup_on_close",
+    "include_signal_corpus",
+    "max_snapshots",
+    "max_total_mb",
+})
 
 
 def _redact(value):
@@ -175,3 +185,231 @@ def register_audit_plugin(workbench):
 
     for path in ("/api/audit/verify", "/api/audit/records", "/api/audit/receipts", "/api/skills/list", "/api/audit/overview"):
         workbench.register_api_route("GET", path, handle, plugin_name="audit")
+
+    def _self_health_snapshot():
+        from jizaihou.security.self_health import collect_self_health
+
+        sig_sessions = getattr(engine, "signal_sessions", None)
+        cdp_sessions = getattr(engine, "cdp_sessions", None)
+        active_sessions = (
+            (len(sig_sessions) if isinstance(sig_sessions, dict) else 0)
+            + (len(cdp_sessions) if isinstance(cdp_sessions, dict) else 0)
+        )
+        kernel = getattr(engine, "kernel", None)
+        hub_obj = getattr(kernel, "storage", None)
+        home_obj = getattr(kernel, "home", None)
+        return collect_self_health(
+            hub=hub_obj,
+            home=home_obj,
+            active_sessions=active_sessions,
+        )
+
+    def handle_health(request):
+        parsed = urlsplit(request.path)
+        try:
+            query = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=4, strict_parsing=True)
+        except ValueError:
+            raise HttpJsonError(400, "invalid_query") from None
+        if set(query) - {"top_processes"} or any(len(v) != 1 or len(v[0]) > 16 for v in query.values()):
+            raise HttpJsonError(400, "invalid_query")
+        include_top = False
+        if "top_processes" in query:
+            raw_top = query["top_processes"][0]
+            if raw_top not in {"0", "1"}:
+                raise HttpJsonError(400, "invalid_top_processes")
+            include_top = raw_top == "1"
+        payload = {"ok": True, "self_health": _self_health_snapshot()}
+        if include_top:
+            from jizaihou.security.self_health import sample_top_resource_processes
+
+            payload["top_processes"] = sample_top_resource_processes()
+        return _redact(payload)
+
+    def handle_backup(request):
+        from jizaihou.security.backup import BackupError
+
+        parsed = urlsplit(request.path)
+        path = parsed.path
+        mgr = getattr(engine, "backup_manager", None)
+        if mgr is None:
+            raise HttpJsonError(503, "backup_unavailable")
+
+        if path == "/api/audit/backup/status":
+            try:
+                query = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=4, strict_parsing=True)
+            except ValueError:
+                raise HttpJsonError(400, "invalid_query") from None
+            if set(query) - {"limit"} or any(len(v) != 1 or len(v[0]) > 32 for v in query.values()):
+                raise HttpJsonError(400, "invalid_query")
+            limit = 30
+            if "limit" in query:
+                raw_limit = query["limit"][0]
+                if not re.fullmatch(r"[0-9]{1,4}", raw_limit) or not 1 <= int(raw_limit) <= 200:
+                    raise HttpJsonError(400, "invalid_limit")
+                limit = int(raw_limit)
+            return _redact(
+                {
+                    **mgr.status(),
+                    "snapshots": mgr.list_snapshots(limit=limit),
+                    "self_health": _self_health_snapshot(),
+                    "supported": True,
+                }
+            )
+
+        if parsed.query:
+            raise HttpJsonError(400, "invalid_query")
+        body = read_json_body(request)
+
+        if path == "/api/audit/backup/config":
+            if getattr(request, "token_role", None) != "admin":
+                raise HttpJsonError(403, "readonly_token")
+            if not body:
+                raise HttpJsonError(400, "empty_config_update")
+            if body.keys() - _BACKUP_POLICY_FIELDS:
+                raise HttpJsonError(400, "unknown_field")
+            try:
+                updated = mgr.update_policy(body, persist=True)
+            except (ValueError, TypeError, BackupError):
+                raise HttpJsonError(400, "invalid_backup_config") from None
+            ledger = getattr(engine, "audit_ledger", None)
+            if ledger is not None:
+                ledger.append(
+                    "backup_config_updated",
+                    {
+                        "changed_fields": sorted(body.keys()),
+                        "policy": updated.to_dict(),
+                        "actor_role": request.token_role,
+                    },
+                    actor="web_ui",
+                )
+            return _redact(
+                {
+                    "ok": True,
+                    **mgr.status(),
+                    "snapshots": mgr.list_snapshots(limit=30),
+                    "self_health": _self_health_snapshot(),
+                }
+            )
+
+        if path == "/api/audit/backup/run":
+            if getattr(request, "token_role", None) != "admin":
+                raise HttpJsonError(403, "readonly_token")
+            if body.keys() - {"reason", "verify_audit"}:
+                raise HttpJsonError(400, "unknown_field")
+            reason = body.get("reason", "manual_ui")
+            if not isinstance(reason, str) or not reason.strip() or len(reason) > 64 or any(ord(c) < 32 for c in reason):
+                raise HttpJsonError(400, "invalid_reason")
+            verify_audit = body.get("verify_audit", True)
+            if type(verify_audit) is not bool:
+                raise HttpJsonError(400, "invalid_verify_audit")
+            try:
+                snap = mgr.backup_now(reason=reason.strip(), verify_audit=verify_audit)
+            except (ValueError, TypeError):
+                raise HttpJsonError(400, "invalid_backup_request") from None
+            except BackupError:
+                raise HttpJsonError(409, "backup_run_failed") from None
+            ledger = getattr(engine, "audit_ledger", None)
+            if ledger is not None:
+                ledger.append(
+                    "backup_snapshot_created",
+                    {
+                        "snapshot_id": snap["snapshot_id"],
+                        "reason": snap["reason"],
+                        "audit_verified": snap["audit_verified"],
+                        "audit_count": snap["audit_count"],
+                        "size_bytes": snap["size_bytes"],
+                        "corpus_included": bool(snap.get("corpus", {}).get("included", False)),
+                        "actor_role": request.token_role,
+                    },
+                    actor="web_ui",
+                )
+            return _redact(
+                {
+                    "ok": True,
+                    "snapshot": snap,
+                    "status": mgr.status(),
+                    "snapshots": mgr.list_snapshots(limit=30),
+                    "self_health": _self_health_snapshot(),
+                }
+            )
+
+        if path == "/api/audit/backup/verify":
+            if body.keys() - {"snapshot_id"}:
+                raise HttpJsonError(400, "unknown_field")
+            snapshot_id = body.get("snapshot_id")
+            if not isinstance(snapshot_id, str) or not snapshot_id.strip() or len(snapshot_id) > 128:
+                raise HttpJsonError(400, "invalid_snapshot_id")
+            try:
+                report = mgr.verify_snapshot(snapshot_id)
+            except (BackupError, ValueError, TypeError):
+                raise HttpJsonError(400, "invalid_snapshot_id") from None
+            return _redact(report)
+
+        if path == "/api/audit/backup/restore":
+            if getattr(request, "token_role", None) != "admin":
+                raise HttpJsonError(403, "readonly_token")
+            if body.keys() - {"snapshot_id", "dry_run", "allow_active_daemon"}:
+                raise HttpJsonError(400, "unknown_field")
+            snapshot_id = body.get("snapshot_id")
+            if not isinstance(snapshot_id, str) or not snapshot_id.strip() or len(snapshot_id) > 128:
+                raise HttpJsonError(400, "invalid_snapshot_id")
+            dry_run = body.get("dry_run", True)
+            if type(dry_run) is not bool:
+                raise HttpJsonError(400, "invalid_dry_run")
+            allow_active_daemon = body.get("allow_active_daemon", False)
+            if type(allow_active_daemon) is not bool:
+                raise HttpJsonError(400, "invalid_allow_active_daemon")
+            try:
+                result = mgr.restore_snapshot(
+                    snapshot_id,
+                    dry_run=dry_run,
+                    allow_active_daemon=allow_active_daemon,
+                )
+            except (ValueError, TypeError):
+                raise HttpJsonError(400, "invalid_restore_request") from None
+            except BackupError as exc:
+                err_code = getattr(exc, "code", None)
+                if err_code == "invalid_snapshot_id":
+                    raise HttpJsonError(400, "invalid_snapshot_id") from None
+                if err_code == "snapshot_not_found":
+                    raise HttpJsonError(404, "snapshot_not_found") from None
+                if err_code in {
+                    "active_daemon_locked",
+                    "snapshot_verification_failed",
+                    "in_memory_db_unsupported",
+                    "post_restore_verify_failed",
+                }:
+                    raise HttpJsonError(409, err_code) from None
+                raise HttpJsonError(409, "backup_restore_failed") from None
+            if not dry_run:
+                ledger = getattr(engine, "audit_ledger", None)
+                if ledger is not None:
+                    ledger.append(
+                        "backup_snapshot_restored",
+                        {
+                            "snapshot_id": result["snapshot_id"],
+                            "pre_restore_snapshot_id": result.get("pre_restore_snapshot_id"),
+                            "post_verify_ok": bool(result.get("post_verify_ok")),
+                            "allow_active_daemon": bool(allow_active_daemon),
+                            "actor_role": request.token_role,
+                        },
+                        actor="web_ui",
+                    )
+                return _redact(
+                    {
+                        **result,
+                        "status": mgr.status(),
+                        "snapshots": mgr.list_snapshots(limit=30),
+                        "self_health": _self_health_snapshot(),
+                    }
+                )
+            return _redact(result)
+
+        raise HttpJsonError(404, "api_route_not_found")
+
+    workbench.register_api_route("GET", "/api/audit/health", handle_health, plugin_name="audit", read_only=True)
+    workbench.register_api_route("GET", "/api/audit/backup/status", handle_backup, plugin_name="audit", read_only=True)
+    workbench.register_api_route("POST", "/api/audit/backup/config", handle_backup, plugin_name="audit", read_only=False)
+    workbench.register_api_route("POST", "/api/audit/backup/run", handle_backup, plugin_name="audit", read_only=False)
+    workbench.register_api_route("POST", "/api/audit/backup/verify", handle_backup, plugin_name="audit", read_only=True)
+    workbench.register_api_route("POST", "/api/audit/backup/restore", handle_backup, plugin_name="audit", read_only=False)

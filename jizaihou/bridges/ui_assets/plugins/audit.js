@@ -61,7 +61,7 @@ export function activate(ctx) {
     const tabs = node('div', '', 'jz-controls'), error = node('p', '', 'jz-danger');
     error.setAttribute('role', 'alert'); host.append(tabs, error);
     const walEnabled = ctx.manifest?.plugins?.some(p => p.id === 'wal' && p.status === 'active');
-    const titles = ['审计链', '技能', '候选与规则', ...(walEnabled ? ['WAL 记录'] : [])];
+    const titles = ['审计链', '技能', '候选与规则', ...(walEnabled ? ['WAL 记录'] : []), '自动备份'];
     const sections = titles.map(title => {
       const section = node('section', '', 'jz-card jz-stack jz-audit-section'); section.setAttribute('aria-label', title);
       host.append(section); return section;
@@ -75,8 +75,8 @@ export function activate(ctx) {
       error.textContent = '';
       try { await task(); } catch (e) {
         if (!disposed && e.name !== 'AbortError') {
-          error.textContent = e.code === 'readonly_token' ? '当前为只读令牌，恢复操作已锁定' : e.message;
-          if (e.code === 'readonly_token') host.querySelectorAll('[data-wal-write]').forEach(el => { el.hidden = true; });
+          error.textContent = e.code === 'readonly_token' ? '当前为只读令牌，写入与恢复操作已锁定' : e.message;
+          if (e.code === 'readonly_token') host.querySelectorAll?.('[data-wal-write], [data-backup-write]')?.forEach(el => { el.hidden = true; });
         }
       }
     };
@@ -244,7 +244,230 @@ export function activate(ctx) {
       walTarget.onchange = () => { armToken = ''; previewTarget = ''; run(loadWal); };
       run(loadWal);
     }
-    run(check); run(loadRecords); run(loadReceipts); run(loadSkills); run(loadOverview);
+    const backup = sections.at(-1);
+    const canWriteBackup = ctx.manifest?.auth_role !== 'read_only' && !ctx.manifest?.read_only;
+    const healthBar = node('div', '', 'jz-audit-health-bar');
+    const healthBadge = node('strong', '⚪ 自健康指标等待加载', 'jz-badge jz-audit-health-badge');
+    const healthMetrics = node('span', '', 'jz-muted jz-audit-health-metrics');
+    const healthWarnings = node('p', '', 'jz-danger jz-audit-backup-note');
+    healthWarnings.hidden = true;
+    healthBar.append(healthBadge, healthMetrics, healthWarnings);
+    const backupHeader = node('div', '', 'jz-controls');
+    const backupBadge = node('strong', '⚪ 自动备份已关闭（默认）', 'jz-badge');
+    backupHeader.append(backupBadge);
+    const backupSummary = node('p', '', 'jz-muted jz-audit-backup-note');
+    const backupForm = node('div', '', 'jz-controls jz-audit-backup-form');
+    const backupEnabled = field(backupForm, '启用自动备份');
+    backupEnabled.type = 'checkbox'; backupEnabled.setAttribute('role', 'switch');
+    const backupCorpus = field(backupForm, '包含脱敏信号语料');
+    backupCorpus.type = 'checkbox'; backupCorpus.setAttribute('role', 'switch');
+    const backupOnClose = field(backupForm, '关闭时自动备份');
+    backupOnClose.type = 'checkbox'; backupOnClose.checked = true; backupOnClose.setAttribute('role', 'switch');
+    const backupMaxSnaps = field(backupForm, '保留份数');
+    backupMaxSnaps.type = 'number'; backupMaxSnaps.value = '10';
+    const backupMaxMb = field(backupForm, '最大占用 MB');
+    backupMaxMb.type = 'number'; backupMaxMb.value = '128';
+    const backupMinInterval = field(backupForm, '最小间隔秒');
+    backupMinInterval.type = 'number'; backupMinInterval.value = '1800';
+    const backupAuditDelta = field(backupForm, '审计增量阈值');
+    backupAuditDelta.type = 'number'; backupAuditDelta.value = '20';
+    const backupInputs = [backupEnabled, backupCorpus, backupOnClose, backupMaxSnaps, backupMaxMb, backupMinInterval, backupAuditDelta];
+    if (!canWriteBackup) backupInputs.forEach(input => { input.disabled = true; });
+    const backupVerifyOut = node('div');
+    const backupNote = node('p', '', 'jz-muted jz-audit-backup-note');
+    backup.append(healthBar, backupHeader, backupSummary, backupForm, backupNote, backupVerifyOut);
+    const backupBody = table(backup, ['快照 ID / 时间', '触发原因', '大小', '审计条目', '语料', 'DB SHA-256', '操作']);
+    const formatBytes = bytes => {
+      const n = Number(bytes || 0);
+      if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB';
+      if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+      return n + ' B';
+    };
+    const renderHealth = health => {
+      if (!health || typeof health !== 'object') {
+        healthBadge.textContent = '⚪ 自健康指标暂不可用';
+        healthBadge.className = 'jz-badge jz-audit-health-badge';
+        healthMetrics.textContent = '';
+        healthWarnings.hidden = true;
+        healthWarnings.textContent = '';
+        return;
+      }
+      const warnList = Array.isArray(health.warnings) ? health.warnings : [];
+      const hasWarn = Boolean(health.wal_warning) || warnList.length > 0 || health.status === 'warn';
+      healthBadge.textContent = hasWarn ? '🟠 运行健康告警' : '🟢 运行健康';
+      healthBadge.className = 'jz-badge jz-audit-health-badge ' + (hasWarn ? 'jz-danger' : 'jz-audit-ok');
+      const rssText = health.rss_bytes != null ? formatBytes(health.rss_bytes) : '不可用';
+      const walText = formatBytes(health.wal_bytes) + (health.wal_warning ? '（建议 checkpoint）' : '');
+      const sessionsText = typeof health.active_sessions === 'number'
+        ? String(health.active_sessions)
+        : (health.active_sessions && typeof health.active_sessions === 'object'
+          ? JSON.stringify(health.active_sessions) : '0');
+      healthMetrics.textContent = `PID ${health.pid ?? '—'} · 内存 ${rssText} · 线程 ${health.thread_count ?? '—'} · DB ${formatBytes(health.db_bytes)} · WAL ${walText} · 会话 ${sessionsText}`;
+      healthMetrics.className = health.wal_warning ? 'jz-danger jz-audit-health-metrics' : 'jz-muted jz-audit-health-metrics';
+      healthWarnings.hidden = !warnList.length;
+      healthWarnings.textContent = warnList.length ? '告警：' + warnList.join('；') : '';
+    };
+    const parseIntInput = (input, label, minVal) => {
+      const raw = String(input.value).trim();
+      if (!/^[0-9]+$/.test(raw)) throw new Error(`${label} 必须为整数`);
+      const num = Number.parseInt(raw, 10);
+      if (!Number.isSafeInteger(num) || num < minVal) throw new Error(`${label} 不能小于 ${minVal}`);
+      return num;
+    };
+    const parseFloatInput = (input, label, minVal) => {
+      const raw = String(input.value).trim();
+      const num = Number(raw);
+      if (!raw || !Number.isFinite(num) || num < minVal) throw new Error(`${label} 不能小于 ${minVal}`);
+      return num;
+    };
+    const verifySnapshot = async snapshotId => {
+      const report = await ctx.api('/api/audit/backup/verify', {
+        ...options,
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({snapshot_id: snapshotId}),
+      });
+      if (disposed) return;
+      const badgeEl = node('strong', report.ok ? `🟢 快照完整 · ${report.snapshot_id}` : `🔴 快照校验失败 · ${report.snapshot_id}`,
+        'jz-badge ' + (report.ok ? 'jz-audit-ok' : 'jz-danger'));
+      const summaryText = report.ok
+        ? `DB SHA-256 与审计链（${report.audit_count} 条）校验通过${report.corpus_included ? ` · 语料 ${report.corpus_file_count} 份` : ''}`
+        : `异常：${(report.errors || [report.audit_detail || '校验未通过']).join('；')}`;
+      backupVerifyOut.replaceChildren(badgeEl, node('p', summaryText), rawDetails(report, run));
+    };
+    const applyRestoreSnapshot = async snapshotId => {
+      if (typeof window !== 'undefined' && typeof window.confirm === 'function'
+          && !window.confirm(`确认将快照 ${snapshotId} 覆盖还原到当前活库？（系统将先自动生成 pre_restore 留底快照）`)) {
+        return;
+      }
+      backupNote.textContent = `正在留底并还原快照 ${snapshotId}...`;
+      const res = await ctx.api('/api/audit/backup/restore', {
+        ...options,
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({snapshot_id: snapshotId, dry_run: false}),
+      });
+      if (disposed) return;
+      const badgeEl = node('strong', `🟢 还原完成 · ${res.snapshot_id}`, 'jz-badge jz-audit-ok');
+      const preText = res.pre_restore_snapshot_id ? `已自动留底 ${res.pre_restore_snapshot_id}` : (res.pre_restore_warning || '无留底快照');
+      backupVerifyOut.replaceChildren(
+        badgeEl,
+        node('p', `活库已替换并完成审计链复验（${res.post_verify_ok ? '通过' : '失败'}）· ${preText}`),
+        rawDetails(res, run),
+      );
+      if (res && res.status) renderBackup({...res.status, snapshots: res.snapshots || [], self_health: res.self_health});
+      backupNote.textContent = `快照 ${res.snapshot_id} 还原完成并记录审计事件`;
+      await Promise.all([check(), loadRecords()]);
+    };
+    const preflightRestoreSnapshot = async snapshotId => {
+      const plan = await ctx.api('/api/audit/backup/restore', {
+        ...options,
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({snapshot_id: snapshotId, dry_run: true}),
+      });
+      if (disposed) return;
+      const badgeEl = node('strong', `🟢 预检还原通过（零写盘）· ${plan.snapshot_id}`, 'jz-badge jz-audit-ok');
+      const src = plan.source_snapshot || {};
+      const detailText = `目标库：${plan.target_db_path || '—'} · 源审计 ${src.audit_count ?? 0} 条 · `
+        + `${plan.will_create_pre_restore_snapshot ? '实还前自动生成 pre_restore 留底快照' : '当前活库已关闭不生成留底'}`;
+      const controlsBar = node('div', '', 'jz-controls');
+      if (canWriteBackup) {
+        const applyBtn = button(controlsBar, '确认执行还原', () => run(() => applyRestoreSnapshot(snapshotId)));
+        applyBtn.dataset.backupWrite = 'true';
+      }
+      backupVerifyOut.replaceChildren(badgeEl, node('p', detailText), controlsBar, rawDetails(plan, run));
+    };
+    const renderBackup = data => {
+      if (data && Object.prototype.hasOwnProperty.call(data, 'self_health')) {
+        renderHealth(data.self_health);
+      } else {
+        renderHealth(null);
+      }
+      const policy = data && typeof data.policy === 'object' && data.policy ? data.policy : {};
+      const enabled = Boolean(data?.enabled ?? policy.enabled);
+      const snapshots = Array.isArray(data?.snapshots) ? data.snapshots : [];
+      backupBadge.textContent = enabled ? '🟢 自动备份已启用' : '⚪ 自动备份已关闭（默认）';
+      backupBadge.className = 'jz-badge ' + (enabled ? 'jz-audit-ok' : '');
+      backupEnabled.checked = enabled;
+      backupCorpus.checked = Boolean(policy.include_signal_corpus);
+      backupOnClose.checked = policy.backup_on_close !== false;
+      backupMaxSnaps.value = String(policy.max_snapshots ?? 10);
+      backupMaxMb.value = String(policy.max_total_mb ?? 128);
+      backupMinInterval.value = String(policy.min_interval_sec ?? 1800);
+      backupAuditDelta.value = String(policy.audit_delta_threshold ?? 20);
+      const count = Number(data?.snapshot_count ?? snapshots.length);
+      const totalMb = Number(data?.total_mb ?? 0);
+      const lastInfo = data?.last_backup_at ? `${data.last_backup_at}${data.last_reason ? ' (' + data.last_reason + ')' : ''}` : '暂无';
+      backupSummary.textContent = `快照 ${count} 份 · 总占用 ${totalMb.toFixed(2)} MB · 最近备份：${lastInfo}${data?.last_error ? ' · 最近异常：' + data.last_error : ''}`;
+      if (!canWriteBackup) backupNote.textContent = '只读令牌模式：仅支持查看备份状态、健康指标与一键验链。';
+      backupBody.replaceChildren();
+      if (!snapshots.length) {
+        row(backupBody, ['暂无备份快照', '默认关闭不主动写盘', '0 B', '0', '不含', '—', '—']);
+        return;
+      }
+      for (const snap of snapshots) {
+        const actionCell = node('div', '', 'jz-controls');
+        button(actionCell, '一键验链', () => run(() => verifySnapshot(snap.snapshot_id)));
+        if (canWriteBackup) {
+          const restoreBtn = button(actionCell, '预检还原', () => run(() => preflightRestoreSnapshot(snap.snapshot_id)));
+          restoreBtn.dataset.backupWrite = 'true';
+        }
+        row(backupBody, [
+          `${snap.snapshot_id} / ${snap.created_at || '—'}`,
+          snap.reason || 'unknown',
+          formatBytes(snap.size_bytes),
+          `${snap.audit_count ?? 0} (${snap.audit_verified ? '已验链' : '未验'})`,
+          snap.corpus_included ? `含 ${snap.corpus_file_count ?? 0} 份` : '不含',
+          hash(snap.db_sha256, run),
+          actionCell,
+        ], snap.manifest_valid === false ? 'jz-audit-broken' : '');
+      }
+    };
+    const loadBackup = async () => {
+      const data = await ctx.api('/api/audit/backup/status', options);
+      if (disposed) return;
+      renderBackup(data);
+    };
+    button(backupHeader, '刷新备份状态', () => run(loadBackup));
+    if (canWriteBackup) {
+      const runNowBtn = button(backupHeader, '立即备份', () => run(async () => {
+        backupNote.textContent = '正在创建原子热快照并验链...';
+        const res = await ctx.api('/api/audit/backup/run', {
+          ...options,
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({reason: 'manual_ui', verify_audit: true}),
+        });
+        if (disposed) return;
+        const merged = res && res.status ? {...res.status, snapshots: res.snapshots || [], self_health: res.self_health} : res;
+        renderBackup(merged);
+        backupNote.textContent = `已完成快照 ${res?.snapshot?.snapshot_id || ''}（审计链已验证）`;
+      }));
+      runNowBtn.dataset.backupWrite = 'true';
+      const saveBtn = button(backupForm, '保存备份配置', () => run(async () => {
+        const payload = {
+          enabled: Boolean(backupEnabled.checked),
+          include_signal_corpus: Boolean(backupCorpus.checked),
+          backup_on_close: Boolean(backupOnClose.checked),
+          max_snapshots: parseIntInput(backupMaxSnaps, '保留份数', 1),
+          max_total_mb: parseIntInput(backupMaxMb, '最大占用 MB', 1),
+          min_interval_sec: parseFloatInput(backupMinInterval, '最小间隔秒', 0),
+          audit_delta_threshold: parseIntInput(backupAuditDelta, '审计增量阈值', 1),
+        };
+        const res = await ctx.api('/api/audit/backup/config', {
+          ...options,
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload),
+        });
+        if (disposed) return;
+        renderBackup(res);
+        backupNote.textContent = payload.enabled ? '自动备份配置已保存并启用' : '自动备份配置已保存（当前关闭）';
+      }));
+      saveBtn.dataset.backupWrite = 'true';
+    }
+    run(check); run(loadRecords); run(loadReceipts); run(loadSkills); run(loadOverview); run(loadBackup);
     return () => { disposed = true; offWalTarget?.(); controller.abort(); host.replaceChildren(); };
   }});
 

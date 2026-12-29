@@ -10,6 +10,16 @@
 
 ## [Unreleased]
 
+### 2026-12-29 · 数据库备份、浏览器标签页与 Windows 控件
+
+- **运行中也能备份。** 用 `jizai backup run` 或工作台的 Audit 面板创建 SQLite 快照，恢复前可校验快照文件的 SHA-256 和审计链。自动备份默认关闭，可按快照数量和总容量限制保留范围。`jizai backup restore <snapshot_id>` 默认只预检，加上 `--apply` 才会替换数据库。
+- **查看资源占用。** `jizai status` 和 Audit 面板会显示自在法的内存占用、线程数和活跃会话，并在 SQLite 预写日志过大时提醒你。命令行只在指定 `--top-processes` 时采样其他进程。
+- **在后台标签页操作。** 开启[浏览器连接复用](docs/launcher_cdp_session_reuse.md)后，完整 MCP 和工作台都能新建标签页或窗口、切换和关闭标签页。挂载页面后，用唯一匹配的 CSS 选择器就能点击控件或替换文本，桌面鼠标保持原位。断开连接会保留标签页。
+- **复用已获授权的浏览器连接。** 如果浏览器签发了授权令牌，同一任务手动重连时可以复用内存中的令牌。在 Windows 上，同一可信客户端的多个会话可选择共用一条连接，各自管理页面引用和保活时长。安装[保活插件 0.2.0](https://github.com/zanex-dev/jizai-addons/blob/main/CHANGELOG_ZH.md)后，调用 `jizai_cdp_targets(status_only=true, include_skill=true)` 可同时获取操作指南和连接状态。
+- **看清 Windows 控件状态。** UI 自动化快照会显示匹配数量、截断原因、选中的标签页和开关状态。可用布尔值设置开关并核对回读结果。键鼠操作等待焦点时不再主动切换前台窗口，需要切换时显式调用 `window_focus`。
+- **一次匹配多个相关字段。** `NativeProcessSlot.scan_struct` 和 `jizai_trainer_radar(action="struct_scan")` 支持在限定范围内按多个字段筛选原生内存中的记录，并提取匹配值。Windows 进程列表会在可用时显示可执行文件路径。
+- **启动与维护。** 包导出和部分引擎组件改为按需加载。多个客户端首次同时打开数据库时，若 SQLite 正在启用 WAL，其他客户端会重试。CI 会对照源码检查[符号索引](AGENTS.md)。
+
 ### 应用接入与工作台
 
 - 新增 `python -m jizaihou.cli trainer demo`，用临时农场演示两次只读采样。[C# 示例](docs/JRP_PROTOCOL_QUICKSTART.md#zh)和[检查脚本](tools/check_jrp.py)覆盖只实现握手与根读取的应用。

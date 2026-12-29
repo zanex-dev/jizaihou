@@ -1,30 +1,42 @@
-"""Jizai Reality Protocol (JRP/1.0) package exports."""
+"""Jizai Reality Protocol (JRP/1.1) package exports (lazy-loaded)."""
 
 from __future__ import annotations
 
-from jizaihou.protocol.cdp_bridge import (
-    CdpPortScanner,
-    CdpVirtualStateSlot,
-    PersistentCdpSession,
-)
-from jizaihou.protocol.discovery import (
-    SlotAnnouncement,
-    SlotDiscoveryRegistry,
-)
-from jizaihou.protocol.jrp import (
-    JRP_METHODS,
-    JRP_VERSION,
-    JRP_WRITE_METHODS,
-    LOOPBACK_HOSTS,
-    STATE_OPERATIONS,
-    VALID_ACCESS_MODES,
-    JrpLoopbackClient,
-    JrpProtocolError,
-    JrpSlotServer,
-    Tier0RealityProtocolDriver,
-    mount_reality_slot,
-    parse_loopback_endpoint,
-)
+from importlib import import_module as _import_module
+
+_LAZY_EXPORTS: dict[str, str] = {
+    "CdpPortScanner": "cdp_bridge",
+    "CdpVirtualStateSlot": "cdp_bridge",
+    "PersistentCdpSession": "cdp_bridge",
+    "SlotAnnouncement": "discovery",
+    "SlotDiscoveryRegistry": "discovery",
+    "JRP_METHODS": "jrp",
+    "JRP_VERSION": "jrp",
+    "JRP_WRITE_METHODS": "jrp",
+    "LOOPBACK_HOSTS": "jrp",
+    "STATE_OPERATIONS": "jrp",
+    "VALID_ACCESS_MODES": "jrp",
+    "JrpLoopbackClient": "jrp",
+    "JrpProtocolError": "jrp",
+    "JrpSlotServer": "jrp",
+    "Tier0RealityProtocolDriver": "jrp",
+    "mount_reality_slot": "jrp",
+    "parse_loopback_endpoint": "jrp",
+}
+
+
+def __getattr__(name: str):
+    submod = _LAZY_EXPORTS.get(name)
+    if submod is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(_import_module(f".{submod}", __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
 
 __all__ = [
     "CdpPortScanner",

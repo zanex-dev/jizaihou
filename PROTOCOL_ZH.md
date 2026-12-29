@@ -468,10 +468,16 @@ Python 注册入口：`register_api_route(method, path, handler, plugin_name=...
 | `POST /api/trainer/watches/close` | `watch_id` | `watch_id, closed` | 关闭监视 |
 | `DELETE /api/trainer/watches` | `id or body.watch_id` | `watch_id, closed` | 关闭监视 |
 | `GET /api/observe/windows` | `q<=200?, limit=1..300, visible_only=0\|1` | `windows, platform_supported` | 只读窗口列表 |
-| `POST /api/observe/snapshot` | `hwnd>0, query<=200?, max_nodes=1..2000` | `hwnd, ok, tier, tree or nodes, truncated, error, platform_supported` | 上限 Tier 2；untrusted_external，禁止视觉回落 |
+| `POST /api/observe/snapshot` | `hwnd>0, query<=200?, max_nodes=1..2000` | `hwnd, ok, tier, tree or nodes, matched_count, truncated, truncation_reason, error, platform_supported` | 上限 Tier 2；untrusted_external，禁止视觉回落 |
 | `GET /api/observe/cdp` | `ports<=16?, timeout=0.1..1.0` | `targets, platform_supported` | 端口 1..65535；仅布尔 has_websocket_debugger_url |
 | `GET /api/observe/focus` | — | `supported, platform_supported, window` | 只读前台窗口 |
 | `GET /api/audit/verify` | — | `ok, checked_at, broken_at, broken_hashes, detail_error?` | 断链哈希仅 12 字符前缀 |
+| `GET /api/audit/health` | `top_processes=0\|1?` | `ok, self_health, top_processes?` | 设为 1 才采样其他进程 |
+| `GET /api/audit/backup/status` | `limit=1..200?` | 策略、`snapshots, self_health` | 快照按时间从新到旧排列 |
+| `POST /api/audit/backup/config` | 至少指定一项 `enabled, min_interval_sec, audit_delta_threshold, backup_on_close, include_signal_corpus, max_snapshots, max_total_mb` | 更新后的策略与快照列表 | 仅管理员。自动备份默认关闭 |
+| `POST /api/audit/backup/run` | `reason?, verify_audit?:bool` | `snapshot, status, snapshots, self_health` | 仅管理员。默认校验审计链 |
+| `POST /api/audit/backup/verify` | `snapshot_id` | 含 `ok, errors` 的校验报告 | 只读用户也可校验快照 |
+| `POST /api/audit/backup/restore` | `snapshot_id, dry_run?:bool, allow_active_daemon?:bool` | 预检或恢复报告 | 仅管理员。默认预检，仅 `dry_run=false` 时替换数据库 |
 | `GET /api/audit/records` | `limit=1..200, before?, after?, domain?, operation?, ok=0\|1?` | `records, next_before, next_after, has_more, window_limit, window_full, window_start, gap` | before/after 互斥；窗口 500 |
 | `GET /api/audit/receipts` | `limit=1..200, before?` | `supported, receipts, cursor/window metadata` | 能力缺失 supported=false |
 | `GET /api/skills/list` | — | `supported, skills` | 签名有效性；source=unknown / compiled_at=null |
@@ -571,6 +577,7 @@ Scan Lab 要求原生槽（否则 400 `unsupported_slot`），真实请求参数
 | `POST /api/ct/apply-entry` | `target, action=mutate\|freeze\|unfreeze, path?, value?, value_type?, interval_ms?, rule_id?, dry_run?, expected_rev?` | 原 trainer 响应；A+T，保留 WAL/审计/冻结限制 |
 | `GET /api/launcher/cdp/status` | 无参数，仅复用模式 | R 只返回 `state, keepalive_available`。A 另有 `connection_id, remaining_s, last_response_age_s, rtt_ms, reason` |
 | `POST /api/launcher/cdp/connection` | `action=connect, port` 或 `action=keepalive, connection_id, hold_s` 或 `action=disconnect, connection_id` | A，返回当前状态。过期标识返回 409，缺少保活策略时开启保活返回 503 |
+| `POST /api/launcher/cdp/page` | `connection_id, action=cdp_open\|cdp_activate\|cdp_close` | `ok, target_ref?` | A，仅限连接复用。打开页面可传 `url?, new_window?, background?`。切换和关闭页面必须传 `target_ref` |
 | `GET /api/launcher/cdp/targets` | `ports<=16?, timeout=0.1..1?` | R 可查本地 `title, ws_url`，省略带凭据的查询。已连接的 A 收到 `connection_id` 与各页 `target_ref, title` |
 | `POST /api/launcher/cdp/mount` | `slot_id, ws_url, app_name?, root_expr?` 或 `slot_id, connection_id, target_ref` | A，返回 `slot_id, target`。两种挂载方式互斥 |
 | `POST /api/launcher/cdp/eval` | `target, expression<=4096, confirm=slot_id` | `result` 或有界截断预览；A+T |
@@ -617,7 +624,7 @@ Runs 读取不恢复其他 owner 的快照；demo cwd 必须是引擎 home 的�
 
 ### 8.8 Wave 5：全量控件、作用域写入与纯内存 OCR
 
-Wave 5 保持 15 个导航面板、18 个可选插件及 §7 的精确 CSP。全部内置插件启用时，standalone 工作台注册 **132 个 method/path 对**，其中下表为 **21 条新增路由**。§8.1/§8.7 既有路由继续有效，本节补充其当前扩展契约。**R**、**A**、**T**、**S** 沿用 §8.7 定义；所有受限路由在分发前以 403 拒绝 `read_only_token`，条件式路由在挂载或写入前再次核验 admin。
+Wave 5 保持 15 个导航面板、18 个可选插件及 §7 的精确 CSP。下表记录 Wave 5 新增的 **21 条路由**。当前可用路由见 `GET /api/ui/manifest` 返回的 `api_routes`。§8.1/§8.7 既有路由继续有效，本节补充其当前扩展契约。**R**、**A**、**T**、**S** 沿用 §8.7 定义；所有受限路由在分发前以 403 拒绝 `read_only_token`，条件式路由在挂载或写入前再次核验 admin。
 
 | 精确方法 / 路径 | 请求 | 响应 / 权限 |
 | --- | --- | --- |
@@ -636,12 +643,20 @@ Wave 5 保持 15 个导航面板、18 个可选插件及 §7 的精确 CSP。全
 | `POST /api/automation/macro/compile` | `name, domain, trigger_pattern, intents[1..100], input_schema?, stage_candidate=true?, confirm=macro/compile` | 同上编译摘要；A+S(skills) |
 | `POST /api/automation/candidates/stage` | `kind=policy_patch\|skill, payload, target_id?, source_kind?, source_id?, confirm=candidates/stage` | `candidate_id, status=pending_review, next_panel=approval`；A+S(skills) |
 | `POST /api/observe/arm` | `scope_key=uia-act\|com-probe\|disarm` | `arm_token, scope_key, expires_in=60` 或 `armed=false`；A；独立单次令牌 |
-| `POST /api/observe/uia-act` | `hwnd, node_id 或 query, operation=invoke\|set_value, value<=4096?, confirm=uia:operation:hwnd` | `receipt`；A + 对应 observe 布防；UIA 层级上限、拒绝匹配宏 |
+| `POST /api/observe/uia-act` | `hwnd, node_id 或 query, operation=invoke\|set_value, value?:string<=4096\|bool, confirm=uia:operation:hwnd` | `receipt`。需要 A 和对应的 observe 布防，限 UIA 层级，拒绝匹配宏。 |
 | `POST /api/observe/com-probe` | `prog_id, member, action=get\|describe\|inspect\|invoke\|set, args<=16?, value?, confirm=com:action:prog_id:member` | `receipt`；A + 对应 observe 布防；COM 标识符校验及既有驱动白名单 |
 | `POST /api/signal-lab/extract` | `text<=8192, template<=4096` | 模板槽位提取结果；R |
 | `POST /api/signal-lab/collect` | `tier=a\|b\|c, corpus_dir?, fast?:bool, source_dir?, datasets?, ingest_specs<=20?, download=false?, confirm_download=false?, timeout_sec=1..20?, confirm=collect-<tier>` | 202 `job_id, status`；A；活跃作业 2 / 保留 32，语料目录重叠互斥、支持取消 |
 | `POST /api/runs/start-profile` | `cwd, profile_file, frozen_root, run_id?, confirm=start_profile` | 201 `run_id, state`；A；路径限 home，禁穿越/ADS/链接/junction；既有合法 profile，活跃托管运行最多 2 项 |
 | `POST /api/runs/watch` | `endpoint, run_id, auth_token?, after_epoch?, after_seq>=0?, max_events=1..200?` | `events, epoch, seq`；R；仅回环 JRP，禁止 query string；有界拉取、epoch 重同步、凭据/路径脱敏 |
+
+**UIA 快照。** 调用 `jizai_observe` 时传入正整数 `hwnd`，可选 `query` 和正整数 `max_nodes`（默认 40）。查询词参与排序。快照成功时，即使 `matched_count` 为 0，也可能返回其他控件。名称、值、角色或节点 ID 包含完整查询词或按空白拆分后的任意一个词，就计为命中，匹配时忽略大小写。先过滤过小的控件和空容器，再统计命中数，最后限制返回条数。查询为空时命中数记为 0。
+
+判断控件是否存在前，先检查 `output.truncated` 和 `output.truncation_reason`。快照不完整时，依次优先报告采集超时 `collection_timeout`、采集节点上限 `collection_max_nodes`、采集深度上限 `collection_max_depth`、返回条数上限 `max_nodes`。调高返回条数只对最后一种情况有效。快照完整时原因为 `null`。工作台还会报告显示层数上限 `web_max_depth`，以及旧驱动未指明原因的截断 `upstream`。
+
+桌面 `jizai_act` 将窗口句柄放在 `params.hwnd`。执行 `invoke` 或 `set_value` 时，使用刚观察到的 `params.node_id` 或能唯一定位控件的 `params.query`。与窗口句柄相同的 `target` 不会用于选择控件。确需搜索该数字时请显式填写 `params.query`。桌面点击坐标是相对窗口左上角的物理像素偏移。`type_text`、`key_press`、`hotkey` 分别使用 `text`、`key`、`hotkey`。
+
+**UIA 开关。** 在 Windows 上，`jizai_observe` 会在 `patterns` 中列出 `Toggle`，并用 `toggle_state` 单独报告 `on`、`off` 或 `indeterminate`。要关闭开关，在同一会话中调用 `jizai_act`，指定 `domain=desktop`、`operation=set_value`，将 `params` 设为 `{"hwnd":123,"node_id":"<观察到的 ID>","value":false}`。开启时用 JSON 布尔值 `true`。字符串仍按文本处理。驱动在操作前重读状态，已经匹配就跳过，状态不确定就停下。每次请求最多切换一次。成功时可查看 `post_diff` 的 `before`、`after` 和 `changed`。回读无法确认时返回 `outcome_unknown`，不会重试写入或改用鼠标。请重新观察后再决定下一步。
 
 `trainer/attach` 新增 `mode=jrp`，使用 `endpoint, target_id, auth_token?`。Native/Python/JRP 默认 inspect-only；读写附着须 admin、`inspect_only=false` 或 `access_mode=mutable|read_write`、`allow_read_write=true`、`confirm=enable_read_write`。JRP 握手和目标身份绑定服务端凭据，浏览器不接收 auth_token。`launcher/python/start` 采用同样的显式读写选择，在 `confirm=launch` 之外另需 `read_write_confirm=enable_read_write`，凭据在服务端生成。停止/卸载核验托管进程和绑定身份。`trainer/write/commit` 后端原已存在，Wave 5 补齐前端控件，保留 A+T 授权。
 
@@ -672,18 +687,24 @@ Trainer 扫描与 Scan Lab session 暴露 `unknown`、`utf8`、`utf16le`、`case
 
 默认模式下，CDP 发现仍优先 `/json/list`。失败或为空时，`CdpPortScanner.scan()` 与 `engine.discover_cdp_targets()` 接受显式 `devtools_active_port`；否则先检查 `LOCALAPPDATA` 下 Chrome、Edge 和 Chromium 的标准用户数据目录，再按顺序检查宿主环境变量 `JIZAIHOU_CDP_USER_DATA_DIRS` 指定的本机绝对目录（Windows 用分号分隔）。每个目录只读取 `DevToolsActivePort`。单个文件异常时继续查找其他候选。显式指定的文件具有排他优先级。只读本地文件最多读取 4097 字节，超过 4096 字节即拒绝；文件端口须匹配被探端口，浏览器路径须为 `/devtools/browser/<id>`。回环 `PersistentCdpSession` 调用 `Target.getTargets`；普通目标保留 `id/type/title/url/webSocketDebuggerUrl/host/port`，增加 `discovery="browser_ws"`，页面端点为 `/devtools/page/<targetId>`，可沿用虚拟槽挂载。诊断记录使用 `reason_code=cdp_active_port_invalid|cdp_browser_ws_refused` 与 `host_hint`，不作为可挂载目标；Launcher 单独返回 `diagnostics`。调试确认必须由用户批准，发现流程不点击或绕过提示。
 
-Desktop 单步动作接受 `params.await_user_focus_ms`：整数 0..30000，默认 0，拒绝布尔值。正值的同一预算覆盖两个等待阶段：先以不超过 100ms 的间隔轮询目标 HWND 是否前台，每轮检查 corner failsafe/取消，不调用 `check_safe_to_act`；再等待输入静止至少 0.8 秒，期间保持目标前台。前台离开、corner 或取消立即中止。继续前照常执行完整 `HumanYieldGuard` 与 `PreDispatchLiveGuard`，阈值不变。默认 0 保持立即返回。聚焦被拒含 `needs_user_focus=true`、`hwnd`、`reason_code`、`host_hint`；有界等待另含 `waited_ms`、`phase`（`focus`、`idle` 或 `ready`），超时为 `foreground_lock` 或 `human_input_active`。MCP `jizai_act` 描述此参数，Web automation 沿原作用域 `params` 接线透传；不绕过前台锁，不修改 security 或增设守卫例外。
+执行 `click`、`type_text`、`key_press`、`hotkey` 时，正数 `params.await_user_focus_ms` 只会被动等待。普通输入不会主动切换前台或还原最小化窗口。需要主动请求前台并还原目标时显式调用 `window_focus`。也可以用 `window_restore` 单独请求还原。
+
+预算接受 0 到 30000 毫秒的整数，拒绝布尔值。默认 0 会立即检查输入是否已空闲 350 毫秒。正数预算覆盖等待前台和等待至少 800 毫秒输入空闲两个阶段，轮询间隔最多 100 毫秒。等待空闲期间切走前台会中止操作。经用户授权连续操作时，可以用 `ignore_human_yield=true` 跳过空闲检查，可能与用户争用鼠标。前台输入仍须通过焦点、取消、四角急停、窗口身份和几何位置检查。`speculative_batch` 不接受这个开关。
+
+通过 `post_diff.waited_ms` 和 `phase`（`focus`、`idle`、`ready`、`guards`）查看等待耗时和阶段。聚焦被拒时回执含 `needs_user_focus`、`hwnd`、`reason_code` 和 `host_hint`。超时报告 `foreground_lock` 或 `human_input_active`。MCP 与工作台自动化使用同一组参数。
 
 最终守卫检查耗尽预算时，回执使用 `phase="guards"` 并拒绝派发；其他最终守卫拒绝保留既有回执格式。现有 router 已按层级优先尝试受支持的 CDP 操作，再到 Tier 3。Desktop 物理坐标不自动翻译为 CDP CSS 视口坐标；调用方显式使用受支持的 CDP 操作及绑定。
 
 #### 显式连接与可选保活
 
-启用 `--cdp-reuse` 时，扫描只做 HTTP 发现和本地文件校验。需要浏览器授权时返回 `cdp_connect_required`。状态查询不发起扫描。当前独立工作台启用全部内置插件时，默认有 133 个方法与路径组合，含 `POST /api/providers/refresh`。CDP 复用和 JRP 事件流保活各增加两条路由，单独启用时 135 条，同时启用时 137 条。客户端应检查 `manifest.api_routes`。
+启用 `--cdp-reuse` 时，扫描只做 HTTP 发现和本地文件校验。需要浏览器授权时返回 `cdp_connect_required`。状态查询不发起扫描。独立工作台启用全部内置插件时，基础配置有 139 个方法与路径组合。CDP 复用增加 3 条路由，JRP 持久订阅增加 2 条。客户端以 `GET /api/ui/manifest` 返回的 `api_routes` 为准。
 
 1. 完整 MCP 调 `jizai_trainer_attach(action="cdp_connect", port=...)`，拿到 `pending` 和 `connection_id`。若目标浏览器提示调试授权，由本人确认，等待上限 60 秒。通过 `jizai_cdp_targets(status_only=true)` 查状态。拒绝、取消或超时后须手动重连。
 2. 状态为 `connected` 后，用 `jizai_cdp_targets(connection_id=...)` 选页，再调 `jizai_trainer_attach(action="mount_cdp", connection_id=..., target_ref=..., slot_id=...)`。同一任务中的 `jizai_state_inspect(target=..., path=...)`、`jizai_cdp_eval(slot_id=..., expression=...)` 和支持的页面动作复用该槽位。原有 `ws_url` 直连方式独立使用。Launcher 求值仍需布防并手输槽位 ID。
 3. 普通空闲 300 秒后释放。可选插件 `connection_keepalive` 通过 `connection.keepalive.plan` 提供策略。用 `jizai_trainer_attach(action="cdp_keepalive", connection_id=..., hold_s=3600)` 设固定期限，传 0 关闭保活并恢复普通计时。空闲 30 秒发一次 Ping，5 秒未收到匹配的 Pong 进入 `suspect` 并暂停操作，等 5 秒复核一次。忙碌时推迟探测。状态查询和心跳不续期。
 4. 用 `jizai_trainer_attach(action="cdp_disconnect", connection_id=...)` 取消等待或立即断开。收到关闭帧、EOF、复核失败或到期时状态变为 `closed`，旧绑定失效，结果未知的操作不重放。安装、回退和模拟测量见[操作指南](docs/launcher_cdp_session_reuse.md)。
+
+同一任务主动重连同一浏览器实例时可复用浏览器签发的调试授权，令牌仅驻留内存，不出现在协议参数或返回值中。Windows 独立完整 MCP 可通过宿主环境变量 `JIZAIHOU_CDP_SHARE_KEY` 选择[同一桌面客户端内的连接共享](docs/launcher_cdp_session_reuse.md)。各窗口仍要显式连接，独立管理连接编号、页面引用、槽位与保活。最后一个窗口退出时关闭浏览器连接。
 
 ## 9. 前端上下文、主题与 SSE
 

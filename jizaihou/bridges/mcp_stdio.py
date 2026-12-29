@@ -163,12 +163,18 @@ def build_jizai_tool_specs(
 
     def _observe(args: Mapping[str, Any]) -> Any:
         hwnd = int(args["hwnd"])
+        params = {"hwnd": hwnd, "query": str(args.get("query", ""))}
+        if "max_nodes" in args:
+            limit = args["max_nodes"]
+            if type(limit) is not int or limit < 1:
+                raise ValueError("max_nodes must be a positive integer")
+            params["max_nodes"] = limit
         intent = ActionIntent(
             intent_id=f"mcp-obs-{uuid.uuid4().hex[:8]}",
             domain="desktop",
             operation="snapshot",
             target=str(hwnd),
-            params={"hwnd": hwnd, "query": str(args.get("query", ""))},
+            params=params,
         )
         return _dispatch(intent)
 
@@ -527,10 +533,17 @@ def build_jizai_tool_specs(
 
     def _cdp_targets(args: Mapping[str, Any]) -> Any:
         if "status_only" in args:
-            check_fields(args, "status_only")
-            if args["status_only"] is not True:
-                raise ValueError("Expected status_only=true")
-            return manager.status(owner)
+            check_fields(args, "status_only include_skill" if "include_skill" in args else "status_only")
+            include_skill = args.get("include_skill", False)
+            if args["status_only"] is not True or type(include_skill) is not bool:
+                raise ValueError("Expected status_only=true and optional boolean include_skill")
+            status = manager.status(owner)
+            status["keepalive_active"] = (status["state"] == "connected" and status["keepalive_available"]
+                                          and (status["remaining_s"] or 0) > 0)
+            if include_skill:
+                skill = engine.kernel.commands.get("connection.keepalive.browser_skill")
+                status["browser_skill"] = skill.handler() if skill else None
+            return status
         if "connection_id" in args:
             check_fields(args, "connection_id")
             return {"targets": manager.pages(owner, args["connection_id"])}
@@ -546,6 +559,11 @@ def build_jizai_tool_specs(
         if action == "cdp_connect":
             check_fields(args, "action port")
             return manager.connect(owner, args["port"])
+        if action in ("cdp_open", "cdp_activate", "cdp_close"):
+            if not managed or "connection_id" not in args:
+                raise ValueError("Expected a managed browser connection")
+            with engine.cdp_scope(owner):
+                return engine.manage_cdp_page(**dict(args, action=action))
         if action == "cdp_keepalive":
             check_fields(args, "action connection_id hold_s")
             return manager.set_hold(owner, args["connection_id"], args["hold_s"])
@@ -661,12 +679,23 @@ def build_jizai_tool_specs(
     def _trainer_radar(args: Mapping[str, Any]) -> Any:
         action = str(args["action"]).strip().lower()
         target = str(args.get("target") or args.get("endpoint") or "")
+        struct_only_keys = ("anchor", "from_candidates", "base_offset", "fields", "extract", "max_anchor_hits")
         has_range_bound = ("start_address" in args) or ("end_address" in args)
         has_preview_limit = "preview_limit" in args
-        if has_range_bound and action != "scan_first":
-            raise ValueError("start_address and end_address are only supported for native scan_first")
-        if has_preview_limit and action not in ("scan_first", "scan_next"):
-            raise ValueError("preview_limit is only supported for native scan_first and scan_next")
+        has_struct_arg = any(k in args for k in struct_only_keys)
+        slot = engine.state_slots.get(target)
+        is_native_slot = getattr(slot, "slot_type", "") == "native"
+        if has_struct_arg and not is_native_slot:
+            raise ValueError("Advanced memory scans require a mounted native slot")
+        if has_struct_arg and action != "struct_scan":
+            raise ValueError(
+                "anchor, from_candidates, base_offset, fields, extract, and max_anchor_hits "
+                "are only supported for native struct_scan"
+            )
+        if has_range_bound and action not in ("scan_first", "struct_scan"):
+            raise ValueError("start_address and end_address are only supported for native scan_first and struct_scan")
+        if has_preview_limit and action not in ("scan_first", "scan_next", "struct_scan"):
+            raise ValueError("preview_limit is only supported for native scan_first, scan_next, and struct_scan")
         if "start_address" in args and (type(args["start_address"]) is not int):
             raise ValueError("start_address must be an integer")
         if "end_address" in args and (type(args["end_address"]) is not int):
@@ -691,6 +720,7 @@ def build_jizai_tool_specs(
             "scan_next": "state_scan_next",
             "scan_reset": "state_scan_reset",
             "pointer_scan": "state_scan_first",
+            "struct_scan": "state_scan_first",
         }
         if action not in op_map:
             raise ValueError(
@@ -731,15 +761,21 @@ def build_jizai_tool_specs(
             "tolerance",
             "max_depth",
             "max_candidates",
+            "anchor",
+            "from_candidates",
+            "base_offset",
+            "fields",
+            "extract",
+            "max_anchor_hits",
         ):
             if key in args and args[key] is not None:
                 params[key] = args[key]
-        slot = engine.state_slots.get(target)
-        native_scan = getattr(slot, "slot_type", "") == "native" and action in (
-            "scan_first", "scan_next", "scan_reset", "pointer_scan")
+        native_scan = is_native_slot and action in (
+            "scan_first", "scan_next", "scan_reset", "pointer_scan", "struct_scan")
         if native_scan:
             params.update(native=True, action=action)
-        elif (action == "pointer_scan" or "ignore_case" in params or "max_scan_bytes" in params
+        elif (action in ("pointer_scan", "struct_scan") or has_struct_arg
+              or "ignore_case" in params or "max_scan_bytes" in params
               or has_range_bound or has_preview_limit
               or params.get("mode") in ("unknown", "text") or params.get("value_type") in ("utf8", "utf16le")):
             raise ValueError("Advanced memory scans require a mounted native slot")
@@ -761,13 +797,22 @@ def build_jizai_tool_specs(
                 keys = ("target_address", "max_depth", "max_offset", "max_chains", "pointer_size",
                         "max_region_bytes", "max_scan_bytes", "max_iterations")
                 result = slot.scan_pointer_chains(**{k: params[k] for k in keys if k in params})
+            elif action == "struct_scan":
+                keys = (
+                    "anchor", "from_candidates", "base_offset", "fields", "extract",
+                    "pointer_size", "alignment", "writable_only", "max_results",
+                    "max_scan_bytes", "max_anchor_hits", "start_address", "end_address",
+                )
+                scan_args = {k: args[k] for k in keys if k in args}
+                if "max_results" not in scan_args and "max_candidates" in params:
+                    scan_args["max_results"] = params["max_candidates"]
+                result = slot.scan_struct(**scan_args)
             else:
                 keys = (("value", "value_type", "mode", "min_value", "max_value", "pattern", "alignment",
                          "max_results", "writable_only", "ignore_case", "max_scan_bytes",
                          "start_address", "end_address") if action == "scan_first"
                         else ("mode", "value", "min_value", "max_value", "tolerance") if action == "scan_next" else ())
                 scan_args = {k: params[k] for k in keys if k in params}
-                preview_limit = params.get("preview_limit", 50)
                 if action != "scan_reset":
                     if isinstance(params.get("range"), (list, tuple)) and len(params["range"]) == 2:
                         for key, bound in zip(("min_value", "max_value"), params["range"]):
@@ -777,25 +822,26 @@ def build_jizai_tool_specs(
                     if action == "scan_first" and "max_results" not in scan_args and "max_candidates" in params:
                         scan_args["max_results"] = params["max_candidates"]
                 result = getattr(slot, action)(**scan_args)
-                if action in ("scan_first", "scan_next") and isinstance(result, dict) and isinstance(result.get("candidates"), list):
-                    full_candidates = result["candidates"]
-                    stored = len(full_candidates)
-                    max_preview_bytes = 2 * 1024 * 1024
-                    preview_items: list[Any] = []
-                    preview_bytes = 2  # "[]"
-                    for item in full_candidates[:preview_limit]:
-                        sep_bytes = 2 if preview_items else 0  # ", "
-                        # Match handle_request (ensure_ascii=False, default separators) -> serve_stdio (ensure_ascii=True).
-                        item_inner = json.dumps(item, ensure_ascii=False)
-                        item_bytes = len(json.dumps(item_inner, ensure_ascii=True).encode("utf-8")) - 2
-                        if preview_bytes + sep_bytes + item_bytes > max_preview_bytes:
-                            break
-                        preview_items.append(item)
-                        preview_bytes += sep_bytes + item_bytes
-                    result["candidates"] = preview_items
-                    result["stored_candidates"] = stored
-                    result["returned_candidates"] = len(preview_items)
-                    result["candidates_truncated_in_response"] = len(preview_items) < stored
+            if action in ("scan_first", "scan_next", "struct_scan") and isinstance(result, dict) and isinstance(result.get("candidates"), list):
+                preview_limit = params.get("preview_limit", 50)
+                full_candidates = result["candidates"]
+                stored = len(full_candidates)
+                max_preview_bytes = 2 * 1024 * 1024
+                preview_items: list[Any] = []
+                preview_bytes = 2  # "[]"
+                for item in full_candidates[:preview_limit]:
+                    sep_bytes = 2 if preview_items else 0  # ", "
+                    # Match handle_request (ensure_ascii=False, default separators) -> serve_stdio (ensure_ascii=True).
+                    item_inner = json.dumps(item, ensure_ascii=False)
+                    item_bytes = len(json.dumps(item_inner, ensure_ascii=True).encode("utf-8")) - 2
+                    if preview_bytes + sep_bytes + item_bytes > max_preview_bytes:
+                        break
+                    preview_items.append(item)
+                    preview_bytes += sep_bytes + item_bytes
+                result["candidates"] = preview_items
+                result["stored_candidates"] = stored
+                result["returned_candidates"] = len(preview_items)
+                result["candidates_truncated_in_response"] = len(preview_items) < stored
             receipt = ActionReceipt(intent_id=intent.intent_id, ok=True, output=result,
                                     channel_used=ChannelTier.TIER_0_PROGRAMMATIC)
             engine.audit_ledger.append("action_executed", {"intent_id": intent.intent_id, "operation": intent.operation,
@@ -934,10 +980,19 @@ def build_jizai_tool_specs(
         ),
         JizaiToolSpec(
             name="jizai_observe",
-            description="Capture a compact pruned UIA semantic snapshot for a target HWND.",
+            description=("Capture a compact pruned UIA semantic snapshot for a target HWND. "
+                         "Query ranks nodes. Check output.matched_count and truncation_reason even on success. "
+                         "Tab items with SelectionItem report is_selected. Use invoke on their node_id to select. "
+                         "Toggle controls report toggle_state (on, off, indeterminate). "
+                         "Use set_value with a boolean to request a specific state."),
             input_schema={
                 "type": "object",
-                "properties": {"hwnd": {"type": "integer"}, "query": {"type": "string"}},
+                "properties": {
+                    "hwnd": {"type": "integer", "minimum": 1},
+                    "query": {"type": "string", "description": "Rank by name, role, value or node ID."},
+                    "max_nodes": {"type": "integer", "minimum": 1, "default": 40,
+                                  "description": "Limit returned nodes. Collection depth and time limits still apply."},
+                },
                 "required": ["hwnd"],
             },
             read_only=True,
@@ -945,19 +1000,42 @@ def build_jizai_tool_specs(
         ),
         JizaiToolSpec(
             name="jizai_act",
-            description=("Execute a single desktop action on params.hwnd." if desktop_only else
-                         "Route and execute a structured ActionIntent through the four-tier waterfall."),
+            description=(("Execute a single desktop action on params.hwnd." if desktop_only else
+                         "Route and execute a structured ActionIntent through the four-tier waterfall. "
+                         "On CDP pages use domain=cdp, target=slot_id. Prefer dispatch_click with params.selector "
+                         "(unique CSS) or insert_text with selector and text to replace a field, including in "
+                         "background tabs. Inspect again before retrying an uncertain outcome.") +
+                         " For desktop Toggle controls use set_value with params.hwnd, node_id and boolean value. "
+                         "Matching states are skipped. Check post_diff for the observed result."),
             input_schema={
                 "type": "object",
                 "properties": {
                     "domain": {"type": "string"},
-                    "operation": {"type": "string"},
-                    "target": {"type": "string"},
+                    "operation": {"type": "string", "description": "Desktop operations include " + ", ".join(_DESKTOP_OPERATIONS) + "."},
+                    "target": {"type": "string", "description": "For UIA omit target. Use params.hwnd and specify node_id or a unique query for invoke and set_value."},
                     "params": {"type": "object", "properties": {
+                        "hwnd": {"type": "integer", "minimum": 1, "description": "Desktop window from jizai_windows."},
+                        "node_id": {"type": "string", "description": "Current jizai_observe ID for invoke or set_value."},
+                        "query": {"type": "string", "description": "Rank a snapshot or identify a unique UIA target."},
+                        "value": {"description": "UIA set_value accepts a string for text or a boolean for Toggle."},
+                        "max_nodes": {"type": "integer", "description": "Snapshot output limit, default 40 for UIA."},
+                        "min_area": {"type": "integer", "description": "Minimum UIA node area in square pixels."},
+                        "text": {"type": "string", "description": "Text to type with type_text or insert with insert_text."},
+                        "key": {"type": "string", "description": "Single key for key_press, e.g. enter."},
+                        "hotkey": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
+                                   "description": "Key chord for hotkey, e.g. ctrl+shift+p."},
+                        "x": {"type": "integer" if desktop_only else "number",
+                              "description": "Desktop click offset in physical pixels from the window's left edge."},
+                        "y": {"type": "integer" if desktop_only else "number",
+                              "description": "Desktop click offset in physical pixels from the window's top edge."},
+                        "button": {"type": "string", "description": "Desktop click button (left, middle or right)."},
+                        "roi": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4,
+                                "description": "Capture or locate within [x, y, width, height] relative to the window."},
+                        "background_message": {"type": "boolean", "description": "Use Win32 window messages on supported controls."},
                         "ignore_human_yield": {"type": "boolean", "default": False,
-                            "description": "Skip human idle yield; may take over the mouse. Screen-corner emergency stop remains active."},
+                            "description": "Only for approved uninterrupted input. Skip idle checks, possibly taking over the mouse. Focus checks and screen-corner stop remain active."},
                         "await_user_focus_ms": {"type": "integer", "minimum": 0, "maximum": 30000, "default": 0,
-                            "description": "Desktop single action: wait for user focus and >=0.8s idle within one budget, then recheck all guards; foreground_lock returns needs_user_focus/hwnd/waited_ms/phase."}}},
+                            "description": "Desktop input waits passively for foreground and 800 ms idle within this budget. Zero checks 350 ms idle immediately. Only window_focus requests focus. Inspect post_diff.waited_ms and phase."}}},
                 },
                 "required": ["domain", "operation"],
             },
@@ -994,7 +1072,7 @@ def build_jizai_tool_specs(
         ),
         JizaiToolSpec(
             name="jizai_trainer_scan",
-            description="Quick-scan a Python repository to build a base JizaiTrainerTable of state addresses and commands.",
+            description="Quick-scan a polyglot repository (Python/JS/TS/Rust/Go/C#/GDScript/C++) to build a base JizaiTrainerTable of state addresses and commands.",
             input_schema={
                 "type": "object",
                 "properties": {
@@ -1023,7 +1101,10 @@ def build_jizai_tool_specs(
         ),
         JizaiToolSpec(
             name="jizai_state_inspect",
-            description="Inspect a live state slot or JRP/1.0 loopback endpoint at a given object path.",
+            description=(
+                "Inspect a live state slot, JRP/1.1 loopback endpoint (object path), or NativeProcessSlot "
+                "(hex address / pointer chain path, e.g. '0x1000:u32' or '[mod.exe+0x10]@4+0x8:ruby_fixnum')."
+            ),
             input_schema={
                 "type": "object",
                 "properties": {
@@ -1039,7 +1120,10 @@ def build_jizai_tool_specs(
         ),
         JizaiToolSpec(
             name="jizai_state_mutate",
-            description="Mutate, undo, redo, or commit a live state slot or JRP/1.0 endpoint through the taint gate and audit ledger.",
+            description=(
+                "Mutate, undo, redo, or commit a live state slot, JRP/1.1 endpoint (object path), or "
+                "mutable NativeProcessSlot (hex address / pointer chain path) through the taint gate, WAL, and audit ledger."
+            ),
             input_schema={
                 "type": "object",
                 "properties": {
@@ -1135,7 +1219,10 @@ def build_jizai_tool_specs(
         ),
         JizaiToolSpec(
             name="jizai_trainer_slots",
-            description="List active discovered local JRP/1.0 loopback slots without needing port numbers.",
+            description=(
+                "List active discovered local JRP/1.1 loopback slots (action='list', optional probe_handshake) "
+                "or list native write-ahead log transactions (action='wal_list')."
+            ),
             input_schema={
                 "type": "object",
                 "properties": {
@@ -1152,7 +1239,10 @@ def build_jizai_tool_specs(
         ),
         JizaiToolSpec(
             name="jizai_trainer_ct",
-            description="Manage persisted SQLite .CT trainer tables (list, show, scan_save with fingerprint cache, delete, export_jct, import_jct).",
+            description=(
+                "Manage persisted SQLite .CT trainer tables and native WAL recovery "
+                "(list, show, scan_save with fingerprint cache, delete, export_jct, import_jct, wal_recover)."
+            ),
             input_schema={
                 "type": "object",
                 "properties": {
@@ -1234,7 +1324,12 @@ def build_jizai_tool_specs(
         ),
         JizaiToolSpec(
             name="jizai_trainer_attach",
-            description="Hot-attach/detach JRP/1.0 on a live Python PID via sys.remote_exec or mount a CDP WebSocket target as a virtual state slot.",
+            description=(
+                "Attach/detach a live native OS process PID as a guarded NativeProcessSlot "
+                "(native=true, access_mode='inspect_only' default or 'mutable'), hot-attach/detach "
+                "JRP/1.0 on a live Python PID via sys.remote_exec, or mount a CDP WebSocket target "
+                "as a virtual state slot."
+            ),
             input_schema={
                 "type": "object",
                 "properties": {
@@ -1243,7 +1338,10 @@ def build_jizai_tool_specs(
                         "enum": ["attach_pid", "detach_pid", "mount_cdp"],
                     },
                     "pid": {"type": "integer"},
-                    "native": {"type": "boolean"},
+                    "native": {
+                        "type": "boolean",
+                        "description": "Attach/detach a native OS process PID via NativeProcessSlot instead of Python sys.remote_exec.",
+                    },
                     "slot_id": {"type": "string"},
                     "ws_url": {"type": "string"},
                     "app_name": {"type": "string"},
@@ -1259,7 +1357,10 @@ def build_jizai_tool_specs(
         ),
         JizaiToolSpec(
             name="jizai_state_freeze",
-            description="Manage 0-token state freeze/unfreeze and conditional watch/unwatch rules on a JRP/1.0 slot or endpoint.",
+            description=(
+                "Manage 0-token state freeze/unfreeze and conditional watch/unwatch rules on a JRP/1.1 slot, "
+                "endpoint, or mutable NativeProcessSlot (object path or hex/pointer-chain path)."
+            ),
             input_schema={
                 "type": "object",
                 "properties": {
@@ -1287,13 +1388,17 @@ def build_jizai_tool_specs(
         ),
         JizaiToolSpec(
             name="jizai_trainer_radar",
-            description="Find live heap instances, run Cheat Engine style differential value scans, and promote discovered addresses into the active slot and SQLite .CT vault.",
+            description=(
+                "Find live heap instances, run Cheat Engine style differential value scans, pointer chain scans, "
+                "and native cross-pointer compound structure scans (struct_scan), and promote discovered addresses "
+                "into the active slot and SQLite .CT vault."
+            ),
             input_schema={
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["heap_find", "scan_first", "scan_next", "scan_reset", "pointer_scan", "promote"],
+                        "enum": ["heap_find", "scan_first", "scan_next", "scan_reset", "pointer_scan", "struct_scan", "promote"],
                     },
                     "target": {"type": "string"},
                     "endpoint": {"type": "string"},
@@ -1317,9 +1422,80 @@ def build_jizai_tool_specs(
                     "writable_only": {"type": "boolean"},
                     "ignore_case": {"type": "boolean", "description": "ASCII text matching only"},
                     "max_scan_bytes": {"type": "integer"},
-                    "start_address": {"type": "integer", "description": "Inclusive start address for native scan_first ([start_address, end_address))."},
-                    "end_address": {"type": "integer", "description": "Exclusive end address for native scan_first ([start_address, end_address))."},
-                    "preview_limit": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 50, "description": "Max candidates returned in MCP response for native scan_first/scan_next (subject also to a 2 MiB JSON byte ceiling); slot retains full stored candidates."},
+                    "start_address": {"type": "integer", "description": "Inclusive start address for native scan_first/struct_scan ([start_address, end_address))."},
+                    "end_address": {"type": "integer", "description": "Exclusive end address for native scan_first/struct_scan ([start_address, end_address))."},
+                    "preview_limit": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 50, "description": "Max candidates returned in MCP response for native scan_first/scan_next/struct_scan (subject also to a 2 MiB JSON byte ceiling); slot retains full stored candidates."},
+                    "anchor": {
+                        "type": "object",
+                        "description": "Anchor specification for native struct_scan (mode: exact/aob/text/range, value/pattern/min_value/max_value, value_type, ignore_case).",
+                        "properties": {
+                            "mode": {"type": "string", "enum": ["exact", "aob", "text", "range"]},
+                            "value": {},
+                            "value_type": {"type": "string"},
+                            "pattern": {"type": "string"},
+                            "min_value": {"type": "number"},
+                            "max_value": {"type": "number"},
+                            "ignore_case": {"type": "boolean"},
+                        },
+                    },
+                    "from_candidates": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "For native struct_scan, filter existing slot candidates instead of scanning process memory from an anchor.",
+                    },
+                    "base_offset": {
+                        "type": "integer",
+                        "default": 0,
+                        "description": "Signed byte offset added to each anchor/candidate hit address to obtain the structure base address (struct_scan).",
+                    },
+                    "fields": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "offset": {"type": "integer"},
+                                "offsets": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 5},
+                                "pointer_size": {"type": "integer", "enum": [4, 8]},
+                                "value_type": {"type": "string"},
+                                "eq": {},
+                                "ne": {},
+                                "min": {"type": "number"},
+                                "max": {"type": "number"},
+                                "in": {"type": "array"},
+                                "mask": {"type": "integer", "minimum": 0},
+                                "masked_eq": {"type": "integer"},
+                                "readable_ptr": {"type": "boolean"},
+                                "writable_ptr": {"type": "boolean"},
+                                "non_null_ptr": {"type": "boolean"},
+                            },
+                        },
+                        "maxItems": 32,
+                        "description": "Compound structure field predicates (AND-combined; supports single offset or 1..5-element pointer chain offsets) for native struct_scan.",
+                    },
+                    "extract": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "offset": {"type": "integer"},
+                                "offsets": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 5},
+                                "pointer_size": {"type": "integer", "enum": [4, 8]},
+                                "value_type": {"type": "string"},
+                            },
+                            "required": ["name"],
+                        },
+                        "maxItems": 32,
+                        "description": "Named fields to read and attach to each matched candidate in native struct_scan.",
+                    },
+                    "max_anchor_hits": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500000,
+                        "default": 50000,
+                        "description": "Maximum number of anchor/candidate hits inspected per native struct_scan call.",
+                    },
                     "target_address": {"type": "integer"},
                     "max_offset": {"type": "integer"},
                     "max_chains": {"type": "integer"},
@@ -1437,13 +1613,21 @@ def build_jizai_tool_specs(
     ]
     if managed:
         schemas = {s.name:s.input_schema for s in all_specs}
+        schemas["jizai_act"]["properties"]["params"]["properties"]["selector"] = {
+            "type": "string", "minLength": 1,
+            "description": "CDP only. Unique CSS selector for dispatch_click or insert_text (replace text)."}
         attach = schemas["jizai_trainer_attach"]["properties"]
-        attach["action"]["enum"].extend(["cdp_connect", "cdp_keepalive", "cdp_disconnect"])
+        attach["action"]["enum"].extend(["cdp_connect", "cdp_keepalive", "cdp_disconnect",
+                                        "cdp_open", "cdp_activate", "cdp_close"])
         attach.update(port={"type":"integer", "minimum":1, "maximum":65535},
                       connection_id={"type":"string"}, target_ref={"type":"string"},
+                      url={"type":"string", "description":"HTTP(S) URL or about:blank for cdp_open."},
+                      new_window={"type":"boolean", "default":False},
+                      background={"type":"boolean", "default":True},
                       hold_s={"type":"integer", "minimum":0, "description":"Seconds to hold. Zero stops keepalive."})
         schemas["jizai_cdp_targets"]["properties"].update(
-            status_only={"type":"boolean", "description":"Return current connection status only."},
+            status_only={"type":"boolean", "description":"Check this task's connection and keepalive_active without dialing."},
+            include_skill={"type":"boolean", "description":"With status_only=true, read the packaged browser skill if installed."},
             connection_id={"type":"string", "description":"List approved pages for this connection."})
         evaluation = schemas["jizai_cdp_eval"]
         evaluation["properties"]["slot_id"] = {"type":"string"}
@@ -1454,7 +1638,9 @@ def build_jizai_tool_specs(
                 all_specs[index] = replace(spec, description=spec.description +
                     " To connect a CDP browser such as Chrome or Edge use cdp_connect(port), then jizai_cdp_targets(status_only=true) "
                     "and jizai_cdp_targets(connection_id). Use mount_cdp(connection_id,target_ref,slot_id), "
-                    "cdp_keepalive(connection_id,hold_s), cdp_disconnect(connection_id).")
+                    "cdp_keepalive(connection_id,hold_s), cdp_disconnect(connection_id). "
+                    "cdp_open(connection_id,url?,new_window?,background?) returns a target_ref for mounting. "
+                    "cdp_activate and cdp_close require connection_id and target_ref. cdp_close closes the actual tab.")
     annotated_specs = [
         replace(s, annotations=_resolve_tool_annotations(s))
         for s in all_specs
@@ -1468,6 +1654,7 @@ def build_jizai_tool_specs(
                 spec.input_schema["properties"]["domain"]["enum"] = ["desktop"]
             if spec.name == "jizai_act":
                 spec.input_schema["properties"]["operation"]["enum"] = list(_DESKTOP_OPERATIONS)
+                spec.input_schema["properties"]["params"]["properties"]["value"]["type"] = ["string", "boolean"]
             elif spec.name == "jizai_visual_act":
                 spec.input_schema["properties"]["mode"]["enum"] = ["once"]
         return specs
@@ -1493,6 +1680,7 @@ class JizaiMcpServer:
                 raise ValueError("Desktop MCP requires a local engine")
         self._engine = engine
         self._read_only = bool(read_only)
+        self._desktop_only = bool(desktop_only)
         self._framing = framing
         self._owns_cdp = cdp_owner is None and not (read_only or desktop_only)
         self.cdp_owner = cdp_owner or ConnectionOwner()
@@ -1505,6 +1693,38 @@ class JizaiMcpServer:
     @property
     def tool_names(self) -> tuple[str, ...]:
         return tuple(self._specs.keys())
+
+    def _instructions(self) -> str:
+        if self._desktop_only:
+            return (
+                "Jizaihou desktop-only MCP profile: follow read-first cost waterfall "
+                "(jizai_windows -> jizai_observe UIA -> jizai_signal_snapshot -> jizai_roi_read OCR). "
+                "Confirm with the user before desktop input (jizai_act / jizai_visual_act); "
+                "human-yield and screen-corner emergency stop stay active."
+            )
+        attach = self._specs.get("jizai_trainer_attach")
+        browser = ""
+        if attach and "cdp_open" in attach.input_schema["properties"]["action"]["enum"]:
+            browser = (
+                "- For browser tasks check jizai_cdp_targets(status_only=true) first. Add include_skill=true "
+                "for the browser workflow. keepalive_active reports an active hold. Reuse an approved "
+                "connection_id with jizai_trainer_attach actions cdp_open (background by default), mount_cdp, "
+                "cdp_activate or cdp_close (closes the real tab). Prefer a unique CSS selector in jizai_act "
+                "for CDP dispatch_click or insert_text. Windows tabs with SelectionItem support UIA invoke.\n"
+            )
+        return (
+            "Jizaihou four-tier microkernel MCP: prefer read-only Tier 0 (JRP/NativeProcessSlot) -> "
+            "Tier 1 (CDP/COM) -> Tier 2 (UIA) -> signal snapshot before visual OCR/actuation.\n"
+            f"{browser}"
+            "- Native OS process memory (non-Python 32/64-bit .exe): "
+            "jizai_trainer_attach(action='attach_pid', native=True, access_mode='inspect_only', pid=...) -> "
+            "jizai_trainer_radar(action='scan_first'|'struct_scan'|'pointer_scan') -> "
+            "jizai_state_inspect(target=slot_id, path='0x1000:u32' or '[mod.exe+0x10]@4+0x8:ruby_fixnum'). "
+            "Supported scalar types: i8..u64, f32, f64, ruby_fixnum, v8_smi, bytes:N, utf8, utf16le.\n"
+            "- Native write recovery: jizai_trainer_slots(action='wal_list') -> "
+            "jizai_trainer_ct(action='wal_recover', slot_id=..., wal_id=..., dry_run=True).\n"
+            "- Always ask user confirmation before mutating process memory or emitting desktop input."
+        )
 
     def handle_request(self, message: Mapping[str, Any]) -> dict[str, Any] | None:
         method = str(message.get("method", ""))
@@ -1524,6 +1744,7 @@ class JizaiMcpServer:
                     "protocolVersion": "2024-11-05",
                     "serverInfo": {"name": "jizaihou", "version": __version__},
                     "capabilities": {"tools": {}},
+                    "instructions": self._instructions(),
                 },
             }
 

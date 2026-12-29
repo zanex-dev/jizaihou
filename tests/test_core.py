@@ -293,6 +293,33 @@ class TestContracts(unittest.TestCase):
 
 
 class TestSQLiteHub(unittest.TestCase):
+    def test_wal_setup_survives_a_competing_first_client(self):
+        from contextlib import closing
+        import sqlite3
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "cold.db"
+            with closing(sqlite3.connect(db)) as first:
+                first.execute("CREATE TABLE demo(n)")
+                first.execute("BEGIN")
+                first.execute("SELECT * FROM demo").fetchall()
+                busy = []
+
+                class SecondClient(sqlite3.Connection):
+                    def execute(self, *args, **kwargs):
+                        try:
+                            return super().execute(*args, **kwargs)
+                        except sqlite3.OperationalError as exc:
+                            busy.append(exc.sqlite_errorcode)
+                            first.rollback()
+                            raise
+
+                with closing(sqlite3.connect(db, timeout=0, factory=SecondClient)) as second:
+                    with patch("sqlite3.connect", return_value=second), JizaiSQLiteHub(db) as hub:
+                        self.assertEqual(hub.journal_mode, "wal")
+                        self.assertEqual(busy, [sqlite3.SQLITE_BUSY])
+
     def test_signal_rule_concurrent_updates_keep_creation_and_order(self):
         from concurrent.futures import ThreadPoolExecutor
         rule = {'rule_id': 'r', 'domain': 'demo', 'operation': 'run', 'target': 't'}

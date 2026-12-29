@@ -715,6 +715,47 @@ class Win32CaptureBackend:
                 user32.ReleaseDC(hwnd_arg, window_dc)
 
 
+def wait_for_user_focus(
+    hwnd: int, *, started: float, await_user_focus_ms: int, human_guard: Any,
+    cancel_event: Any, ignore_human_yield: bool = False, probe: Any = None, user32: Any = None,
+) -> dict[str, Any]:
+    """Observe foreground and idle time without activating or restoring the target."""
+    if not all(callable(getattr(human_guard, name, None)) for name in ("is_corner_failsafe", "get_idle_seconds")):
+        raise ValueError("await_user_focus_ms requires a human-input guard")
+    if probe is None and user32 is None:
+        user32, _ = _load_win32_user32_gdi32()
+    metadata = {"ignore_human_yield": True} if ignore_human_yield else {}
+    deadline = started + await_user_focus_ms / 1000
+    phase = "focus"
+    while True:
+        if human_guard.is_corner_failsafe() or (cancel_event is not None and cancel_event.is_set()):
+            reason = "human_yield"
+            break
+        if time.monotonic() >= deadline:
+            reason = "human_input_active" if phase == "idle" else "foreground_lock"
+            break
+        if probe is None:
+            foreground = user32.GetForegroundWindow()
+            focused = int(getattr(foreground, "value", foreground) or 0) == hwnd and not is_window_minimized(hwnd, user32)
+        else:
+            geometry = probe.get_window_geometry(hwnd)
+            focused = geometry is not None and geometry.is_foreground
+        if phase == "idle" and not focused:
+            reason = "foreground_lock"
+            break
+        if focused:
+            phase = "idle"
+            if (ignore_human_yield or human_guard.get_idle_seconds() >= _USER_FOCUS_IDLE_SECONDS) and time.monotonic() < deadline:
+                return {"hwnd": hwnd, "focused": True, "waited_ms": (time.monotonic() - started) * 1000, "phase": "ready", **metadata}
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.1, remaining))
+    return {"hwnd": hwnd, "focused": False, "needs_user_focus": True, "reason_code": reason,
+            "host_hint": "Focus wait stopped; bring the target to the foreground and leave input idle, then retry",
+            "waited_ms": min(await_user_focus_ms, (time.monotonic() - started) * 1000), "phase": phase,
+            "retryable": False, "fallback_allowed": False, **metadata}
+
+
 class Win32InputBackend:
     """Production Win32 input backend supporting SendInput virtual-desktop math and PostMessageW."""
 
@@ -798,35 +839,11 @@ class Win32InputBackend:
         focus = getattr(user32, "SetForegroundWindow", None)
         if callable(focus):
             focus(hwnd_arg)
+        if await_user_focus_ms:
+            return wait_for_user_focus(hwnd_val, started=started, await_user_focus_ms=await_user_focus_ms,
+                human_guard=human_guard, cancel_event=cancel_event, ignore_human_yield=ignore_human_yield, user32=user32)
         foreground = user32.GetForegroundWindow()
         focused = int(getattr(foreground, "value", foreground) or 0) == hwnd_val
-        if await_user_focus_ms:
-            phase, reason = "focus", "foreground_lock"
-            deadline = started + await_user_focus_ms / 1000
-            while True:
-                if human_guard.is_corner_failsafe() or (cancel_event is not None and cancel_event.is_set()):
-                    reason = "human_yield"
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    reason = "human_input_active" if phase == "idle" else "foreground_lock"
-                    break
-                foreground = user32.GetForegroundWindow()
-                focused = int(getattr(foreground, "value", foreground) or 0) == hwnd_val
-                if phase == "idle" and not focused:
-                    reason = "foreground_lock"
-                    break
-                if focused:
-                    phase = "idle"
-                    if (ignore_human_yield or human_guard.get_idle_seconds() >= _USER_FOCUS_IDLE_SECONDS) and time.monotonic() < deadline:
-                        return {"hwnd": hwnd_val, "focused": True, "waited_ms": (time.monotonic() - started) * 1000, "phase": "ready", **metadata}
-                remaining = deadline - time.monotonic()
-                if remaining > 0:
-                    time.sleep(min(0.1, remaining))
-            return {"hwnd": hwnd_val, "focused": False, "needs_user_focus": True, "reason_code": reason,
-                    "host_hint": "Focus wait stopped; bring the target to the foreground and leave input idle, then retry",
-                    "waited_ms": min(await_user_focus_ms, (time.monotonic() - started) * 1000), "phase": phase,
-                    "retryable": False, "fallback_allowed": False, **metadata}
         if ignore_human_yield and (human_guard.is_corner_failsafe() or (cancel_event is not None and cancel_event.is_set())):
             return {"hwnd": hwnd_val, "focused": False, "reason_code": "human_yield",
                     "host_hint": "Focus cancelled or corner failsafe triggered", **metadata}

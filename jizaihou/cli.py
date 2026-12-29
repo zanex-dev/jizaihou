@@ -7,12 +7,24 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
 import json
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 import uuid
 
 from jizaihou import __version__
-from jizaihou.core.contracts import ActionIntent
-from jizaihou.engine import JizaiEngine
+
+if TYPE_CHECKING:
+    from jizaihou.engine import JizaiEngine as _JizaiEngineType
+
+# 延迟绑定引擎类；保留模块级符号以兼容测试中的 patch("jizaihou.cli.JizaiEngine")。
+JizaiEngine: Any = None
+
+
+def _get_engine_cls() -> Any:
+    if JizaiEngine is not None:
+        return JizaiEngine
+    from jizaihou.engine import JizaiEngine as _EngineCls
+
+    return _EngineCls
 
 
 def _anchor_spec_summary(spec: Any) -> dict[str, Any]:
@@ -97,6 +109,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="Show microkernel status")
     p_status.add_argument("--json", action="store_true", dest="as_json", help="Output JSON")
     p_status.add_argument("--banner", action="store_true", help="Output compact pulse banner")
+    p_status.add_argument(
+        "--top-processes",
+        action="store_true",
+        help="Attach a read-only snapshot of top CPU/I/O resource-consuming processes",
+    )
 
     sub.add_parser("windows", help="List visible native windows")
 
@@ -150,6 +167,67 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit = sub.add_parser("audit", help="Audit ledger verification")
     audit_sub = p_audit.add_subparsers(dest="audit_cmd")
     audit_sub.add_parser("verify", help="Verify SHA-256 audit hash chain")
+
+    p_backup = sub.add_parser("backup", help="Optional SQLite hot snapshots & auto-backup policy")
+    backup_sub = p_backup.add_subparsers(dest="backup_cmd")
+    p_bk_status = backup_sub.add_parser("status", help="Show auto-backup policy and snapshot summary")
+    p_bk_status.add_argument("--json", action="store_true", dest="as_json", help="Output JSON")
+
+    p_bk_config = backup_sub.add_parser("config", help="Update and persist auto-backup policy")
+    g_bk_en = p_bk_config.add_mutually_exclusive_group()
+    g_bk_en.add_argument("--enable", action="store_const", const=True, dest="enabled", default=None, help="Enable auto-backup")
+    g_bk_en.add_argument("--disable", action="store_const", const=False, dest="enabled", help="Disable auto-backup")
+    g_bk_cor = p_bk_config.add_mutually_exclusive_group()
+    g_bk_cor.add_argument("--include-signal-corpus", action="store_const", const=True, dest="include_signal_corpus", default=None, help="Include sanitized signal_corpus .json archive")
+    g_bk_cor.add_argument("--no-signal-corpus", action="store_const", const=False, dest="include_signal_corpus", help="Exclude signal_corpus from snapshots")
+    g_bk_cls = p_bk_config.add_mutually_exclusive_group()
+    g_bk_cls.add_argument("--backup-on-close", action="store_const", const=True, dest="backup_on_close", default=None, help="Trigger backup on engine close when changed")
+    g_bk_cls.add_argument("--no-backup-on-close", action="store_const", const=False, dest="backup_on_close", help="Skip backup on engine close")
+    p_bk_config.add_argument("--max-snapshots", type=int, default=None, help="Maximum retained snapshots (>= 1)")
+    p_bk_config.add_argument("--max-total-mb", type=int, default=None, help="Maximum retained total backup size in MB (>= 1)")
+    p_bk_config.add_argument("--min-interval-sec", type=float, default=None, help="Minimum throttle interval in seconds (>= 0)")
+    p_bk_config.add_argument("--audit-delta-threshold", type=int, default=None, help="Audit event count delta threshold (>= 1)")
+    p_bk_config.add_argument("--json", action="store_true", dest="as_json", help="Output JSON")
+
+    p_bk_run = backup_sub.add_parser("run", help="Immediately create a verified SQLite hot snapshot")
+    p_bk_run.add_argument("--reason", default="manual", help="Snapshot reason label")
+    p_bk_run.add_argument("--no-verify-audit", action="store_true", help="Skip audit verification on snapshot copy")
+    p_bk_run.add_argument("--json", action="store_true", dest="as_json", help="Output JSON")
+
+    p_bk_list = backup_sub.add_parser("list", help="List stored snapshots newest first")
+    p_bk_list.add_argument("--limit", type=int, default=30, help="Maximum snapshots to list (>= 1)")
+    p_bk_list.add_argument("--json", action="store_true", dest="as_json", help="Output JSON")
+
+    p_bk_verify = backup_sub.add_parser("verify", help="Verify snapshot manifest, SHA-256, and audit chain")
+    p_bk_verify.add_argument("snapshot_id", nargs="?", default=None, help="Snapshot ID (defaults to latest)")
+    p_bk_verify.add_argument("--json", action="store_true", dest="as_json", help="Output JSON")
+
+    p_bk_restore = backup_sub.add_parser(
+        "restore",
+        help="Preflight or restore a verified snapshot into the live database (defaults to --dry-run)",
+    )
+    p_bk_restore.add_argument("snapshot_id", help="Snapshot ID to preflight or restore")
+    g_bk_restore_mode = p_bk_restore.add_mutually_exclusive_group()
+    g_bk_restore_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        dest="dry_run",
+        default=None,
+        help="Run verification and preflight checks only without modifying the live DB (default)",
+    )
+    g_bk_restore_mode.add_argument(
+        "--apply",
+        action="store_true",
+        dest="apply_restore",
+        default=False,
+        help="Actually replace the live DB after creating a pre_restore safety snapshot",
+    )
+    p_bk_restore.add_argument(
+        "--allow-active-daemon",
+        action="store_true",
+        help="Proceed even if an active daemon holds daemon.lock",
+    )
+    p_bk_restore.add_argument("--json", action="store_true", dest="as_json", help="Output JSON")
 
     p_mcp = sub.add_parser("mcp", help="Run Stdio MCP server")
     p_mcp.add_argument("--read-only", action="store_true", help="Expose read-only tools only")
@@ -571,6 +649,99 @@ def _run_signal(args: argparse.Namespace) -> int:
     return code
 
 
+def _run_backup(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    *,
+    engine: JizaiEngine | None = None,
+) -> int:
+    if not getattr(args, "backup_cmd", None):
+        parser.error("Specify backup subcommand: status, config, run, list, verify, or restore")
+
+    from jizaihou.core.storage import JizaiSQLiteHub, resolve_jizai_home
+    from jizaihou.security.backup import BackupError, JizaiBackupManager
+
+    hub_ctx: Any = nullcontext(None)
+    if engine is None:
+        resolved_home = resolve_jizai_home(args.home)
+        hub_ctx = JizaiSQLiteHub(home=resolved_home)
+    else:
+        resolved_home = None
+
+    with hub_ctx as hub:
+        mgr = engine.backup_manager if engine is not None else JizaiBackupManager(hub, home=resolved_home)
+        try:
+            cmd = args.backup_cmd
+            if cmd == "status":
+                print(json.dumps(mgr.status(), ensure_ascii=False, indent=2))
+                return 0
+            if cmd == "config":
+                updates: dict[str, Any] = {}
+                for field in (
+                    "enabled",
+                    "include_signal_corpus",
+                    "backup_on_close",
+                    "max_snapshots",
+                    "max_total_mb",
+                    "min_interval_sec",
+                    "audit_delta_threshold",
+                ):
+                    value = getattr(args, field, None)
+                    if value is not None:
+                        updates[field] = value
+                if updates:
+                    mgr.update_policy(updates, persist=True)
+                print(json.dumps({"ok": True, **mgr.status()}, ensure_ascii=False, indent=2))
+                return 0
+            if cmd == "run":
+                snap = mgr.backup_now(
+                    reason=args.reason,
+                    verify_audit=not bool(args.no_verify_audit),
+                )
+                print(json.dumps({"ok": True, **snap}, ensure_ascii=False, indent=2))
+                return 0
+            if cmd == "list":
+                snapshots = mgr.list_snapshots(limit=args.limit)
+                print(
+                    json.dumps(
+                        {"ok": True, "count": len(snapshots), "snapshots": snapshots},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
+            if cmd == "verify":
+                target_id = args.snapshot_id
+                if not target_id:
+                    snapshots = mgr.list_snapshots(limit=1)
+                    if not snapshots:
+                        print(json.dumps({"ok": False, "error": "no_snapshots_found"}, ensure_ascii=False, indent=2))
+                        return 1
+                    target_id = snapshots[0]["snapshot_id"]
+                report = mgr.verify_snapshot(target_id)
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+                return 0 if report.get("ok") else 1
+            if cmd == "restore":
+                is_dry_run = not bool(getattr(args, "apply_restore", False))
+                result = mgr.restore_snapshot(
+                    args.snapshot_id,
+                    dry_run=is_dry_run,
+                    allow_active_daemon=bool(getattr(args, "allow_active_daemon", False)),
+                )
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                return 0 if result.get("ok") else 1
+        except (BackupError, ValueError, TypeError, OSError) as exc:
+            err_payload: dict[str, Any] = {"ok": False, "error": str(exc)}
+            err_code = getattr(exc, "code", None)
+            if err_code:
+                err_payload["error_code"] = err_code
+            print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+            return 1
+
+    parser.error("Specify backup subcommand: status, config, run, list, verify, or restore")
+    return 2
+
+
 def _trainer_demo() -> int:
     """Run the same Tier 0 watch as the workbench using only local sample data."""
     from tempfile import TemporaryDirectory
@@ -579,7 +750,7 @@ def _trainer_demo() -> int:
     farm = {"time": 740, "stock": {"bait": 10}}
     fields = ["time", "stock.bait"]
     with TemporaryDirectory(prefix="jizai-demo-") as home:
-        with (JizaiEngine(home=home, drivers=[Tier0RealityProtocolDriver()], load_plugins=False) as engine,
+        with (_get_engine_cls()(home=home, drivers=[Tier0RealityProtocolDriver()], load_plugins=False) as engine,
               mount_reality_slot(farm, app_name="farm", access_mode="inspect_only",
                                  auto_announce=False, home=home) as host):
             hello = engine.jrp_client.handshake(host.endpoint)
@@ -614,6 +785,11 @@ def main(
             parser.error("unrecognized arguments: " + " ".join(remainder))
         return _run_signal(args)
 
+    if args.command == "backup":
+        if remainder:
+            parser.error("unrecognized arguments: " + " ".join(remainder))
+        return _run_backup(args, parser, engine=engine)
+
     if args.command == 'run':
         if remainder:
             parser.error('unrecognized arguments: ' + ' '.join(remainder))
@@ -627,9 +803,11 @@ def main(
         from jizaihou.bridges.engine_daemon import DaemonEngineClient
         engine_ctx = DaemonEngineClient(args.attach_daemon or None, home=args.home, token=args.daemon_token)
     else:
-        engine_ctx = nullcontext(engine) if engine is not None else JizaiEngine(
+        engine_ctx = nullcontext(engine) if engine is not None else _get_engine_cls()(
             home=args.home, cdp_reuse=getattr(args, "cdp_reuse", False))
     with engine_ctx as active_engine:
+        from jizaihou.core.contracts import ActionIntent
+
         engine = active_engine
         if getattr(args, "cdp_reuse", False):
             enabled = engine.cdp_reuse if getattr(args, "attach_daemon", None) is not None else engine.cdp_connections
@@ -686,6 +864,10 @@ def main(
                 print(engine.render_pulse_banner())
                 return 0
             payload = {"version": __version__, **engine.status()}
+            if getattr(args, "top_processes", False):
+                from jizaihou.security.self_health import sample_top_resource_processes
+
+                payload["top_processes"] = sample_top_resource_processes()
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
 
@@ -802,12 +984,18 @@ def main(
             parser.error("Specify audit subcommand: verify")
 
         if args.command in ("mcp", "mcp-desktop"):
+            import os
             from jizaihou.bridges.mcp_stdio import JizaiMcpServer
 
             if remainder:
                 parser.error("unrecognized arguments: " + " ".join(remainder))
             server = JizaiMcpServer(engine, read_only=getattr(args, "read_only", False),
                                     desktop_only=args.command == "mcp-desktop", framing=args.framing)
+            shared = os.environ.pop("JIZAIHOU_CDP_SHARE_KEY", "")
+            if shared and args.command == "mcp" and args.cdp_reuse and not args.read_only:
+                if os.name != "nt" or args.attach_daemon is not None:
+                    parser.error("Shared browser connections require a local Windows MCP")
+                engine.cdp_connections.enable_sharing(server.cdp_owner, shared)
             server.serve_stdio()
             return 0
 

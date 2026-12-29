@@ -11,6 +11,7 @@ class Element {
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children=items; }
   setAttribute() {}
+  click() { if (!this.disabled) this.onclick(); }
   all() { return [this,...this.children.flatMap(e=>e.all())]; }
 }
 globalThis.Option = Element;
@@ -101,6 +102,40 @@ assert(!find('连接浏览器'));assert(!find('保持连接'));assert(!find('立
 ctx.manifest.api_routes=[];ctx.manifest.auth_role='admin';
 const count=calls.length;cleanup=mount();await settle();
 assert(!timer);assert.equal(calls.length,count);assert(!find('连接浏览器'));cleanup();
+""")
+
+    def test_page_controls_confirm_close_and_ignore_stale_rows(self):
+        self.script(r"""
+ctx.manifest.api_routes.push({method:'POST',path:'/api/launcher/cdp/page'});
+const list={connection_id:'c',targets:[{title:'tab',target_ref:'p'}]};
+replies.push(connected);
+const cleanup=mount(); await settle();
+replies.push({ok:true,target_ref:'p'},list);
+await find('新建窗口').onclick(); await settle();
+assert.equal(calls.at(-2)[0],'/api/launcher/cdp/page');
+assert.deepEqual(calls.at(-2)[1],{action:'cdp_open',connection_id:'c',
+  new_window:true,background:true,url:'about:blank'});
+replies.push({slot_id:'browser'});await find('挂为虚拟槽位').onclick();
+const stale=find('关闭此页');
+replies.push({ok:true},list);
+await find('切换到此页').onclick(); await settle();
+assert.deepEqual(calls.at(-2)[1],{action:'cdp_activate',connection_id:'c',target_ref:'p'});
+const count=calls.length;
+globalThis.window={confirm:()=>false};
+await find('关闭此页').onclick();
+globalThis.window.confirm=()=>true;
+await stale.onclick();
+assert.equal(calls.length,count);assert.equal(selected,'browser');
+replies.push({ok:true},{connection_id:'c',targets:[]});
+await find('关闭此页').onclick(); await settle();
+assert.deepEqual(calls.at(-2)[1],{action:'cdp_close',connection_id:'c',target_ref:'p'});
+assert.equal(selected,'');assert(!find('关闭此页'));
+replies.push({ok:false,execution_state:'outcome_unknown'});
+await find('新建标签页').onclick();await settle();
+assert.equal(calls.at(-1)[1].new_window,false);assert.match(content(),/操作结果未知/);
+cleanup();
+ctx.manifest.auth_role='read_only';replies.push(connected);
+const dispose=mount();await settle();assert(!find('新建窗口'));dispose();
 """)
 
     def test_scoped_responsive(self):

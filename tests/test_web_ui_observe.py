@@ -74,6 +74,8 @@ class ObserveUiTests(unittest.TestCase):
         self.engine.execute.assert_not_called()
         self.assertEqual(self.armed_action("uia-act", base)[0], 200)
         self.assertEqual(self.engine.execute.call_args.args[0].params["value"], "")
+        self.assertEqual(self.armed_action("uia-act", base | dict(value=False))[0], 200)
+        self.assertIs(self.engine.execute.call_args.args[0].params["value"], False)
         self.assertEqual(self.armed_action("uia-act", base | dict(node_id="", query="Save"))[0], 200)
         with patch.object(self.engine.compiler, "match_skill", return_value=Mock()):
             self.assertEqual(self.armed_action("uia-act", base)[0], 409)
@@ -180,6 +182,7 @@ class ObserveUiTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(len(data["nodes"]), 2)
         self.assertTrue(data["truncated"])
+        self.assertEqual(data["truncation_reason"], "max_nodes")
         self.assertEqual(data["tier"], "tier2")
         self.engine.execute.return_value = ActionReceipt("test", True, output={"tree": {
             "name": "Root", "children": [{"name": "secret", "value": "secret", "is_password": True},
@@ -205,6 +208,16 @@ class ObserveUiTests(unittest.TestCase):
             self.assertEqual(set(intent.params), {"hwnd", "query"})
             self.assertEqual(intent.max_tier, ChannelTier.TIER_2_SEMANTIC_AX)
             self.assertEqual(intent.origin_trust, OriginTrust.UNTRUSTED_EXTERNAL)
+
+    def test_snapshot_preserves_collection_diagnostics_and_distinguishes_pruning(self):
+        for reason in (None, "collection_max_depth"):
+            self.engine.execute.return_value = ActionReceipt("test", True, output={
+                "nodes": [{"node_id": "1"}], "total_raw": 3, "returned": 1,
+                "matched_count": 0, "truncated": bool(reason), "truncation_reason": reason})
+            data = self.request("/api/observe/snapshot", "POST", {"hwnd": 11, "query": "Missing"})[1]
+            self.assertEqual(data["matched_count"], 0)
+            self.assertEqual(data["truncated"], bool(reason))
+            self.assertEqual(data["truncation_reason"], reason)
 
     def test_cdp_projection_loopback_and_unload_disable(self):
         self.engine.discover_cdp_targets.return_value = [
@@ -330,6 +343,21 @@ query.value = 'SAVE'; query.oninput();
 let tree = all(main).find(n => n.className === 'observe-tree');
 assert(tree.textContent.includes(malicious)); assert(!tree.textContent.includes('Other'));
 assert(all(tree).filter(n => n.tagName === 'details').every(n => n.open));
+fact = {...fact, matched_count: 1, truncated: true, truncation_reason: 'collection_max_depth'};
+find(main, 'button', '读取 UIA').onclick(); await flush();
+assert(tree.textContent.includes('命中 1 个') && tree.textContent.includes('采集深度'));
+query.value = 'new'; query.oninput();
+assert(!tree.textContent.includes('命中 1 个'));
+fact = {...fact, truncated: false, truncation_reason: null};
+const original = fact;
+fact = {ok: true, matched_count: 2, nodes: [
+  {node_id: 'id-77', name: 'Editor', value: 'Message Body'},
+  {node_id: 'id-80', name: 'Send'}]};
+query.value = 'Send Message'; find(main, 'button', '读取 UIA').onclick(); await flush();
+assert(tree.textContent.includes('Editor') && tree.textContent.includes('Send'));
+query.value = 'id-77'; query.oninput();
+assert(tree.textContent.includes('Editor') && !tree.textContent.includes('Send'));
+fact = original;
 find(main, 'button', '弹出 Window Inspector ↗').onclick();
 assert.deepEqual(opened, [{id: 'window-inspector', params: {hwnd: 11}}]);
 find(main, 'button', '发现 CDP 目标').onclick(); await flush();
@@ -425,6 +453,22 @@ all(row).find(n => n.tagName === 'label' && n._text === 'Value（Set Value）').
 find(row, 'button', '填入 UIA 确认内容').onclick(); await find(row, 'button', '执行 UIA 单步').onclick(); await flush();
 assert.deepEqual(actions.at(-1).body, {hwnd: 11, node_id: 'field', operation: 'set_value', value: '<script>literal</script>', confirm: 'uia:set_value:11'});
 assert.equal(actions.at(-1).headers['X-Jizai-Arm'], 'secret'); assert(!admin.textContent.includes('执行 UIA 单步'));
+fact = {hwnd: 11, ok: true, nodes: [{node_id: 'switch', name: 'Alerts', patterns: ['Value', 'Toggle'], toggle_state: 'on'}]};
+find(admin, 'button', '读取 UIA').onclick(); await flush();
+assert(admin.textContent.includes('Alerts · 开'));
+await find(admin, 'button', 'uia-act 布防 60 秒').onclick(); await flush();
+const toggleRow = all(admin).find(n => n.className === 'observe-actions');
+const toggle = all(toggleRow).find(n => n.tagName === 'select');
+toggle.value = 'off'; toggle.onchange();
+fact.nodes[0].toggle_state = 'off';
+find(toggleRow, 'button', '填入 UIA 确认内容').onclick(); await find(toggleRow, 'button', '执行 UIA 单步').onclick(); await flush();
+assert.deepEqual(actions.at(-1).body, {hwnd: 11, node_id: 'switch', operation: 'set_value', value: false, confirm: 'uia:set_value:11'});
+assert(admin.textContent.includes('Alerts · 关'));
+fact.nodes[0].toggle_state = 'indeterminate';
+await find(admin, 'button', '读取 UIA').onclick(); await flush();
+await find(admin, 'button', 'uia-act 布防 60 秒').onclick(); await flush();
+assert(admin.textContent.includes('Alerts · 不确定'));
+assert(!admin.textContent.includes('执行 UIA 单步'));
 await find(admin, 'button', 'com-probe 布防 60 秒').onclick(); await flush();
 find(admin, 'button', '填入 COM 确认内容').onclick(); await find(admin, 'button', '执行 COM 探测').onclick(); await flush();
 assert.equal(actions.at(-1).body.confirm, 'com:get:Excel.Application:Version');

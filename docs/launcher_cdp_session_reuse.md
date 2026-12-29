@@ -25,6 +25,57 @@
 
 仅用 MCP 时，先通过 `jizai_trainer_attach` 的 `cdp_connect` 发起连接，用 `jizai_cdp_targets(status_only=true)` 查状态。随后以 `connection_id` 列页，用 `mount_cdp` 提交 `connection_id, target_ref, slot_id`。后续求值传 `slot_id`。直接使用 `ws_url` 仍会按旧路径建立独立连接。操作参数和只读边界见[协议 §8.9](../PROTOCOL_ZH.md#89-wave-6浏览器回退发现与用户辅助聚焦)。
 
+### 同时读取浏览器子技能与保活状态
+
+安装 `jizai-keepalive` 0.2.0 后，在完整 MCP 中调用 `jizai_cdp_targets(status_only=true, include_skill=true)`，即可取回随包提供的 `browser_skill`。子技能涵盖复用、按需保活、开窗、切页和后台操作。未安装、已禁用或旧版插件会返回 `browser_skill=null`，基础浏览器操作照常可用。后续只查状态时省略 `include_skill`。
+
+两个客户端各自启动 MCP 时，分别核实启动参数中有 `--cdp-reuse`。状态查询不会触发授权或延长保活时间。`keepalive_available=true` 表示已加载保活策略，`state=connected` 表示已建连。`keepalive_active=true` 和正数 `remaining_s` 表示此连接在保活期内。用 `cdp_keepalive` 设置时长后可再次查询确认。
+
+### 断开后再次连接
+
+浏览器确认调试请求后，如果在成功握手中返回 `X-DevTools-Auth-Token`，自在法只在内存中保留这份授权。同一任务主动重连同一浏览器实例时，会把它交还浏览器验证。更换端口文件、浏览器地址或任务后，原授权不会跟过去。浏览器拒绝后不会自动重试。普通网页连接、直接指定的 `ws_url` 和扫描均不使用这份授权。
+
+[Chrome 159 的确认流程](https://github.com/chromium/chromium/blob/159.0.8154.113/content/browser/devtools/devtools_http_handler.cc#L810-L822)每次新建调试连接都请求确认。[Chromium 主线](https://github.com/chromium/chromium/blob/main/content/browser/devtools/devtools_http_handler.cc#L813-L875)增加了按浏览器能力签发和校验授权的流程。实际是否签发由浏览器决定。
+
+### 同一 Windows 客户端的多个对话窗口
+
+默认每个进程独立连接。若多个对话窗口来自同一个受信任的桌面客户端，可在它启动的完整 `mcp --cdp-reuse` 进程环境中设置 `JIZAIHOU_CDP_SHARE_KEY`，使用 `secrets.token_hex(32)` 生成一次，供这些窗口共用。只在该客户端的本机配置里保存，避免写入系统环境、日志或仓库。工作台、守护进程、只读和桌面精简模式不加入。
+
+每个窗口仍需主动调用 `cdp_connect`。相同父进程、自在法数据目录、共享密钥与浏览器实例才能通过本机命名管道共用一条浏览器连接。首次授权仍由本人确认。加入的窗口都可以列出和操作该浏览器中的页面，适合权限相同的任务。连接编号、页面引用、槽位、页面事件和保活期限分别管理。
+
+只用完某个临时标签时，调用 `cdp_close` 关闭该标签。需要退出当前窗口的连接时，调用 `cdp_disconnect`。最后一个窗口退出或到期后，浏览器套接字立即关闭。此时若浏览器曾签发授权，本机辅助进程最多再保留 30 分钟的内存授权，否则约一秒后退出。没有自动重拨。要停用共享，移除该环境变量并重启对应 MCP 进程。
+
+## 开窗、切换与关闭
+
+已连接时，工作台管理员可在「启动与挂载」填写地址，新建标签页或独立窗口。默认勾选「后台打开」。扫描到的每个页面都有「切换到此页」和「关闭此页」。关闭会要求确认，未保存的内容可能丢失。只想结束自动化时，用「立即断开」即可，浏览器里的页面会保留。
+
+在完整 MCP 中，下面的动作均通过 `jizai_trainer_attach` 调用，使用当前任务已有的 `connection_id`。
+
+| 动作 | 参数和作用 |
+| --- | --- |
+| `cdp_open` | `url` 默认 `about:blank`，也接受不带账号密码的 HTTP(S) 地址。`new_window` 默认为 `false`，独立开窗时设为 `true`。`background` 默认 `true`，向浏览器请求后台打开。成功返回 `target_ref`，可直接挂载 |
+| `mount_cdp` | 传 `target_ref` 和自定义的 `slot_id`，绑定页面，后续操作不必切换到前台 |
+| `cdp_activate` | 传 `target_ref`，在浏览器中激活标签页 |
+| `cdp_close` | 传 `target_ref`，实际关闭该标签页并使绑定失效。需要保留页面时请勿调用 |
+
+`target_ref` 取自新建结果或当前连接的 `jizai_cdp_targets` 列表，只在该任务、该连接有效。开页成功时网站可能仍在加载，操作前先检查目标元素。若返回 `outcome_unknown`，先核对页面，避免重复开页、关闭或提交。
+
+## 后台操作和 Windows 标签切换
+
+挂载后，优先用 `jizai_act` 按唯一 CSS 选择器操作当前页面主文档。下面两次调用分别替换文本和点击按钮。
+
+```json
+{"domain":"cdp","target":"browser","operation":"insert_text","params":{"selector":"#search","text":"自在法"}}
+```
+
+```json
+{"domain":"cdp","target":"browser","operation":"dispatch_click","params":{"selector":"button.search"}}
+```
+
+- 选择器必须恰好命中一个可用元素。文本替换支持普通文本框、搜索框、电话、网址、邮箱和多行文本框，触发 `input` 与 `change` 事件。拒绝只读框和密码框。
+- 点击调用元素自身的 `click()`。网站可能要求真实用户手势，操作后应核对页面结果。受管页面隐藏时，坐标鼠标指令会先停止并提示使用选择器。不会自动切到前台或接管鼠标。
+- Windows 窗口也可通过 `jizai_observe(hwnd=窗口句柄, query="tabitem")` 查看标签。支持 `SelectionItem` 的节点带 `is_selected`。需要切换时，向 `jizai_act` 传 `domain="desktop"`、`operation="invoke"` 和 `params={hwnd, node_id}`，按原有桌面权限检查后调用 UI Automation 的 `Select`。这条路径仅切换界面标签。
+
 ## 自定义浏览器目录
 
 浏览器需要提供本机 CDP 浏览器连接，支持列出页面、挂载子会话和 WebSocket 心跳。[微软的 Edge 调试文档](https://learn.microsoft.com/en-us/microsoft-edge/devtools/protocol/)介绍了 Edge 和 Chrome 共用的调试接口。[Firefox 141 发行说明](https://developer.mozilla.org/en-US/docs/Mozilla/Firefox/Releases/141)记录了 Firefox 移除实验性 CDP 的变更，当前入口不适用于该版本及后续未提供 CDP 的版本。
@@ -73,7 +124,7 @@ python -m jizaihou.cli ui --cdp-reuse
 
 另外从独立包源码离线构建了 0.1.0 wheel。启用插件时，宿主从 wheel 自动发现策略，在模拟的 45 分钟内收到 90 次匹配的 Pong。禁用插件时没有加载该模块，基础连接仍可用，空闲 300 秒后释放。通过命令行启动工作台和完整 MCP，实测两端操作同一模拟浏览器时也只有一次握手。
 
-实际 Chrome 弹窗次数和连续一小时运行表现尚未实机测量。握手计数仅代表上面的模拟负载。
+[授权复用测试](../tests/test_cdp_authorization.py)覆盖原生授权、切换浏览器、拒绝、并发连接和撤销。另在 Windows 上以两个独立的完整 MCP 进程连接 Chrome 159，首次手动确认后第二个进程约 0.11 秒完成连接。第一个进程断开后，另一个仍可打开、挂载、读取和关闭空白页。连续一小时的运行表现仅做了模拟验证。
 
 ## 改造前的测量基线
 

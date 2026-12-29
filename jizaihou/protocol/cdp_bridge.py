@@ -163,7 +163,7 @@ class PersistentCdpSession(CdpEvaluation):
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
-    def connect(self, *, handshake_timeout=None) -> Self:
+    def connect(self, *, handshake_timeout=None, approval=None) -> Self:
         """Establish (or reuse) the underlying WebSocket connection."""
         with self._lock:
             if self._managed and self._ended.is_set():
@@ -176,7 +176,10 @@ class PersistentCdpSession(CdpEvaluation):
                 if self._managed and self._ended.is_set():
                     raise CdpProtocolError("Cancelled")
                 sock.settimeout(self._timeout if handshake_timeout is None else _validate_positive_timeout(handshake_timeout))
-                leftover = _ws_handshake(sock, self._host, self._port, self._path)
+                if self._managed and approval is not None and self._path.startswith("/devtools/browser/"):
+                    leftover = _ws_handshake(sock, self._host, self._port, self._path, approval=approval)
+                else:
+                    leftover = _ws_handshake(sock, self._host, self._port, self._path)
                 sock.settimeout(self._timeout)
             except Exception:
                 self._ended.set()
@@ -344,12 +347,13 @@ def _read_browser_endpoint(path, port, host, *, explicit=False):
     return f"ws://{_format_host_header(host, port)}{lines[1]}"
 
 
-def resolve_browser_endpoint(port, *, devtools_active_port=None, host="127.0.0.1"):
+def resolve_browser_endpoint(port, *, devtools_active_port=None, host="127.0.0.1", with_marker=False):
     """Resolve one local browser marker without dialing or enumerating profiles."""
     port = _validate_port(port)
     host = _validate_loopback_host(host)
     if devtools_active_port is not None:
-        return _read_browser_endpoint(devtools_active_port, port, host, explicit=True)
+        endpoint = _read_browser_endpoint(devtools_active_port, port, host, explicit=True)
+        return (endpoint, Path(devtools_active_port)) if with_marker else endpoint
 
     base = os.environ.get("LOCALAPPDATA")
     defaults = [Path(base) / vendor / "User Data"
@@ -374,7 +378,7 @@ def resolve_browser_endpoint(port, *, devtools_active_port=None, host="127.0.0.1
             invalid = True
             continue
         if endpoint:
-            return endpoint
+            return (endpoint, path) if with_marker else endpoint
     if invalid:
         raise ValueError("Invalid local browser directory or DevToolsActivePort file")
     return None

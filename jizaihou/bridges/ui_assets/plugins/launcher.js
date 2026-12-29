@@ -23,7 +23,7 @@ export function activate(ctx) {
     const supports = (method, path) => ctx.manifest.api_routes?.some(r => r.method === method && r.path === '/api/launcher/cdp/' + path);
     const reuse = supports('GET', 'status') && supports('POST', 'connection');
     let connection = {}, changing = false, pollVersion = 0, timer, revision = 0, scanVersion = 0;
-    let mounted = '', scan, advanced, output, confirmSlot;
+    let mounted = '', mountedRef = '', scan, advanced, output, confirmSlot, managePage;
     const reset = () => {
       revision++; arm = ''; armedTarget = ''; armedUntil = 0;
       if (output) output.textContent = '';
@@ -31,7 +31,7 @@ export function activate(ctx) {
     };
     const paused = () => changing || ['pending', 'suspect'].includes(connection.state);
     if (reuse) {
-      const bar = node('div'), status = node('p'), info = node('p');
+      const bar = node('div'), status = node('p'), info = node('p'), pages = node('div');
       bar.className = 'jz-connection'; status.setAttribute('role', 'status');
       cdp.append(status, info, bar);
       const labels = {closed: '未连接', pending: '请在目标浏览器中确认', connected: '已连接', suspect: '等待复核，页面操作已暂停'};
@@ -52,6 +52,7 @@ export function activate(ctx) {
         release.hidden = left == null || state !== 'connected';
         connect.disabled = stop.disabled = release.disabled = changing;
         duration.disabled = hold.disabled = changing || !connection.keepalive_available;
+        pages.hidden = state !== 'connected';
         scan.disabled = paused();
         advanced.disabled = paused();
         for (const action of pageButtons) action.disabled = paused();
@@ -61,7 +62,7 @@ export function activate(ctx) {
           reset(); scanVersion++; targets.replaceChildren(); notice.textContent = '';
           if (mounted && connection.connection_id !== next.connection_id) {
             if (ctx.target.get() === mounted) ctx.target.set('');
-            mounted = '';
+            mounted = mountedRef = '';
           }
         }
         connection = next;
@@ -98,6 +99,34 @@ export function activate(ctx) {
         });
         release = button(bar, '关闭保活', () => keep(0));
         stop = button(bar, '立即断开', () => change({action: 'disconnect', connection_id: connection.connection_id}));
+        if (supports('POST', 'page')) {
+          cdp.append(pages);
+          const url = field(pages, '新页面地址', 'about:blank');
+          const background = field(pages, '后台打开'); background.type = 'checkbox'; background.checked = true;
+          managePage = async (action, options) => {
+            if (disposed || paused() || connection.state !== 'connected') return;
+            changing = true; pollVersion++; render();
+            try {
+              const result = await api('launcher/cdp/page', {action, connection_id: connection.connection_id, ...options});
+              if (disposed) return;
+              if (!result.ok) throw new Error('操作结果未知，请先核对浏览器中的页面');
+              if (action === 'cdp_close' && options.target_ref === mountedRef) {
+                if (ctx.target.get() === mounted) ctx.target.set('');
+                mounted = mountedRef = '';
+              }
+              reset();
+              notice.textContent = action === 'cdp_close' ? '已关闭标签页' :
+                action === 'cdp_activate' ? '已切换到指定页面' : '已打开新页面，可从列表挂载';
+            } finally {
+              changing = false;
+              if (!disposed) render();
+            }
+            scan.click();
+          };
+          const open = new_window => managePage('cdp_open', {url: url.value.trim() || 'about:blank',
+            new_window, background: background.checked});
+          pageButtons.push(button(pages, '新建标签页', () => open(false)), button(pages, '新建窗口', () => open(true)));
+        }
       }
       const poll = async () => {
         if (disposed) return;
@@ -131,9 +160,19 @@ export function activate(ctx) {
           const bound = await api('launcher/cdp/mount', {slot_id: slotId.value, ...page});
           if (disposed || version !== scanVersion || before !== revision) return;
           mounted = item.target_ref ? bound.slot_id : '';
+          mountedRef = item.target_ref || '';
           ctx.target.set(bound.slot_id);
           notice.textContent = mounted ? '已挂载 ' + mounted + '，求值前请布防并确认槽位' : '已挂载，请切换至 Trainer / Trace';
         });
+        if (managePage && item.target_ref) {
+          const select = action => {
+            if (paused() || version !== scanVersion || result.connection_id !== connection.connection_id) return;
+            if (action === 'cdp_close' && !window.confirm('关闭浏览器里的这个标签页？未保存的内容可能丢失。\n' + (item.title || '无标题'))) return;
+            return managePage(action, {target_ref: item.target_ref});
+          };
+          button(row, '切换到此页', () => select('cdp_activate'));
+          button(row, '关闭此页', () => select('cdp_close'));
+        }
       }
       if (!result.targets.length) targets.append(node('p', '未发现可用的本地目标'));
     });

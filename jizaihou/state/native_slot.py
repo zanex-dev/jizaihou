@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import copy
 import heapq
 import math
@@ -10,6 +10,7 @@ import ntpath
 import re
 import struct
 import threading
+from typing import Any
 
 from jizaihou.backends.win32_memory import MemoryAccessError, Win32ProcessMemoryBackend
 from jizaihou.state.freezer import StateFreezerEngine
@@ -898,6 +899,41 @@ class NativeProcessSlot:
     def scan_pointer_chains(self, target_address, **kwargs):
         from jizaihou.state.native_pointer_scan import scan_pointer_chains
         return scan_pointer_chains(self, target_address, **kwargs)
+
+    def scan_struct(
+        self,
+        *,
+        anchor: Mapping[str, Any] | None = None,
+        from_candidates: bool = False,
+        base_offset: int = 0,
+        fields: Sequence[Mapping[str, Any]] = (),
+        extract: Sequence[Mapping[str, Any]] = (),
+        pointer_size: int | None = None,
+        alignment: int | None = None,
+        writable_only: bool = True,
+        max_results: int = 64,
+        max_scan_bytes: int | None = None,
+        max_anchor_hits: int = 50000,
+        start_address: int | None = None,
+        end_address: int | None = None,
+    ) -> dict[str, Any]:
+        from jizaihou.state.native_struct_scan import scan_struct
+        return scan_struct(
+            self,
+            anchor=anchor,
+            from_candidates=from_candidates,
+            base_offset=base_offset,
+            fields=fields,
+            extract=extract,
+            pointer_size=pointer_size,
+            alignment=alignment,
+            writable_only=writable_only,
+            max_results=max_results,
+            max_scan_bytes=max_scan_bytes,
+            max_anchor_hits=max_anchor_hits,
+            start_address=start_address,
+            end_address=end_address,
+        )
 
     def close(self):
         with self._lock:

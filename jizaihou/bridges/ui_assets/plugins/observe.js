@@ -33,19 +33,32 @@ const snapshot = (ctx, hwnd, query = '') => ctx.api('/api/observe/snapshot', {
 });
 const roots = fact => Array.isArray(fact.tree) ? fact.tree : fact.tree ? [fact.tree] : fact.nodes || [];
 const keyFor = (item, path) => `${path.split('/').slice(0, -1).join('/')}/${item.node_id ?? item.automation_id ?? item.AutomationId ?? path}`;
+const toggleLabels = {on: '开', off: '关', indeterminate: '不确定'};
 const labelFor = item => [item.role ?? item.ControlType ?? '—', item.name ?? item.Name ?? '',
+  ...(item.toggle_state ? [toggleLabels[item.toggle_state]] : []),
   item.automation_id ?? item.AutomationId ?? '—', JSON.stringify(item.rect ?? item.BoundingRectangle ?? [])].join(' · ');
 
 function renderTree(host, fact, {query = '', hitsOnly = false, changes = new Map(), onlyChanges = false, actions = null} = {}) {
   host.replaceChildren();
   if (!fact.ok) { host.append(node('p', fact.error || '暂无快照', 'jz-danger')); return; }
-  if (fact.truncated) host.append(node('p', '结构已截断：节点数量或上游采集达到上限。', 'jz-muted'));
+  if (fact.truncated) {
+    const reasons = {collection_max_depth: '采集深度达到上限', collection_max_nodes: '采集节点数达到上限',
+      collection_timeout: '采集超时', max_nodes: '返回节点数达到上限', web_max_depth: '显示层数达到上限'};
+    host.append(node('p', (reasons[fact.truncation_reason] || '上游采集不完整') + '，这里只显示部分快照。', 'jz-muted'));
+  }
+  if (query.trim() && query === fact.snapshotQuery && Number.isInteger(fact.matched_count)) {
+    host.append(node('p', `采集结果中命中 ${fact.matched_count} 个节点。`, 'jz-muted'));
+  }
   if (!fact.tree) host.append(node('small', '引擎返回扁平节点，未提供父子关系。'));
-  const q = query.trim().toLocaleLowerCase();
+  const q = query.trim().toLowerCase();
+  const tokens = q.split(/\s+/);
   function branch(item, path) {
     const key = keyFor(item, path), label = labelFor(item);
     const children = (item.children || []).map((child, i) => branch(child, `${path}/${i}`));
-    const hit = label.toLocaleLowerCase().includes(q) || children.some(child => child.hit);
+    const fields = [item.name ?? item.Name, item.role ?? item.ControlType, item.node_id, item.value];
+    const hit = !q || children.some(child => child.hit) || fields.some(field =>
+      typeof field === 'string' && tokens.some(word => field.toLowerCase().includes(word))) ||
+      (fact.tree && label.toLowerCase().includes(q));
     const changed = changes.has(key) || children.some(child => child.changed);
     const details = node('details', '', 'observe-node ' + (changes.get(key) || ''));
     details.append(node('summary', label));
@@ -111,21 +124,30 @@ export function activate(ctx) {
       const token = armToken; clearArm();
       const result = await ctx.api('/api/observe/' + action, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Jizai-Arm': token}, body: JSON.stringify(body)});
       if (!closed) actionResult.textContent = JSON.stringify(result, null, 2);
+      if (action === 'uia-act' && typeof body.value === 'boolean' && selected === body.hwnd) await inspect();
     };
     function nodeActions(item) {
-      if (!armed('uia-act') || item.is_password || !(item.node_id || item.name)) return null;
-      const row = node('details', '', 'observe-actions'); row.append(node('summary', 'Invoke / Set Value'));
+      if (!armed('uia-act') || item.is_password || item.toggle_state === 'indeterminate' || !(item.node_id || item.name)) return null;
+      const toggle = item.toggle_state === 'on' || item.toggle_state === 'off';
+      const row = node('details', '', 'observe-actions'); row.append(node('summary', toggle ? '设置开关' : 'Invoke / Set Value'));
       const operation = node('select'); operation.setAttribute('aria-label', 'UIA 操作');
-      for (const value of ['invoke', 'set_value']) { const option = node('option', value); option.value = value; operation.append(option); }
-      operation.value = 'invoke'; row.append(operation);
-      const value = field(row, 'Value（Set Value）'), confirm = field(row, '手输 uia:操作:HWND 确认');
-      button(row, '填入 UIA 确认内容', () => { confirm.value = `uia:${operation.value}:${selected}`; });
+      const choices = toggle ? ['on', 'off'] : ['invoke', 'set_value'];
+      for (const key of choices) {
+        const option = node('option', toggle ? '设为' + toggleLabels[key] : key);
+        option.value = key; operation.append(option);
+      }
+      operation.value = toggle ? item.toggle_state : 'invoke'; row.append(operation);
+      const value = toggle ? null : field(row, 'Value（Set Value）'), confirm = field(row, '手输 uia:操作:HWND 确认');
+      const action = () => toggle ? 'set_value' : operation.value;
+      button(row, '填入 UIA 确认内容', () => { confirm.value = `uia:${action()}:${selected}`; });
       operation.onchange = () => { confirm.value = ''; };
       button(row, '执行 UIA 单步', () => run(() => {
-        const expected = `uia:${operation.value}:${selected}`;
+        const op = action(), expected = `uia:${op}:${selected}`;
         if (confirm.value !== expected) throw new Error('确认内容必须为：' + expected);
-        return write('uia-act', {hwnd: selected, operation: operation.value, ...(item.node_id ? {node_id: item.node_id} : {query: item.name}),
-          ...(operation.value === 'set_value' ? {value: value.value} : {}), confirm: confirm.value});
+        const body = {hwnd: selected, operation: op, confirm: confirm.value,
+          ...(item.node_id ? {node_id: item.node_id} : {query: item.name})};
+        if (op === 'set_value') body.value = toggle ? operation.value === 'on' : value.value;
+        return write('uia-act', body);
       }));
       return row;
     }
@@ -161,7 +183,7 @@ export function activate(ctx) {
       try {
         const fact = await snapshot(ctx, hwnd, q);
         if (closed || document.hidden || request !== version || hwnd !== selected || q !== query.value) return;
-        current = fact;
+        current = {...fact, snapshotQuery: q};
         raw.textContent = JSON.stringify(fact, null, 2);
         error.textContent = '';
         draw();

@@ -35,11 +35,18 @@ class GUID(ctypes.Structure):
 
 
 CLSID_CUIAutomation = GUID("FF48DBA4-60EF-4201-AA87-54103EEF594E")
+CLSID_CUIAutomation8 = GUID("E22AD333-B25F-460C-83D0-0581107395C9")
 IID_IUIAutomation = GUID("30CBE57D-D9D0-452A-AB13-7AC5AC4825EE")
+IID_IUIAutomation2 = GUID("34723AFF-0C9D-49D0-9896-7AB52DF8CD8A")
 IID_IUIAutomationElement = GUID("D22108AA-8AC5-49A5-837B-37BBB3D7591E")
 IID_IUIAutomationTreeWalker = GUID("4042C624-389C-4AFC-A630-9DF854A541FC")
 IID_IUIAutomationInvokePattern = GUID("FB377FBE-8EA6-46D5-9C73-6499642D3059")
 IID_IUIAutomationValuePattern = GUID("A94CD8B1-0844-4CD6-9D2D-640537AB39E9")
+IID_IUIAutomationSelectionItemPattern = GUID("A8EFA66A-0FDA-421A-9194-38021F3578EA")
+IID_IUIAutomationTogglePattern = GUID("94CF8058-9B8D-4AB9-8BFD-4CD0A33C8C70")
+UIA_TogglePatternId = 10015
+_TOGGLE_STATES = {0: "off", 1: "on", 2: "indeterminate"}
+UIA_SelectionItemPatternId = 10010
 UIA_InvokePatternId = 10000
 UIA_ValuePatternId = 10002
 UIA_ButtonControlTypeId = 50000
@@ -187,6 +194,17 @@ def _load_win32_user32() -> Any:
     return user32
 
 
+class _CollectedNodes(tuple[SemanticNode, ...]):
+    """Keep traversal diagnostics with this request's nodes across the STA and hybrid backend."""
+
+    truncation_reason: str | None
+
+    def __new__(cls, nodes: Sequence[SemanticNode], reason: str | None = None):
+        result = super().__new__(cls, nodes)
+        result.truncation_reason = reason
+        return result
+
+
 class Win32NativeUiaBackend:
     """Pure-stdlib ctypes Win32 child-window collector & message actuator for Tier 2."""
 
@@ -252,17 +270,21 @@ class Win32NativeUiaBackend:
 
     def collect_nodes(self, hwnd: int) -> Sequence[SemanticNode]:
         if self._custom_collector is not None and not self._closed:
-            return tuple(self._custom_collector(hwnd))
+            collected = self._custom_collector(hwnd)
+            return _CollectedNodes(collected, getattr(collected, "truncation_reason", None))
 
         user32 = self._require_user32("snapshot")
         child_hwnds: list[int] = []
+        truncation_reason = None
 
         def _enum_cb(child_hwnd: int, _lparam: int) -> int:
+            nonlocal truncation_reason
             if len(child_hwnds) >= self._max_children:
+                truncation_reason = "collection_max_nodes"
                 return 0
             if child_hwnd:
                 child_hwnds.append(int(child_hwnd))
-            return 1 if len(child_hwnds) < self._max_children else 0
+            return 1
 
         callback = _ENUM_WINDOWS_PROC(_enum_cb)
         user32.EnumChildWindows(hwnd, callback, 0)
@@ -282,9 +304,13 @@ class Win32NativeUiaBackend:
             if not is_password:
                 text_buf = ctypes.create_unicode_buffer(_DEFAULT_TEXT_BUFFER_LEN)
                 result = ctypes.c_size_t()
+                if hasattr(ctypes, "set_last_error"):
+                    ctypes.set_last_error(0)
                 if user32.SendMessageTimeoutW(child_hwnd, WM_GETTEXT, _DEFAULT_TEXT_BUFFER_LEN,
                                              text_buf, SMTO_ABORTIFHUNG, self._timeout_ms, ctypes.byref(result)):
                     text = text_buf.value
+                elif hasattr(ctypes, "get_last_error") and ctypes.get_last_error() == ERROR_TIMEOUT:
+                    truncation_reason = "collection_timeout"
 
             rect = _RECT()
             if user32.GetWindowRect(child_hwnd, ctypes.byref(rect)):
@@ -309,7 +335,7 @@ class Win32NativeUiaBackend:
                     is_password=is_password,
                 )
             )
-        return tuple(nodes)
+        return _CollectedNodes(nodes, truncation_reason)
 
     def invoke_node(self, hwnd: int, node: SemanticNode) -> Mapping[str, Any]:
         return self._dispatch(hwnd, node, None)
@@ -318,8 +344,10 @@ class Win32NativeUiaBackend:
         self,
         hwnd: int,
         node: SemanticNode,
-        value: str,
+        value: str | bool,
     ) -> Mapping[str, Any]:
+        if isinstance(value, bool):
+            return _blocked("pattern_unavailable")
         if not isinstance(value, str):
             return _blocked("invalid_value")
         return self._dispatch(hwnd, node, value)
@@ -436,7 +464,7 @@ class Win32ComUiaBackend:
     def is_window_minimized(self, hwnd: int) -> bool:
         return not self._closed and self._geometry.is_window_minimized(hwnd)
 
-    def _request(self, hwnd: int, node: SemanticNode | None = None, value: str | None = None) -> Any:
+    def _request(self, hwnd: int, node: SemanticNode | None = None, value: str | bool | None = None) -> Any:
         import threading
         import time
         from concurrent.futures import Future, TimeoutError
@@ -469,8 +497,15 @@ class Win32ComUiaBackend:
                 raise
             return {**_blocked("com_lookup_failed"), "error": str(exc)}
 
-    def _worker(self) -> None:
+    def _create_uia(self, clsid: GUID, iid: GUID) -> ctypes.c_void_p:
         uia = ctypes.c_void_p()
+        _check_hr(self._ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(uia)))
+        if not uia.value:
+            raise OSError("CoCreateInstance returned a null UIAutomation interface")
+        return uia
+
+    def _worker(self) -> None:
+        uia = toggle_uia = None
         initialized = False
         init_error = None
         try:
@@ -481,10 +516,7 @@ class Win32ComUiaBackend:
                     self._oleaut32 = _load_ole("oleaut32")
                 _check_hr(self._ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED))
                 initialized = True
-                _check_hr(self._ole32.CoCreateInstance(ctypes.byref(CLSID_CUIAutomation), None, 1,
-                                                     ctypes.byref(IID_IUIAutomation), ctypes.byref(uia)))
-                if not uia.value:
-                    raise OSError("CoCreateInstance returned a null UIAutomation interface")
+                uia = self._create_uia(CLSID_CUIAutomation, IID_IUIAutomation)
             except Exception as exc:
                 init_error = exc
             while (task := self._queue.get()) is not None:
@@ -494,14 +526,24 @@ class Win32ComUiaBackend:
                 try:
                     if init_error is not None:
                         raise init_error
-                    result = _blocked("backend_closed") if self._closed else self._perform(uia, hwnd, node, value, deadline)
+                    client = uia
+                    if not self._closed and isinstance(value, bool):
+                        # IUIAutomation2::put_AutoSetFocus(FALSE) is per client.
+                        # Leave the existing Invoke, Select and text client unchanged.
+                        if toggle_uia is None:
+                            toggle_uia = self._create_uia(CLSID_CUIAutomation8, IID_IUIAutomation2)
+                        _check_hr(_com_call(toggle_uia, 59, (ctypes.c_int,), 0))
+                        client = toggle_uia
+                    result = _blocked("backend_closed") if self._closed else self._perform(client, hwnd, node, value, deadline)
                 except Exception as exc:
                     future.set_exception(exc)
                 else:
                     future.set_result(result)
         finally:
             try:
-                if uia.value:
+                if toggle_uia is not None:
+                    _com_call(toggle_uia, 2, ())
+                if uia is not None:
                     _com_call(uia, 2, ())
             finally:
                 if initialized:
@@ -535,15 +577,50 @@ class Win32ComUiaBackend:
             if array.value:
                 self._oleaut32.SafeArrayDestroy(array)
 
-    def _perform(self, uia: Any, hwnd: int, target: SemanticNode | None, value: str | None, deadline: float) -> Any:
+    def _set_toggle(self, pattern: Any, value: bool, deadline: float) -> dict[str, Any]:
+        import time
+
+        # Read on the STA immediately before dispatch. The snapshot may already be stale.
+        before = _TOGGLE_STATES.get(_com_scalar(pattern, 4))
+        desired = "on" if value else "off"
+        if before == desired:
+            return {"ok": True, "changed": False, "before": before, "after": before}
+        if before not in ("on", "off"):
+            return {**_blocked("toggle_state_ambiguous"), "before": before}
+        if self._closed or time.monotonic() >= deadline:
+            return _blocked("dispatch_cancelled")
+        try:
+            _check_hr(_com_call(pattern, 3, ()))
+            # Providers can publish the new state asynchronously. Retry only the read.
+            until = min(deadline, time.monotonic() + 0.25)
+            after = _TOGGLE_STATES.get(_com_scalar(pattern, 4))
+            while after == before and not self._closed and time.monotonic() < until:
+                time.sleep(0.01)
+                after = _TOGGLE_STATES.get(_com_scalar(pattern, 4))
+        except OSError:
+            return {**_blocked("dispatch_failed_unknown", "outcome_unknown"), "before": before}
+        if after != desired:
+            return {**_blocked("toggle_unconfirmed", "outcome_unknown"), "before": before, "after": after}
+        return {"ok": True, "changed": True, "before": before, "after": after}
+
+    def _perform(self, uia: Any, hwnd: int, target: SemanticNode | None, value: str | bool | None, deadline: float) -> Any:
         import time
         nodes = []
         visited = 0
+        truncation_reason = None
         p = ctypes.c_void_p
         pattern_types = (ctypes.c_int, p)
 
+        def stop_walk() -> bool:
+            nonlocal truncation_reason
+            if target is not None:
+                return visited >= self._max_nodes or time.monotonic() >= deadline
+            if time.monotonic() >= deadline:
+                truncation_reason = "collection_timeout"
+            return truncation_reason in ("collection_timeout", "collection_max_nodes")
+
         def visit(element: Any, walker: Any, depth: int) -> Any:
-            nonlocal visited
+            nonlocal visited, truncation_reason
             visited += 1
             node_id = f"uia:{self._generation}:{'-'.join(map(str, self._runtime_id(element)))}"
             offscreen = bool(_com_scalar(element, 38))
@@ -555,11 +632,20 @@ class Win32ComUiaBackend:
                 password = bool(_com_scalar(element, 35))
                 if value is not None and (target.is_password or password):
                     return _blocked("unsafe_password_control")
-                pid, iid = ((UIA_InvokePatternId, IID_IUIAutomationInvokePattern) if value is None
-                            else (UIA_ValuePatternId, IID_IUIAutomationValuePattern))
+                if isinstance(value, bool):
+                    pid, iid, method = UIA_TogglePatternId, IID_IUIAutomationTogglePattern, "Toggle"
+                elif value is not None:
+                    pid, iid, method = UIA_ValuePatternId, IID_IUIAutomationValuePattern, "SetValue"
+                elif target.role == "tabitem" and "SelectionItem" in target.patterns:
+                    pid, iid, method = UIA_SelectionItemPatternId, IID_IUIAutomationSelectionItemPattern, "Select"
+                else:
+                    pid, iid, method = UIA_InvokePatternId, IID_IUIAutomationInvokePattern, "Invoke"
                 with _com_pointer(element, 14, pattern_types, pid, ctypes.byref(iid), optional=True) as pattern:
                     if not pattern.value:
                         return _blocked("pattern_unavailable")
+                    if isinstance(value, bool):
+                        return {"method": "UIAutomation." + method, "root_hwnd": hwnd, "hwnd": hwnd,
+                                "node_id": node_id, **self._set_toggle(pattern, value, deadline)}
                     if value is not None and _com_scalar(pattern, 5):
                         return _blocked("readonly_control")
                     if self._closed or time.monotonic() >= deadline:
@@ -578,36 +664,55 @@ class Win32ComUiaBackend:
                                     self._oleaut32.SysFreeString(text)
                     except OSError:
                         return _blocked("dispatch_failed_unknown", "outcome_unknown")
-                    return {"ok": True, "method": "UIAutomation.Invoke" if value is None else "UIAutomation.SetValue",
+                    return {"ok": True, "method": "UIAutomation." + method,
                             "root_hwnd": hwnd, "hwnd": hwnd, "node_id": node_id}
             if target is None and not offscreen:
                 password = bool(_com_scalar(element, 35))
-                text, patterns = None, []
+                role = _CONTROL_ROLES.get(_com_scalar(element, 21), "control")
+                text, patterns, selected, toggle_state = None, [], None, None
+                if role == "tabitem":
+                    with _com_pointer(element, 14, pattern_types, UIA_SelectionItemPatternId,
+                                      ctypes.byref(IID_IUIAutomationSelectionItemPattern), optional=True) as item:
+                        if item.value:
+                            patterns.append("SelectionItem")
+                            selected = bool(_com_scalar(item, 6))
                 for pid, iid, label in ((UIA_InvokePatternId, IID_IUIAutomationInvokePattern, "Invoke"),
-                                        (UIA_ValuePatternId, IID_IUIAutomationValuePattern, "Value")):
+                                        (UIA_ValuePatternId, IID_IUIAutomationValuePattern, "Value"),
+                                        (UIA_TogglePatternId, IID_IUIAutomationTogglePattern, "Toggle")):
                     with _com_pointer(element, 14, pattern_types, pid, ctypes.byref(iid), optional=True) as pattern:
                         if pattern.value:
                             patterns.append(label)
                             if label == "Value" and not password:
                                 text = self._bstr(pattern, 4)
+                            elif label == "Toggle" and not password:
+                                toggle_state = _TOGGLE_STATES.get(_com_scalar(pattern, 4))
                 rect = _RECT()
                 _check_hr(_com_call(element, 43, (ctypes.POINTER(_RECT),), ctypes.byref(rect)))
-                nodes.append(SemanticNode(node_id=node_id, role=_CONTROL_ROLES.get(_com_scalar(element, 21), "control"),
+                nodes.append(SemanticNode(node_id=node_id, role=role, is_selected=selected, toggle_state=toggle_state,
                                           name=self._bstr(element, 23), value=text, is_password=password,
                                           rect=(rect.left, rect.top, max(0, rect.right - rect.left), max(0, rect.bottom - rect.top)),
                                           actionable=bool(patterns), patterns=tuple(patterns)))
-            if depth >= self._max_depth or visited >= self._max_nodes or time.monotonic() >= deadline:
+            if (target is not None and depth >= self._max_depth) or stop_walk():
                 return None
             with _com_pointer(walker, 4, (p,), element) as first:
                 child = first
                 # Own every acquired sibling even when traversal exits early.
                 from contextlib import ExitStack
                 with ExitStack() as siblings:
-                    while child.value and visited < self._max_nodes:
+                    while child.value:
+                        # A snapshot at the exact limit is complete if no child or sibling remains.
+                        if target is None and stop_walk():
+                            break
+                        if visited >= self._max_nodes:
+                            truncation_reason = "collection_max_nodes"
+                            break
+                        if depth >= self._max_depth:
+                            truncation_reason = "collection_max_depth"
+                            break
                         result = visit(child, walker, depth + 1)
                         if result is not None:
                             return result
-                        if visited >= self._max_nodes or time.monotonic() >= deadline:
+                        if stop_walk():
                             break
                         child = siblings.enter_context(_com_pointer(walker, 6, (p,), child))
             return None
@@ -616,7 +721,7 @@ class Win32ComUiaBackend:
             if not root.value or not walker.value:
                 raise OSError("UIAutomation returned a null element or walker")
             result = visit(root, walker, 0)
-        return tuple(nodes) if target is None else result or _blocked("stale_node")
+        return _CollectedNodes(nodes, truncation_reason) if target is None else result or _blocked("stale_node")
 
     def collect_nodes(self, hwnd: int) -> Sequence[SemanticNode]:
         return self._request(hwnd)
@@ -624,8 +729,8 @@ class Win32ComUiaBackend:
     def invoke_node(self, hwnd: int, node: SemanticNode) -> Mapping[str, Any]:
         return self._request(hwnd, node)
 
-    def set_node_value(self, hwnd: int, node: SemanticNode, value: str) -> Mapping[str, Any]:
-        if not isinstance(value, str):
+    def set_node_value(self, hwnd: int, node: SemanticNode, value: str | bool) -> Mapping[str, Any]:
+        if not isinstance(value, (str, bool)):
             return _blocked("invalid_value")
         return self._request(hwnd, node, value)
 
@@ -667,9 +772,20 @@ class Win32HybridUiaBackend:
             if not exc.fallback_allowed or exc.execution_state == "outcome_unknown":
                 raise
             nodes = ()
+        except TimeoutError:
+            raise
         except OSError:
             nodes = ()
-        return nodes or self._native.collect_nodes(hwnd)
+        if nodes:
+            return nodes
+        native = self._native.collect_nodes(hwnd)
+        reason = getattr(nodes, "truncation_reason", None)
+        if not reason:
+            return native
+        # A truncated COM walk can be empty when all visited elements were offscreen.
+        reasons = (reason, getattr(native, "truncation_reason", None))
+        priority = ("collection_timeout", "collection_max_nodes", "collection_max_depth")
+        return _CollectedNodes(native, next((r for r in priority if r in reasons), reason))
 
     def invoke_node(self, hwnd: int, node: SemanticNode) -> Mapping[str, Any]:
         if self._closed:
@@ -678,7 +794,7 @@ class Win32HybridUiaBackend:
             return _blocked("invalid_node_id")
         return (self._com if node.node_id.startswith("uia:") else self._native).invoke_node(hwnd, node)
 
-    def set_node_value(self, hwnd: int, node: SemanticNode, value: str) -> Mapping[str, Any]:
+    def set_node_value(self, hwnd: int, node: SemanticNode, value: str | bool) -> Mapping[str, Any]:
         if self._closed:
             return _blocked("backend_closed")
         if not node.node_id.startswith(("uia:", "hwnd:")):
@@ -699,8 +815,10 @@ class Win32HybridUiaBackend:
 
 
 __all__ = [
-    "GUID", "CLSID_CUIAutomation", "IID_IUIAutomation", "IID_IUIAutomationElement",
+    "GUID", "CLSID_CUIAutomation", "CLSID_CUIAutomation8", "IID_IUIAutomation", "IID_IUIAutomation2", "IID_IUIAutomationElement",
     "IID_IUIAutomationTreeWalker", "IID_IUIAutomationInvokePattern", "IID_IUIAutomationValuePattern",
+    "IID_IUIAutomationSelectionItemPattern", "UIA_SelectionItemPatternId",
+    "IID_IUIAutomationTogglePattern", "UIA_TogglePatternId",
     "UIA_InvokePatternId", "UIA_ValuePatternId", "UIA_ButtonControlTypeId", "UIA_EditControlTypeId",
     "UIA_WindowControlTypeId", "UIA_PaneControlTypeId", "SMTO_ABORTIFHUNG", "GWL_STYLE",
     "WS_DISABLED", "ES_PASSWORD", "ES_READONLY", "ERROR_TIMEOUT",

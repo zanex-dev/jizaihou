@@ -122,6 +122,12 @@ def register_launcher_plugin(workbench):
                 except LookupError:
                     raise HttpJsonError(503, "keepalive_unavailable") from None
             raise HttpJsonError(400, "invalid_connection_fields")
+        if action == "cdp/page":
+            if request.token_role != "admin":
+                raise HttpJsonError(403, "permission_denied")
+            if text(body.get("connection_id")) != manager.status(owner)["connection_id"]:
+                raise HttpJsonError(409, "connection_changed")
+            return engine.manage_cdp_page(**body)
         if action == "cdp/targets":
             if manager and request.token_role == "admin":
                 state = manager.status(owner)
@@ -243,6 +249,7 @@ def register_launcher_plugin(workbench):
     if manager:
         allowed["cdp/connection"] = {"action","port","connection_id","hold_s"}
         allowed["cdp/status"] = set()
+        allowed["cdp/page"] = {"action", "connection_id", "target_ref", "url", "new_window", "background"}
         allowed["cdp/mount"].update({"connection_id","target_ref"})
 
     def handle(request):

@@ -11,13 +11,13 @@
 
 先检查宿主是否提供所需入口。JRP 看 `jizai run watch --help` 中的 `--hold-s`，浏览器看 `jizai ui --help` 中的 `--cdp-reuse`。两项都需要新版宿主，v0.10.0 标签尚未包含这些入口。
 
-从[公开插件仓](https://github.com/zanex-dev/jizai-addons/blob/main/README_ZH.md)下载保活 wheel。用运行自在法的 Python 3.15+ 环境，在下载文件所在目录执行以下命令。
+可从[公开插件仓](https://github.com/zanex-dev/jizai-addons/blob/main/README_ZH.md)获取已发布的保活 wheel，或使用本地构建的包。下面以 0.2.0 为例，在文件所在目录使用运行自在法的 Python 3.15+ 环境安装，文件名以实际版本为准。
 
 ```bash
-python -m pip install --no-deps ./jizai_keepalive-0.1.0-py3-none-any.whl
+python -m pip install --no-deps ./jizai_keepalive-0.2.0-py3-none-any.whl
 ```
 
-重启使用该环境的宿主。安装插件后仍需显式发起连接。Chrome、Edge 和其他兼容浏览器的授权、自定义目录及停用方法见[浏览器操作指南](launcher_cdp_session_reuse.md)。
+重启使用该环境的宿主。0.2.0 起随包提供[浏览器子技能](launcher_cdp_session_reuse.md#同时读取浏览器子技能与保活状态)。完整 MCP 在支持 `include_skill` 时可通过 `jizai_cdp_targets(status_only=true, include_skill=true)` 一次查看操作方法和当前任务的保活状态。安装插件后仍需显式发起连接。Chrome、Edge 和其他兼容浏览器的授权、自定义目录及停用方法见[浏览器操作指南](launcher_cdp_session_reuse.md)。
 
 对于已启动并支持 JRP 运行事件的本机服务，把下面的示例端口和任务名改为实际值。服务要求鉴权时，命令行沿用原有的 `JIZAIHOU_JRP_TOKEN` 环境变量。
 

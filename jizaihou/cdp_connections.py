@@ -8,10 +8,20 @@ import re
 import secrets
 import threading
 import time
+from weakref import WeakKeyDictionary
 
+from jizaihou.channels.tier1_cdp import DevToolsApproval
 from jizaihou.connections import Connection, ConnectionManager, ConnectionOwner
 from jizaihou.protocol.browser_cdp import BrowserCdp
 from jizaihou.protocol.cdp_bridge import PersistentCdpSession, resolve_browser_endpoint
+
+
+def _browser_instance(port):
+    match = resolve_browser_endpoint(port, with_marker=True)
+    if match:
+        url, path = match
+        stat = path.stat()
+        return url, (url, str(path.resolve()), stat.st_ino, stat.st_mtime_ns)
 
 
 @dataclass(eq=False, kw_only=True)
@@ -32,11 +42,32 @@ class _BrowserConnection(Connection):
 
 class CdpConnections(ConnectionManager):
     def __init__(self, kernel, *, clock=time.monotonic, background=True,
-                 resolver=resolve_browser_endpoint, factory=PersistentCdpSession, retire=None):
+                 resolver=_browser_instance, factory=PersistentCdpSession, retire=None):
         super().__init__(kernel, clock=clock, background=background)
         self._resolve, self._factory = resolver, factory
         self._retire = retire
         self._owner = ContextVar("cdp_owner", default=None)
+        self._grants = WeakKeyDictionary()
+        self._sharing = WeakKeyDictionary()
+
+    def enable_sharing(self, owner, key):
+        """Only the local host may opt in. Tool requests cannot nominate a group."""
+        self._check(owner)
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", key):
+            raise ValueError("JIZAIHOU_CDP_SHARE_KEY requires 32 random bytes in hex")
+        self._sharing[owner] = bytes.fromhex(key)
+
+    def release(self, owner):
+        super().release(owner)
+        with self._lock:
+            self._grants.pop(owner, None)
+            self._sharing.pop(owner, None)
+
+    def close(self):
+        super().close()
+        with self._lock:
+            self._grants.clear()
+            self._sharing.clear()
 
     @property
     def owner(self):
@@ -64,29 +95,40 @@ class CdpConnections(ConnectionManager):
                     raise ValueError("Disconnect first")
                 return self._snapshot(owner)
             try:
-                url = self._resolve(port)
+                match = self._resolve(port)
             except (ValueError, OSError):
-                url = None
-            if not url:
+                match = None
+            if not match:
                 raise ValueError("No matching local browser endpoint")
+            url, identity = (match, match) if isinstance(match, str) else match
             now = self.clock()
-            c = _BrowserConnection(owner, self._factory(url, managed=True), now, now,
+            if owner in self._sharing:
+                from jizaihou.protocol.cdp_pool import SharedBrowserSession
+                root = SharedBrowserSession(url, (str(self.kernel.home), identity), self._sharing[owner])
+            else:
+                root = self._factory(url, managed=True)
+            c = _BrowserConnection(owner, root, now, now,
                                    pending_until=now + 60, port=port, retire=self._retire)
             self._register(c)
-            worker = threading.Thread(target=self._open, args=(c,), name="cdp-consent", daemon=True)
+            prior, approval = self._grants.pop(owner, (None, None))
+            if prior != identity:
+                approval = DevToolsApproval()
+            worker = threading.Thread(target=self._open, args=(c, identity, approval), name="cdp-consent", daemon=True)
             self._workers.add(worker)
             worker.start()
             return self._snapshot(owner)
 
-    def _open(self, c):
+    def _open(self, c, identity, approval):
         try:
-            c.root.connect(handshake_timeout=60)
+            c.root.connect(handshake_timeout=60, approval=approval)
             with self._lock:
                 if self._tasks.get(c.owner) is not c:
                     return
                 if self.clock() >= c.deadline():
                     raise TimeoutError("Confirmation arrived after expiry")
                 c.browser = BrowserCdp(c.root, access=lambda: self.use(self.owner, c.cid))
+                if approval.token:
+                    self._grants[c.owner] = identity, approval
                 c.pending_until = None
                 c.response = c.activity = self.clock()
             self.kernel.hooks.emit("connection.ready", {"state": "connected"})
@@ -109,7 +151,7 @@ class CdpConnections(ConnectionManager):
 
     def pages(self, owner, cid):
         c = self._browser_current(owner, cid)
-        with self.use(owner, cid):
+        with self.use(owner, cid), c.browser.lock:
             pages = c.browser.list_pages()
             with self._lock:
                 self._find(owner, cid)
@@ -127,11 +169,38 @@ class CdpConnections(ConnectionManager):
             return "[redacted]"
         return text[:160]
 
+    @staticmethod
+    def _target(c, ref):
+        if not isinstance(ref, str) or ref not in c.refs:
+            raise ValueError("Stale page selection")
+        return c.refs[ref]
+
+    def manage_page(self, owner, cid, action, options):
+        c = self._browser_current(owner, cid)
+        with self.use(owner, cid), c.browser.lock:
+            try:
+                if action == "cdp_open":
+                    if options.keys() - {"url", "new_window", "background"}:
+                        raise ValueError("Invalid open parameters")
+                    target = c.browser.create_page(**options)
+                    ref = secrets.token_hex(12)
+                    c.refs[ref] = target
+                elif action in ("cdp_activate", "cdp_close") and options.keys() == {"target_ref"}:
+                    ref = options["target_ref"]
+                    target = self._target(c, ref)
+                    c.browser.control_page(target, close=action == "cdp_close")
+                    if action == "cdp_close":
+                        del c.refs[ref]
+                else:
+                    raise ValueError("Invalid page action or fields")
+            except (OSError, RuntimeError):
+                if c.root.connected:
+                    raise
+                return dict(ok=False, execution_state="outcome_unknown",
+                            retryable=False, fallback_allowed=False)
+            return dict(ok=True, target_ref=ref)
+
     def bind(self, owner, cid, ref):
         c = self._browser_current(owner, cid)
-        with self.use(owner, cid):
-            with self._lock:
-                if not isinstance(ref, str) or ref not in c.refs:
-                    raise ValueError("Stale page selection")
-                target = c.refs[ref]
-            return c.browser.attach(target)
+        with self.use(owner, cid), c.browser.lock:
+            return c.browser.attach(self._target(c, ref))

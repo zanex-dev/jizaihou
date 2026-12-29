@@ -229,6 +229,14 @@ class _FakeComHarness:
             self._record_thread()
             node_spec = self.objects[this]["spec"]
             riid_raw = _guid_bytes(riid)
+            if pattern_id == 10015 and riid_raw == bytes.fromhex("5880cf948d9bb94a8bfd4cd0a33c8c70"):
+                if "toggle" in node_spec:
+                    ppv[0] = self._spawn_toggle(node_spec)
+                    return _S_OK
+            if pattern_id == 10010 and riid_raw == bytes.fromhex("6aa6efa8da0f1a42919438021f3578ea"):
+                if "selected" in node_spec:
+                    ppv[0] = self._spawn_selection_item(node_spec)
+                    return _S_OK
             if pattern_id == UIA_InvokePatternId and riid_raw == bytes(IID_IUIAutomationInvokePattern):
                 if not node_spec.get("invoke", False):
                     ppv[0] = None
@@ -315,6 +323,42 @@ class _FakeComHarness:
             },
         )
 
+    def _spawn_toggle(self, spec):
+        def toggle(this):
+            self._record_thread()
+            spec["calls"] = spec.get("calls", 0) + 1
+            spec["toggle"] = spec.get("next_state", 1 - spec["toggle"])
+            return spec.get("toggle_hr", _S_OK)
+
+        def current(this, result):
+            self._record_thread()
+            if spec.get("calls") and spec.get("readback_error"):
+                return _E_FAIL
+            if spec.get("calls") and spec.pop("delay_readback", False):
+                result[0] = 1 - spec["toggle"]
+                return _S_OK
+            result[0] = spec["toggle"]
+            return _S_OK
+
+        return self._make_com_obj("toggle", {"spec": spec}, 6, {
+            3: (_CB(ctypes.c_long, ctypes.c_void_p), toggle),
+            4: (_CB(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)), current),
+        })
+
+    def _spawn_selection_item(self, spec):
+        def select(this):
+            spec["selected"] = True
+            return _S_OK
+
+        def selected(this, result):
+            result[0] = int(spec["selected"])
+            return _S_OK
+
+        return self._make_com_obj("selection", {"spec": spec}, 8, {
+            3: (_CB(ctypes.c_long, ctypes.c_void_p), select),
+            6: (_CB(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)), selected),
+        })
+
     def _spawn_invoke(self, spec: dict[str, Any]) -> int:
         def _invoke(this: int) -> int:
             self._record_thread()
@@ -392,6 +436,11 @@ class _FakeComHarness:
         )
 
     def _spawn_uia(self) -> int:
+        def _auto_focus(this, enabled):
+            self._record_thread()
+            self.objects[this]["auto_focus"] = bool(enabled)
+            return _S_OK
+
         def _from_hwnd(this: int, hwnd: int, ppv: Any) -> int:
             self._record_thread()
             _ = this
@@ -410,11 +459,12 @@ class _FakeComHarness:
 
         return self._make_com_obj(
             "uia",
-            {},
-            50,
+            {"auto_focus": True},
+            60,
             {
                 6: (_CB(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)), _from_hwnd),
                 14: (_CB(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)), _get_walker),
+                59: (_CB(ctypes.c_long, ctypes.c_void_p, ctypes.c_int), _auto_focus),
             },
         )
 
@@ -430,9 +480,12 @@ class _FakeComHarness:
                 harness.counit_threads.append(threading.get_ident())
 
             def CoCreateInstance(self, rclsid: Any, _outer: Any, _clsctx: int, riid: Any, ppv: Any) -> int:
-                if _guid_bytes(rclsid) != bytes(CLSID_CUIAutomation):
-                    return _E_FAIL
-                if _guid_bytes(riid) != bytes(IID_IUIAutomation):
+                from uuid import UUID
+                if (_guid_bytes(rclsid), _guid_bytes(riid)) not in (
+                    (bytes(CLSID_CUIAutomation), bytes(IID_IUIAutomation)),
+                    (UUID("e22ad333-b25f-460c-83d0-0581107395c9").bytes_le,
+                     UUID("34723aff-0c9d-49d0-9896-7ab52df8cd8a").bytes_le),
+                ):
                     return _E_NOINTERFACE
                 addr = harness._spawn_uia()
                 _set_out(ppv, addr)
@@ -507,6 +560,160 @@ class TestWave8R3Win32ComUia(unittest.TestCase):
                 with self.assertRaises(UnsupportedChannelError):
                     backend.collect_nodes(100)
         native.collect_nodes.assert_not_called()
+
+    def toggle_fixture(self, **fields):
+        spec = dict(runtime_id=[42, 9], name="Alerts", control_type=UIA_ButtonControlTypeId,
+                    rect=(2, 2, 100, 34), **fields)
+        harness = _FakeComHarness({1000: _link_siblings(spec)})
+        backend = Win32ComUiaBackend(ole32=harness.make_ole32(), oleaut32=harness.oleaut32,
+                                     user32=_FakeMinimalUser32({1000: (0, 0, 800, 600)}))
+
+        def close_and_check_refs():
+            backend.close()
+            self.assertFalse(any(obj["refcount"] for obj in harness.objects.values()))
+
+        self.addCleanup(close_and_check_refs)
+        return spec, harness, backend
+
+    def test_toggle_snapshot_reports_all_states_without_overwriting_value(self):
+        spec, _, backend = self.toggle_fixture(toggle=1, value="", readonly=True)
+        for state, label in enumerate(("off", "on", "indeterminate")):
+            spec["toggle"] = state
+            node, = backend.collect_nodes(1000)
+            self.assertEqual(node.patterns, ("Value", "Toggle"))
+            self.assertEqual(node.value, "")
+            self.assertEqual(node.to_dict()["toggle_state"], label)
+            self.assertEqual(SemanticNode.from_dict(node.to_dict()), node)
+        del spec["toggle"]
+        plain, = backend.collect_nodes(1000)
+        self.assertNotIn("toggle_state", plain.to_dict())
+        with self.assertRaises(ValueError):
+            SemanticNode.from_dict(plain.to_dict() | {"toggle_state": "bogus"})
+        self.assertNotIn("calls", spec)
+
+    def test_toggle_set_value_uses_live_state_and_skips_repeated_writes(self):
+        spec, harness, backend = self.toggle_fixture(toggle=1, value="", readonly=True)
+        node, = backend.collect_nodes(1000)
+        spec["toggle"] = 0  # The user changed it after the snapshot.
+        same = backend.set_node_value(1000, node, False)
+        self.assertTrue(same["ok"], same)
+        self.assertFalse(same["changed"])
+        self.assertNotIn("calls", spec)
+        changed = backend.set_node_value(1000, node, True)
+        self.assertTrue(changed["changed"])
+        self.assertEqual((changed["before"], changed["after"]), ("off", "on"))
+        self.assertTrue(any(obj["kind"] == "uia" and not obj["auto_focus"]
+                            for obj in harness.objects.values()))
+        self.assertFalse(backend.set_node_value(1000, node, True)["changed"])
+        self.assertEqual(spec["calls"], 1)
+        self.assertFalse(harness.invoked_ids or harness.values_written)
+
+    def test_toggle_rejects_ambiguous_state_and_non_toggle_boolean(self):
+        spec, harness, backend = self.toggle_fixture(toggle=2, value="original")
+        driver = Tier2SemanticUiaDriver(backend)
+
+        def set_value(value):
+            return driver.execute(ActionIntent("test", "desktop", "set_value", "Alerts",
+                                               {"hwnd": 1000, "value": value}))
+
+        self.assertEqual(set_value(True).error, "toggle_state_ambiguous")
+        self.assertFalse(set_value(1).ok)
+        del spec["toggle"]
+        self.assertEqual(set_value(False).error, "pattern_unavailable")
+        self.assertNotIn("calls", spec)
+        self.assertFalse(harness.values_written)
+        self.assertTrue(set_value("false").ok)
+        self.assertEqual(spec["value"], "false")
+
+    def test_native_boolean_does_not_send_window_messages(self):
+        user32 = mock.Mock()
+        backend = Win32NativeUiaBackend(user32=user32)
+        self.addCleanup(backend.close)
+        result = backend.set_node_value(1000, SemanticNode("hwnd:1001", "button"), False)
+        self.assertEqual(result["reason_code"], "pattern_unavailable")
+        self.assertFalse(result["fallback_allowed"])
+        user32.SendMessageTimeoutW.assert_not_called()
+
+    def test_toggle_guards_and_missing_pattern_do_not_invoke_or_write_text(self):
+        spec, harness, backend = self.toggle_fixture(toggle=1, value="keep", invoke=True)
+        node, = backend.collect_nodes(1000)
+        for field, reason in (("enabled", "disabled_control"), ("offscreen", "offscreen_control"),
+                              ("is_password", "unsafe_password_control")):
+            spec[field] = field != "enabled"
+            self.assertEqual(backend.set_node_value(1000, node, False)["reason_code"], reason)
+            del spec[field]
+        del spec["toggle"]
+        missing = backend.set_node_value(1000, node, False)
+        self.assertEqual(missing["reason_code"], "pattern_unavailable")
+        self.assertFalse(missing["fallback_allowed"])
+        self.assertNotIn("calls", spec)
+        self.assertFalse(harness.invoked_ids or harness.values_written)
+
+    def test_toggle_unverified_dispatch_never_retries_or_falls_back(self):
+        for fault in (dict(toggle_hr=_E_FAIL), dict(readback_error=True), dict(next_state=1), dict(next_state=2)):
+            with self.subTest(fault=fault):
+                spec, _, backend = self.toggle_fixture(toggle=1, **fault)
+                driver = Tier2SemanticUiaDriver(backend)
+                action = ActionIntent("toggle", "desktop", "set_value", "Alerts",
+                                      {"hwnd": 1000, "value": False})
+                receipt = driver.execute(action)
+                self.assertFalse(receipt.ok)
+                self.assertEqual(receipt.post_diff["execution_state"], "outcome_unknown")
+                self.assertFalse(receipt.post_diff["fallback_allowed"] or receipt.post_diff["retryable"])
+                self.assertEqual(spec["calls"], 1)
+
+    def test_toggle_delayed_update_retries_the_read_only(self):
+        spec, _, backend = self.toggle_fixture(toggle=0, delay_readback=True)
+        node, = backend.collect_nodes(1000)
+        result = backend.set_node_value(1000, node, True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["after"], "on")
+        self.assertEqual(spec["calls"], 1)
+
+    def test_desktop_mcp_observe_then_set_toggle(self):
+        from jizaihou.bridges.mcp_stdio import build_jizai_tool_specs
+
+        spec, harness, backend = self.toggle_fixture(toggle=1, value="", readonly=True)
+        native = mock.Mock()
+        native.is_window_minimized.return_value = False
+        native.get_window_area.return_value = 800 * 600
+        hybrid = Win32HybridUiaBackend(com_backend=backend, native_backend=native)
+        with tempfile.TemporaryDirectory() as home, JizaiEngine(
+            home=home, load_plugins=False, uia_backend=hybrid, input_backend=mock.Mock(),
+        ) as engine:
+            tools = {t.name: t.handler for t in build_jizai_tool_specs(engine, desktop_only=True)}
+            node, = tools["jizai_observe"]({"hwnd": 1000})["output"]["nodes"]
+            self.assertEqual(node["toggle_state"], "on")
+            request = dict(domain="desktop", operation="set_value", target="1000",
+                           params=dict(hwnd=1000, node_id=node["node_id"], value=False))
+            receipt = tools["jizai_act"](request)
+            self.assertTrue(receipt["ok"], receipt)
+            self.assertEqual(receipt["channel_used"], "tier2")
+            self.assertEqual(receipt["post_diff"]["before"], "on")
+            self.assertEqual(receipt["post_diff"]["after"], "off")
+            self.assertFalse(tools["jizai_act"](request)["output"]["backend_result"]["changed"])
+            self.assertEqual(spec["calls"], 1)
+            self.assertFalse(harness.invoked_ids or harness.values_written)
+            native.set_node_value.assert_not_called()
+
+    def test_tab_invoke_selects_and_reports_current_selection(self):
+        tab = dict(runtime_id=[42, 7], name="second", control_type=50019,
+                   rect=(1, 1, 101, 35), selected=False)
+        harness = _FakeComHarness({1000: _link_siblings(tab)})
+        backend = Win32ComUiaBackend(ole32=harness.make_ole32(), oleaut32=harness.oleaut32,
+                                     user32=_FakeMinimalUser32({1000: (0, 0, 800, 600)}))
+        self.addCleanup(backend.close)
+        node, = backend.collect_nodes(1000)
+        self.assertIn("SelectionItem", node.patterns)
+        self.assertFalse(node.to_dict()["is_selected"])
+        self.assertTrue(node.actionable)
+        tab["enabled"] = False
+        self.assertEqual(backend.invoke_node(1000, node)["reason_code"], "disabled_control")
+        tab["enabled"] = True
+        self.assertEqual(backend.invoke_node(1000, node)["method"], "UIAutomation.Select")
+        current, = backend.collect_nodes(1000)
+        self.assertTrue(SemanticNode.from_dict(current.to_dict()).is_selected)
+        self.assertFalse(harness.invoked_ids)
 
     def test_com_uia_vtable_sta_affinity_memory_release_and_guards(self) -> None:
         caller_tid = threading.get_ident()

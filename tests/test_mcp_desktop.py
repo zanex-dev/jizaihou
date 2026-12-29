@@ -39,6 +39,29 @@ class DesktopMcpTests(unittest.TestCase):
         self.engine.execute.assert_not_called()
         self.engine.compile_demo_session.assert_not_called()
 
+    def test_action_parameters_in_tools_list(self):
+        for server, managed in ((self.server, False), (JizaiMcpServer(self.engine), False),
+                                (JizaiMcpServer(Mock(cdp_reuse=True)), True)):
+            tools = server.handle_request({"id": 1, "method": "tools/list"})["result"]["tools"]
+            schemas = {t["name"]: t["inputSchema"]["properties"] for t in tools}
+            fields = schemas["jizai_act"]["params"]["properties"]
+            for key in ("hwnd", "node_id", "query", "value", "text", "key", "hotkey",
+                        "x", "y", "button", "roi", "max_nodes", "min_area",
+                        "await_user_focus_ms", "ignore_human_yield"):
+                self.assertIn(key, fields)
+            self.assertEqual("selector" in fields, managed)
+            self.assertEqual(fields["hwnd"]["minimum"], 1)
+            self.assertFalse(fields["ignore_human_yield"]["default"])
+            self.assertEqual(schemas["jizai_observe"]["max_nodes"]["default"], 40)
+
+    def test_observe_passes_a_positive_output_limit(self):
+        self.assertIn("result", self.call("jizai_observe", hwnd=7, query="Reply", max_nodes=10))
+        intent = self.engine.execute.call_args.args[0]
+        self.assertEqual(intent.params, {"hwnd": 7, "query": "Reply", "max_nodes": 10})
+        for invalid in (True, 0, -1, 1.5):
+            self.assertIn("error", self.call("jizai_observe", hwnd=7, max_nodes=invalid))
+        self.engine.execute.assert_called_once()
+
     def test_scope_follows_operation_into_macro(self):
         for name, args, op in (
             ("jizai_observe", {"hwnd": 1}, "snapshot"),

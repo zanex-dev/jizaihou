@@ -25,7 +25,7 @@ def _integer(value, low, high, name):
 def _bounded_tree(source, limit):
     """Copy at most limit nodes; bound nesting before JSON serialization/redaction."""
     roots = source if isinstance(source, list) else [source]
-    result, count, truncated = [], 0, False
+    result, count, reason = [], 0, None
     stack = [(iter(roots), result, 0)]
     while stack:
         items, destination, depth = stack[-1]
@@ -36,7 +36,7 @@ def _bounded_tree(source, limit):
         if not isinstance(item, dict):
             continue
         if count >= limit or depth >= 128:
-            truncated = True
+            reason = "max_nodes" if count >= limit else "web_max_depth"
             stack.pop()
             continue
         node = {key: value for key, value in item.items() if key != "children"}
@@ -48,7 +48,7 @@ def _bounded_tree(source, limit):
             node = destination[-1]
             node["children"] = []
             stack.append((iter(item["children"]), node["children"], depth + 1))
-    return result, truncated
+    return result, reason
 
 
 def register_observe_plugin(workbench):
@@ -92,7 +92,9 @@ def register_observe_plugin(workbench):
                 for key in ("node_id", "query"):
                     if key in body: params[key] = text(body[key], empty=True)
                 if not (params.get("node_id") or params.get("query")): raise HttpJsonError(400, "node_required")
-                if operation == "set_value": params["value"] = text(body.get("value"), 4096, empty=True)
+                if operation == "set_value":
+                    value = body.get("value")
+                    params["value"] = value if isinstance(value, bool) else text(value, 4096, empty=True)
                 expected = f"uia:{operation}:{hwnd}"
                 domain, target, tier = "uia", str(hwnd), ChannelTier.TIER_2_SEMANTIC_AX
             else:
@@ -165,10 +167,13 @@ def register_observe_plugin(workbench):
                 origin_trust=OriginTrust.UNTRUSTED_EXTERNAL))
             output = receipt.output if isinstance(receipt.output, dict) else {}
             key = "tree" if "tree" in output else "nodes"
-            nodes, truncated = _bounded_tree(output.get(key, []), limit)
-            truncated |= bool(output.get("truncated")) or output.get("total_raw", 0) > output.get("returned", len(nodes))
+            nodes, limit_reason = _bounded_tree(output.get(key, []), limit)
+            reason = output.get("truncation_reason") or limit_reason
+            if not reason and output.get("truncated", output.get("total_raw", 0) > output.get("returned", len(nodes))):
+                reason = "upstream"
             return _redact(dict(hwnd=hwnd, ok=receipt.ok, tier=receipt.channel_used, **{key: nodes},
-                                truncated=truncated, error=receipt.error or (None if receipt.ok else "snapshot_failed"),
+                                matched_count=output.get("matched_count"), truncated=bool(reason), truncation_reason=reason,
+                                error=receipt.error or (None if receipt.ok else "snapshot_failed"),
                                 platform_supported=True))
         if endpoint == "cdp":
             raw_ports = query.get("ports", "9222,9229").split(",")

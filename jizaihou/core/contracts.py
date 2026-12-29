@@ -286,6 +286,8 @@ class SemanticNode:
     actionable: bool = False
     patterns: tuple[str, ...] = ()
     is_password: bool = False
+    is_selected: bool | None = None
+    toggle_state: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "node_id", _require_non_empty_str(self.node_id, "node_id"))
@@ -296,6 +298,10 @@ class SemanticNode:
         object.__setattr__(self, "actionable", _require_bool(self.actionable, "actionable"))
         object.__setattr__(self, "patterns", _require_str_tuple(self.patterns, "patterns"))
         _require_bool(self.is_password, "is_password")
+        if self.is_selected is not None:
+            _require_bool(self.is_selected, "is_selected")
+        if self.toggle_state not in (None, "off", "on", "indeterminate"):
+            raise ValueError("toggle_state must be off, on, indeterminate or None")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -307,6 +313,8 @@ class SemanticNode:
             "actionable": self.actionable,
             "patterns": list(self.patterns),
             "is_password": self.is_password,
+            **({"is_selected": self.is_selected} if self.is_selected is not None else {}),
+            **({"toggle_state": self.toggle_state} if self.toggle_state is not None else {}),
         }
 
     @classmethod
@@ -321,6 +329,8 @@ class SemanticNode:
             actionable=raw.get("actionable", False),
             patterns=raw.get("patterns", ()),
             is_password=raw.get("is_password", False),
+            is_selected=raw.get("is_selected"),
+            toggle_state=raw.get("toggle_state"),
         )
 
 

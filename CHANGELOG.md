@@ -10,6 +10,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### 2026-12-29 · Backups, browser tabs and Windows controls
+
+- **Back up a running workspace.** Use `jizai backup run` or the Audit panel to take a SQLite snapshot. Verify the checksum and audit chain before restoring. Automatic backups are off by default. You can limit retention by snapshot count and total size. `jizai backup restore <snapshot_id>` previews the restore. Add `--apply` to replace the database.
+- **Check resource use.** `jizai status` and the Audit panel show memory use, thread count, active sessions and SQLite write-ahead log warnings. Use `jizai status --top-processes` to include other processes.
+- **Work in a background tab.** With [browser reuse](docs/launcher_cdp_session_reuse.md) enabled, the full MCP server and workbench can open tabs or windows, activate a tab and close it. On a mounted page, use a unique CSS selector to click a control or replace text without moving the desktop pointer. Disconnecting leaves tabs open.
+- **Reconnect to an approved browser.** If the browser issues an authorization token, the same task can reuse it from memory on an explicit reconnect. On Windows, trusted sessions of the same client can opt into sharing one connection. Each session keeps its own page references and hold time. With [jizai-keepalive 0.2.0](https://github.com/zanex-dev/jizai-addons/blob/main/CHANGELOG.md), `jizai_cdp_targets(status_only=true, include_skill=true)` returns the browser guide alongside connection status.
+- **Inspect Windows controls.** UI Automation snapshots report match counts, truncation reasons, selected tabs and switch states. Set a switch with a Boolean value and check the readback. Keyboard and mouse actions now wait for focus without bringing the target window forward. Request `window_focus` explicitly to bring a window forward.
+- **Match related fields in one scan.** `NativeProcessSlot.scan_struct` and `jizai_trainer_radar(action="struct_scan")` can filter a bounded set of native records by several fields and extract values from matches. Windows process listings include the executable path when available.
+- **Startup and maintenance.** Package exports and several engine components now load on demand. Concurrent clients retry SQLite setup when the first connection is still enabling WAL. CI checks the [symbol map](AGENTS.md) against the source.
+
 ### Local app integration
 
 - Run `python -m jizaihou.cli trainer demo` to compare two fields in a temporary farm. The [C# walkthrough](docs/JRP_PROTOCOL_QUICKSTART.md) and [checker](tools/check_jrp.py) cover a host with just a handshake and a root read.

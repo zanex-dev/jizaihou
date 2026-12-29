@@ -11,7 +11,9 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import threading
+import time
 from typing import Any, Iterator, Mapping
 
 from jizaihou.core.contracts import ActionIntent, ActionReceipt, CompiledJizaishiki
@@ -19,6 +21,16 @@ from jizaihou.core.contracts import ActionIntent, ActionReceipt, CompiledJizaish
 ENV_HOME = "JIZAIHOU_HOME"
 SCHEMA_VERSION = "1"
 _GENESIS_HASH = "0" * 64
+_WINDOWS_RESERVED_DEVICES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 
 
 def resolve_jizai_home(
@@ -128,6 +140,84 @@ def _compute_audit_hash(
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+def _hash_file_sha256(path: Path) -> tuple[int, str]:
+    """Compute (size_bytes, sha256_hex) of a regular file without leaking handles."""
+    hasher = hashlib.sha256()
+    total = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(65536):
+            hasher.update(chunk)
+            total += len(chunk)
+    return total, hasher.hexdigest()
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction()) if callable(is_junction) else False
+
+
+def _validate_snapshot_dest_path(dest_path: str | Path, active_db_path: Path | str) -> Path:
+    """Validate snapshot destination path against symlinks, UNC, devices, and live DB clobbering."""
+    if not isinstance(dest_path, (str, Path)):
+        raise TypeError("dest_path must be a str or Path")
+    raw = os.fspath(dest_path)
+    if not raw or not raw.strip():
+        raise ValueError("dest_path must be a non-empty path")
+    if "\x00" in raw:
+        raise ValueError("dest_path must not contain NUL bytes")
+    stripped = raw.strip()
+    if stripped == ":memory:" or stripped.lower().startswith("file:"):
+        raise ValueError("dest_path must be a local filesystem path")
+    if raw.startswith(("\\\\", "//")):
+        raise ValueError("Refusing UNC or Win32 device namespace path")
+    normalized_slashes = raw.replace("\\", "/")
+    if normalized_slashes == "/dev" or normalized_slashes.startswith("/dev/"):
+        raise ValueError("Refusing device path")
+
+    expanded = Path(raw).expanduser()
+    abs_path = Path(os.path.abspath(os.fspath(expanded)))
+
+    anchor = abs_path.anchor
+    for idx, part in enumerate(abs_path.parts):
+        if idx == 0 and part == anchor:
+            continue
+        if ":" in part:
+            raise ValueError(f"Refusing path component with stream/drive separator: {part!r}")
+        base = part.rstrip(". ")
+        stem = base.split(".", 1)[0].upper()
+        if stem in _WINDOWS_RESERVED_DEVICES:
+            raise ValueError(f"Refusing Windows reserved device name: {part!r}")
+
+    for candidate in (abs_path, *abs_path.parents):
+        if _is_symlink_or_junction(candidate):
+            raise ValueError(f"Refusing symlink or junction in destination path: {candidate}")
+
+    if abs_path.exists():
+        st = os.lstat(abs_path)
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError("Refusing symlink destination")
+        if stat.S_ISDIR(st.st_mode):
+            raise ValueError("dest_path must not be an existing directory")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("dest_path must be a regular file")
+
+    if isinstance(active_db_path, Path):
+        live_resolved = active_db_path.resolve()
+        target_resolved = abs_path.parent.resolve() / abs_path.name
+        live_sidecars = {
+            live_resolved,
+            Path(f"{live_resolved}-wal"),
+            Path(f"{live_resolved}-shm"),
+            Path(f"{live_resolved}-journal"),
+        }
+        if target_resolved in live_sidecars:
+            raise ValueError("dest_path must not overwrite the active database or its sidecars")
+
+    return abs_path
+
+
 class JizaiSQLiteHub:
     """Thread-safe, WAL-mode SQLite storage hub for receipts, skills, and audit chain."""
 
@@ -157,8 +247,12 @@ class JizaiSQLiteHub:
 
         self._conn = sqlite3.connect(conn_target, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._journal_mode = self._configure_pragmas()
-        self._init_schema()
+        try:
+            self._journal_mode = self._configure_pragmas()
+            self._init_schema()
+        except BaseException:
+            self._conn.close()
+            raise
 
     @property
     def db_path(self) -> Path | str:
@@ -177,7 +271,17 @@ class JizaiSQLiteHub:
             raise RuntimeError("JizaiSQLiteHub connection is closed")
 
     def _configure_pragmas(self) -> str:
-        row = self._conn.execute("PRAGMA journal_mode=WAL;").fetchone()
+        # Two first-time clients can both hold read locks. SQLite may then
+        # return BUSY without invoking its busy handler during the WAL upgrade.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                row = self._conn.execute("PRAGMA journal_mode=WAL;").fetchone()
+                break
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    raise
+                time.sleep(.01)
         mode = str(row[0]).lower() if row else "unknown"
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
@@ -1157,6 +1261,157 @@ class JizaiSQLiteHub:
             expected_prev = expected_hash
         return True, f"Verified {len(rows)} audit event(s)"
 
+    def _verify_snapshot_audit(self, conn: sqlite3.Connection) -> tuple[bool, str]:
+        """Verify SHA-256 chain continuity and anti-truncation seal on a snapshot connection."""
+        chain_ok, chain_msg = self.verify_audit_chain(conn=conn)
+        if not chain_ok:
+            return False, chain_msg
+        count_row = conn.execute("SELECT COUNT(*) AS cnt FROM audit_events").fetchone()
+        actual_count = int(count_row["cnt"]) if count_row is not None else 0
+        tail_row = conn.execute(
+            "SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        actual_tail = str(tail_row["event_hash"]) if tail_row is not None else _GENESIS_HASH
+        meta_rows = {
+            str(row["key"]): str(row["value"])
+            for row in conn.execute("SELECT key, value FROM audit_meta").fetchall()
+        }
+        try:
+            expected_count = int(meta_rows.get("expected_count", "0"))
+        except ValueError:
+            return False, "Corrupted audit_meta expected_count"
+        expected_tail = meta_rows.get("tail_hash", _GENESIS_HASH)
+        if expected_count > 0 or expected_tail != _GENESIS_HASH:
+            if actual_count != expected_count:
+                return (
+                    False,
+                    "Audit truncation or mismatch detected: "
+                    f"actual_count={actual_count} != expected_count={expected_count}",
+                )
+            if actual_tail != expected_tail:
+                return False, "Audit tail_hash mismatch detected against audit_meta"
+            return True, f"Verified {actual_count} audit event(s) with intact tail seal"
+        return True, chain_msg
+
+    def backup_fingerprint(self) -> dict[str, Any]:
+        """Return a lightweight change fingerprint for backup deduplication."""
+        with self.transaction(mode="DEFERRED") as conn:
+            audit_count = int(
+                conn.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0]
+            )
+            tail_row = conn.execute(
+                "SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            audit_tail_hash = (
+                str(tail_row["event_hash"]) if tail_row is not None else _GENESIS_HASH
+            )
+            receipt_count = int(
+                conn.execute("SELECT COUNT(*) FROM action_receipts").fetchone()[0]
+            )
+            wal_count = int(
+                conn.execute("SELECT COUNT(*) FROM write_wal").fetchone()[0]
+            )
+            dv_row = conn.execute("PRAGMA data_version;").fetchone()
+            sv_row = conn.execute("PRAGMA schema_version;").fetchone()
+            data_version = (
+                (int(dv_row[0]) if dv_row is not None else 0)
+                + (int(sv_row[0]) if sv_row is not None else 0)
+                + int(conn.total_changes)
+            )
+        return {
+            "data_version": data_version,
+            "audit_count": audit_count,
+            "audit_tail_hash": audit_tail_hash,
+            "receipt_count": receipt_count,
+            "wal_count": wal_count,
+        }
+
+    def snapshot_to(
+        self,
+        dest_path: Path | str,
+        *,
+        verify_audit: bool = True,
+    ) -> dict[str, Any]:
+        """Create an atomic SQLite hot snapshot via Connection.backup() with optional audit verification."""
+        if type(verify_audit) is not bool:
+            raise TypeError("verify_audit must be a bool")
+        target = _validate_snapshot_dest_path(dest_path, self._db_path)
+
+        with self._lock:
+            self._ensure_open()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if _is_symlink_or_junction(target.parent) or not target.parent.is_dir():
+                raise ValueError(f"Invalid snapshot parent directory: {target.parent}")
+
+            tmp_path = target.parent / f"{target.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+            if _is_symlink_or_junction(tmp_path):
+                raise ValueError(f"Refusing symlink temporary file: {tmp_path}")
+
+            dst_conn: sqlite3.Connection | None = None
+            replaced = False
+            try:
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    stale = Path(f"{tmp_path}{suffix}")
+                    if stale.exists() or stale.is_symlink():
+                        if _is_symlink_or_junction(stale) or stale.is_dir():
+                            raise ValueError(f"Refusing unsafe stale temporary path: {stale}")
+                        stale.unlink()
+
+                dst_conn = sqlite3.connect(str(tmp_path))
+                dst_conn.row_factory = sqlite3.Row
+                try:
+                    self._conn.backup(dst_conn)
+                    dst_conn.execute("PRAGMA journal_mode=DELETE;")
+                    dst_conn.commit()
+                    audit_count = int(
+                        dst_conn.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0]
+                    )
+                    wal_count = int(
+                        dst_conn.execute("SELECT COUNT(*) FROM write_wal").fetchone()[0]
+                    )
+                    if verify_audit:
+                        audit_verified, audit_detail = self._verify_snapshot_audit(dst_conn)
+                        if not audit_verified:
+                            raise RuntimeError(
+                                f"Snapshot audit chain verification failed: {audit_detail}"
+                            )
+                    else:
+                        audit_verified = False
+                        audit_detail = "skipped"
+                finally:
+                    dst_conn.close()
+                    dst_conn = None
+
+                for suffix in ("-wal", "-shm", "-journal"):
+                    sidecar = Path(f"{tmp_path}{suffix}")
+                    if sidecar.exists() and not sidecar.is_symlink():
+                        sidecar.unlink()
+
+                size_bytes, digest = _hash_file_sha256(tmp_path)
+                os.replace(tmp_path, target)
+                replaced = True
+            finally:
+                if dst_conn is not None:
+                    dst_conn.close()
+                if not replaced:
+                    for suffix in ("", "-wal", "-shm", "-journal"):
+                        candidate = Path(f"{tmp_path}{suffix}")
+                        try:
+                            if candidate.exists() or candidate.is_symlink():
+                                candidate.unlink()
+                        except OSError:
+                            pass
+
+        return {
+            "path": str(target),
+            "size_bytes": size_bytes,
+            "sha256": digest,
+            "audit_verified": audit_verified,
+            "audit_detail": audit_detail,
+            "audit_count": audit_count,
+            "wal_count": wal_count,
+        }
+
     def stats(self) -> dict[str, Any]:
         with self._lock:
             self._ensure_open()
@@ -1189,6 +1444,30 @@ class JizaiSQLiteHub:
             if not self._closed:
                 self._conn.close()
                 self._closed = True
+
+    def reopen(self) -> None:
+        """Close any active file-backed SQLite connection and reopen self._db_path."""
+        with self._lock:
+            if not isinstance(self._db_path, Path):
+                raise ValueError("Cannot reopen an in-memory JizaiSQLiteHub")
+            if self._transaction_depth != 0:
+                raise RuntimeError("Cannot reopen JizaiSQLiteHub while a transaction is active")
+            if not self._closed:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                self._conn.close()
+                self._closed = True
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            self._conn = conn
+            self._closed = False
+            try:
+                self._journal_mode = self._configure_pragmas()
+            except BaseException:
+                conn.close()
+                self._closed = True
+                raise
 
     def __enter__(self) -> JizaiSQLiteHub:
         return self

@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
+import logging
 import re
 from pathlib import Path
 import sys
@@ -17,21 +18,20 @@ import uuid
 import weakref
 
 if TYPE_CHECKING:
+    from jizaihou.analyzer.trainer_table import (
+        AsyncDeepMiner,
+        DeepSlice,
+        JizaiTrainerTable,
+        QuickTableBuilder,
+    )
+    from jizaihou.compiler.ooda_loop import OodaController
+    from jizaihou.launcher.adapter_emitter import JrpAdapterEmitter
+    from jizaihou.launcher.attach_python import AttachedTargetHandle, PythonLivePidAttacher
+    from jizaihou.launcher.bootstrap_python import ManagedTargetProcess, PythonZeroPatchLauncher
+    from jizaihou.security.backup import JizaiBackupManager
     from jizaihou.signal.sources import LiveSignalSession
+    from jizaihou.state.native_slot import NativeProcessSlot
 
-from jizaihou.analyzer import (
-    AsyncDeepMiner,
-    BaseCommandEntry,
-    DeepSlice,
-    JizaiTrainerTable,
-    QuickTableBuilder,
-    StateAddressEntry,
-    compute_repo_fingerprint,
-    export_jct_bundle,
-    load_jct_bundle,
-    rebind_bundle_to_slot,
-    rebind_bundle_to_table,
-)
 from jizaihou.backends import (
     Win32CaptureBackend,
     Win32HybridUiaBackend,
@@ -51,8 +51,6 @@ from jizaihou.channels.tier3_visual import (
     Tier3VisualFallbackDriver,
 )
 from jizaihou.compiler import DemonstrationRecorder
-from jizaihou.compiler.ooda_loop import OodaController
-from jizaihou.compiler.signal_trigger import SignalTriggerRule
 from jizaihou.compiler.weaver import JizaishikiCompiler
 from jizaihou.core.contracts import (
     ActionIntent,
@@ -62,13 +60,6 @@ from jizaihou.core.contracts import (
     WindowGeometry,
 )
 from jizaihou.core.kernel import JizaiKernel
-from jizaihou.launcher import (
-    AttachedTargetHandle,
-    JrpAdapterEmitter,
-    ManagedTargetProcess,
-    PythonLivePidAttacher,
-    PythonZeroPatchLauncher,
-)
 from jizaihou.protocol import (
     CdpPortScanner,
     CdpVirtualStateSlot,
@@ -90,8 +81,7 @@ from jizaihou.security.taint_gate import (
     CapabilityScope,
     TaintPolicyGate,
 )
-from jizaihou.backends.win32_memory import AntiCheatGuard
-from jizaihou.state import LiveStateSlot, NativeProcessSlot
+from jizaihou.state import LiveStateSlot
 from jizaihou.vision import (
     AnchorCatalog,
     OcrBackend,
@@ -104,6 +94,13 @@ from jizaihou.vision import (
 
 _STATE_ROOT_UNSET = object()
 _CDP_SLOT_CLS = CdpVirtualStateSlot
+
+
+def _is_native_slot(slot: Any) -> bool:
+    """不触发 native_slot 导入的前提下判断对象是否为 NativeProcessSlot。"""
+    mod = sys.modules.get("jizaihou.state.native_slot")
+    cls = getattr(mod, "NativeProcessSlot", None) if mod is not None else None
+    return cls is not None and isinstance(slot, cls)
 
 
 def _same_reading(left: Any, right: Any) -> bool:
@@ -190,27 +187,26 @@ class JizaiEngine:
         self.policy_gate = TaintPolicyGate()
         self.audit_ledger = AuditChainLedger(self.kernel.storage)
         self.compiler = JizaishikiCompiler(self.kernel.storage)
-        from jizaihou.compiler.staging import CandidateStagingGate
-
-        self.staging = CandidateStagingGate(self.kernel.storage, policy_gate=self.policy_gate,
-                                            compiler=self.compiler, get_target=self.get_target)
+        self._staging: Any | None = None
         self.escalation_advisor: Any | None = None
-        self.ooda = OodaController(self)
+        self._ooda: OodaController | None = None
+        self._backup_manager: JizaiBackupManager | None = None
+        self._backup_lock = threading.RLock()
         self.cdp_client = LoopbackCdpClient()
-        self.table_builder = QuickTableBuilder()
-        self.deep_miner = AsyncDeepMiner()
+        self._table_builder: QuickTableBuilder | None = None
+        self._deep_miner: AsyncDeepMiner | None = None
         self.state_slots: dict[str, LiveStateSlot | CdpVirtualStateSlot] = {}
         self.jrp_client = JrpLoopbackClient()
         self.slot_discovery = SlotDiscoveryRegistry(home=self.kernel.home)
-        self.python_launcher = PythonZeroPatchLauncher(home=self.kernel.home)
-        self.pid_attacher = PythonLivePidAttacher(home=self.kernel.home)
+        self._python_launcher: PythonZeroPatchLauncher | None = None
+        self._pid_attacher: PythonLivePidAttacher | None = None
         self.cdp_scanner = CdpPortScanner()
         self._browser_slots = {}
         self._cdp_action = ContextVar("cdp_action", default=None)
         self.cdp_connections = CdpConnections(self.kernel, retire=self._retire_browser) if cdp_reuse else None
         self.connections = self.cdp_connections or ConnectionManager(self.kernel)
         self.cdp_sessions: dict[str, PersistentCdpSession] = {}
-        self.adapter_emitter = JrpAdapterEmitter()
+        self._adapter_emitter: JrpAdapterEmitter | None = None
         self.managed_processes: dict[str, ManagedTargetProcess] = {}
         self._watch_baselines: dict[tuple[str, str, tuple[str, ...]], dict[str, Any]] = {}
         self.signal_sessions: dict[str, LiveSignalSession] = {}
@@ -324,6 +320,187 @@ class JizaiEngine:
                 self.kernel.providers.register("channel_driver", driver.name, driver, priority=1000)
         self.kernel.providers.add_listener(self.refresh_providers)
         self.refresh_providers()
+
+    @property
+    def staging(self) -> Any:
+        if self._staging is None:
+            from jizaihou.compiler.staging import CandidateStagingGate
+
+            self._staging = CandidateStagingGate(
+                self.kernel.storage,
+                policy_gate=self.policy_gate,
+                compiler=self.compiler,
+                get_target=self.get_target,
+            )
+        return self._staging
+
+    @staging.setter
+    def staging(self, value: Any) -> None:
+        self._staging = value
+
+    @property
+    def ooda(self) -> OodaController:
+        if self._ooda is None:
+            from jizaihou.compiler.ooda_loop import OodaController
+
+            self._ooda = OodaController(self)
+        return self._ooda
+
+    @ooda.setter
+    def ooda(self, value: OodaController | None) -> None:
+        self._ooda = value
+
+    @property
+    def backup_manager(self) -> JizaiBackupManager:
+        mgr = self._backup_manager
+        if mgr is None:
+            with self._backup_lock:
+                mgr = self._backup_manager
+                if mgr is None:
+                    from jizaihou.security.backup import JizaiBackupManager
+
+                    mgr = JizaiBackupManager(
+                        self.kernel.storage,
+                        home=self.kernel.home,
+                    )
+                    self._backup_manager = mgr
+        return mgr
+
+    @backup_manager.setter
+    def backup_manager(self, value: JizaiBackupManager | None) -> None:
+        with self._backup_lock:
+            self._backup_manager = value
+
+    def _auto_backup_status_summary(self) -> dict[str, Any]:
+        mgr = self._backup_manager
+        if mgr is None:
+            policy_path = self.kernel.home / "backup_policy.json"
+            backup_dir = self.kernel.home / "backups"
+            if not policy_path.exists() and not backup_dir.exists():
+                return {
+                    "enabled": False,
+                    "backup_on_close": True,
+                    "include_signal_corpus": False,
+                    "max_snapshots": 10,
+                    "max_total_mb": 128,
+                    "policy_persisted": False,
+                    "snapshot_count": 0,
+                    "total_bytes": 0,
+                    "total_mb": 0.0,
+                    "last_backup_at": None,
+                    "last_reason": None,
+                    "last_error": None,
+                }
+            try:
+                mgr = self.backup_manager
+            except Exception as exc:
+                return {
+                    "enabled": False,
+                    "backup_on_close": True,
+                    "include_signal_corpus": False,
+                    "max_snapshots": 10,
+                    "max_total_mb": 128,
+                    "policy_persisted": policy_path.is_file() and not policy_path.is_symlink(),
+                    "snapshot_count": 0,
+                    "total_bytes": 0,
+                    "total_mb": 0.0,
+                    "last_backup_at": None,
+                    "last_reason": None,
+                    "last_error": str(exc),
+                }
+        st = mgr.status()
+        pol = st["policy"]
+        return {
+            "enabled": bool(st["enabled"]),
+            "backup_on_close": bool(pol["backup_on_close"]),
+            "include_signal_corpus": bool(pol["include_signal_corpus"]),
+            "max_snapshots": int(pol["max_snapshots"]),
+            "max_total_mb": int(pol["max_total_mb"]),
+            "policy_persisted": bool(st["policy_persisted"]),
+            "snapshot_count": int(st["snapshot_count"]),
+            "total_bytes": int(st["total_bytes"]),
+            "total_mb": float(st["total_mb"]),
+            "last_backup_at": st["last_backup_at"],
+            "last_reason": st["last_reason"],
+            "last_error": st["last_error"],
+        }
+
+    def _maybe_backup_on_close(self) -> None:
+        if self.kernel.storage.closed:
+            return
+        mgr = self._backup_manager
+        if mgr is None:
+            policy_path = self.kernel.home / "backup_policy.json"
+            is_junction = getattr(policy_path, "is_junction", None)
+            if (
+                policy_path.is_symlink()
+                or (callable(is_junction) and is_junction())
+                or not policy_path.is_file()
+            ):
+                return
+            mgr = self.backup_manager
+        if mgr.policy.enabled and mgr.policy.backup_on_close:
+            mgr.maybe_backup(reason="close")
+
+    @property
+    def table_builder(self) -> QuickTableBuilder:
+        if self._table_builder is None:
+            from jizaihou.analyzer.trainer_table import QuickTableBuilder
+
+            self._table_builder = QuickTableBuilder()
+        return self._table_builder
+
+    @table_builder.setter
+    def table_builder(self, value: QuickTableBuilder | None) -> None:
+        self._table_builder = value
+
+    @property
+    def deep_miner(self) -> AsyncDeepMiner:
+        if self._deep_miner is None:
+            from jizaihou.analyzer.trainer_table import AsyncDeepMiner
+
+            self._deep_miner = AsyncDeepMiner()
+        return self._deep_miner
+
+    @deep_miner.setter
+    def deep_miner(self, value: AsyncDeepMiner | None) -> None:
+        self._deep_miner = value
+
+    @property
+    def python_launcher(self) -> PythonZeroPatchLauncher:
+        if self._python_launcher is None:
+            from jizaihou.launcher.bootstrap_python import PythonZeroPatchLauncher
+
+            self._python_launcher = PythonZeroPatchLauncher(home=self.kernel.home)
+        return self._python_launcher
+
+    @python_launcher.setter
+    def python_launcher(self, value: PythonZeroPatchLauncher | None) -> None:
+        self._python_launcher = value
+
+    @property
+    def pid_attacher(self) -> PythonLivePidAttacher:
+        if self._pid_attacher is None:
+            from jizaihou.launcher.attach_python import PythonLivePidAttacher
+
+            self._pid_attacher = PythonLivePidAttacher(home=self.kernel.home)
+        return self._pid_attacher
+
+    @pid_attacher.setter
+    def pid_attacher(self, value: PythonLivePidAttacher | None) -> None:
+        self._pid_attacher = value
+
+    @property
+    def adapter_emitter(self) -> JrpAdapterEmitter:
+        if self._adapter_emitter is None:
+            from jizaihou.launcher.adapter_emitter import JrpAdapterEmitter
+
+            self._adapter_emitter = JrpAdapterEmitter()
+        return self._adapter_emitter
+
+    @adapter_emitter.setter
+    def adapter_emitter(self, value: JrpAdapterEmitter | None) -> None:
+        self._adapter_emitter = value
 
     def _is_slot_retired_locked(self, slot: Any) -> bool:
         if self._retiring_slots.get(id(slot)) is slot:
@@ -482,8 +659,9 @@ class JizaiEngine:
             self.router.policy_gate = self.policy_gate
             self.compiler = providers.get("skill_compiler") or self._default_compiler
             self.router.compiler = self.compiler
-            self.staging.policy_gate = self.policy_gate
-            self.staging.compiler = self.compiler
+            if self._staging is not None:
+                self._staging.policy_gate = self.policy_gate
+                self._staging.compiler = self.compiler
             self.demo_recorder._compiler = self.compiler
             self.grounder = providers.get("grounder") or self._default_grounder
             for driver in self._builtin_drivers:
@@ -620,7 +798,8 @@ class JizaiEngine:
             if page:
                 page.close()
                 return {"target_id": target_id, "ok": True}
-        self.ooda.stop_for_target(target_id=target_id)
+        if self._ooda is not None:
+            self._ooda.stop_for_target(target_id=target_id)
         with self._provider_lock, self._target_lock:
             target = self.targets.pop(target_id, None)
             self._auto_session_targets.discard(target_id)
@@ -737,7 +916,7 @@ class JizaiEngine:
             with self._provider_lock, self._target_lock:
                 if not self._is_slot_owned_locked(slot):
                     return
-            if isinstance(slot, NativeProcessSlot):
+            if _is_native_slot(slot):
                 from jizaihou.state.write_wal import WriteAheadLog
 
                 slot.set_write_wal(WriteAheadLog(self.kernel.storage))
@@ -873,7 +1052,8 @@ class JizaiEngine:
     def close(self) -> None:
         errors: list[Exception] = []
         self.connections.close()
-        self.ooda.close()
+        if self._ooda is not None:
+            self._ooda.close()
         self.kernel.providers.remove_listener(self.refresh_providers)
         retiring: list[Any] = []
         pending_slots_to_clear: list[Any] = []
@@ -950,6 +1130,10 @@ class JizaiEngine:
                 except Exception as exc:
                     errors.append(exc)
                 try:
+                    self._maybe_backup_on_close()
+                except Exception:
+                    logging.getLogger(__name__).warning("Auto-backup on close failed", exc_info=True)
+                try:
                     self.kernel.close()
                 except Exception as exc:
                     errors.append(exc)
@@ -957,10 +1141,14 @@ class JizaiEngine:
             raise ExceptionGroup('Engine resource cleanup failed', errors)
 
     def status(self) -> dict[str, Any]:
+        from jizaihou.security.self_health import collect_self_health
+
         with self._target_lock:
             target_count = len(self.targets)
         with self._signal_lock:
             signal_count = len(self.signal_sessions)
+        with self._provider_lock:
+            cdp_count = len(self.cdp_sessions)
         k_status = self.kernel.status()
         audit_info = self.verify_audit()
         skills = self.compiler.list_skills()
@@ -968,6 +1156,11 @@ class JizaiEngine:
         watch_jobs = self.visual_runner.list_jobs() if self.visual_runner is not None else []
         discovered_slots = [s.to_dict() for s in self.slot_discovery.list_active()]
         trainer_tables = int(k_status.get("storage", {}).get("trainer_tables", 0))
+        self_health = collect_self_health(
+            hub=self.kernel.storage,
+            home=self.kernel.home,
+            active_sessions=signal_count + cdp_count,
+        )
         return {
             **k_status,
             "drivers": [
@@ -984,10 +1177,16 @@ class JizaiEngine:
             "audit_entries": int(audit_info.get("entries", 0)),
             "signal_sessions": signal_count,
             "signal_rules": len(self.list_signal_rules()),
-            "ooda_loops": len(self.list_ooda_loops()),
+            "ooda_loops": len(self._ooda.list_loops()) if self._ooda is not None else 0,
             "has_escalation_advisor": self.escalation_advisor is not None,
-            "escalation_advisor_available": self.ooda.advisor_available,
+            "escalation_advisor_available": (
+                self._ooda.advisor_available
+                if self._ooda is not None
+                else (not self._closed and self.escalation_advisor is not None)
+            ),
             "targets": target_count,
+            "auto_backup": self._auto_backup_status_summary(),
+            "self_health": self_health,
         }
 
     def _signal_sources(self, roi_hwnd, roi, roi_lang, extra_sources):
@@ -1110,8 +1309,9 @@ class JizaiEngine:
             for _, closing in guards:
                 closing.set()
             guard = self._signal_guards[session_id]
-        for sid in aliases:
-            self.ooda.stop_for_target(session_id=sid)
+        if self._ooda is not None:
+            for sid in aliases:
+                self._ooda.stop_for_target(session_id=sid)
         with ExitStack() as stack:
             for lock, _ in guards:
                 stack.enter_context(lock)
@@ -1154,6 +1354,8 @@ class JizaiEngine:
         return self.staging.reject_candidate(candidate_id, **options)
 
     def save_signal_rule(self, rule):
+        from jizaihou.compiler.signal_trigger import SignalTriggerRule
+
         if not isinstance(rule, SignalTriggerRule):
             rule = SignalTriggerRule.from_dict(rule)
         self.kernel.storage.save_signal_rule(rule.to_dict())
@@ -1161,11 +1363,21 @@ class JizaiEngine:
 
     def get_signal_rule(self, rule_id):
         data = self.kernel.storage.get_signal_rule(rule_id)
-        return SignalTriggerRule.from_dict(data) if data is not None else None
+        if data is None:
+            return None
+        from jizaihou.compiler.signal_trigger import SignalTriggerRule
+
+        return SignalTriggerRule.from_dict(data)
 
     def list_signal_rules(self, *, target_id=None, enabled_only=False, include_global=False):
-        return [SignalTriggerRule.from_dict(data) for data in self.kernel.storage.list_signal_rules(
-            target_id=target_id, enabled_only=enabled_only, include_global=include_global)]
+        rows = self.kernel.storage.list_signal_rules(
+            target_id=target_id, enabled_only=enabled_only, include_global=include_global
+        )
+        if not rows:
+            return []
+        from jizaihou.compiler.signal_trigger import SignalTriggerRule
+
+        return [SignalTriggerRule.from_dict(data) for data in rows]
 
     def delete_signal_rule(self, rule_id):
         return self.kernel.storage.delete_signal_rule(rule_id)
@@ -1179,10 +1391,14 @@ class JizaiEngine:
         return self.ooda.start_loop(loop_id, session_id, **options)
 
     def stop_ooda_loop(self, loop_id):
-        return self.ooda.stop_loop(loop_id)
+        if self._ooda is None:
+            return False
+        return self._ooda.stop_loop(loop_id)
 
     def list_ooda_loops(self):
-        return self.ooda.list_loops()
+        if self._ooda is None:
+            return []
+        return self._ooda.list_loops()
 
     def locate_anchor(
         self,
@@ -1227,7 +1443,7 @@ class JizaiEngine:
         table: Any = None,
     ) -> LiveStateSlot | NativeProcessSlot:
         """登记已有槽实例，或按原有 (slot_id, root) 形式构造新槽。"""
-        is_new_slot = not isinstance(slot_id, (LiveStateSlot, NativeProcessSlot))
+        is_new_slot = not (isinstance(slot_id, LiveStateSlot) or _is_native_slot(slot_id))
         if not is_new_slot:
             if root is not _STATE_ROOT_UNSET:
                 raise TypeError("root must be omitted when registering an existing state slot")
@@ -1306,6 +1522,8 @@ class JizaiEngine:
         max_files: int = 150,
         force_rescan: bool = False,
     ) -> tuple[JizaiTrainerTable, bool]:
+        from jizaihou.analyzer.trainer_table import JizaiTrainerTable, compute_repo_fingerprint
+
         root = Path(repo_root).resolve()
         effective_name = (app_name or root.name or "app").strip()
         fingerprint = compute_repo_fingerprint(root, max_files=max_files)
@@ -1441,6 +1659,9 @@ class JizaiEngine:
         max_undo: int = 128,
     ) -> NativeProcessSlot:
         """Attach a native OS process as a guarded NativeProcessSlot (defaults to inspect_only=True)."""
+        from jizaihou.backends.win32_memory import AntiCheatGuard
+        from jizaihou.state.native_slot import NativeProcessSlot
+
         effective_slot_id = (slot_id or f"native:{pid}").strip()
         effective_app = (app_name or f"pid_{pid}").strip()
         effective_guard = AntiCheatGuard() if guard is _STATE_ROOT_UNSET else guard
@@ -1490,7 +1711,7 @@ class JizaiEngine:
         with self._provider_lock, self._target_lock:
             matched_ids: list[str] = []
             for sid, slot in list(self.state_slots.items()):
-                if not isinstance(slot, NativeProcessSlot):
+                if not _is_native_slot(slot):
                     continue
                 if isinstance(pid_or_slot_id, int) and not isinstance(pid_or_slot_id, bool):
                     if slot.pid == pid_or_slot_id:
@@ -1516,10 +1737,29 @@ class JizaiEngine:
             raise RuntimeError("Browser reuse disabled")
         return self.cdp_connections.scope(owner)
 
+    def manage_cdp_page(self, action, connection_id, **options):
+        manager = self.cdp_connections
+        if not manager or manager.owner is None:
+            raise PermissionError("Missing browser task")
+        result = manager.manage_page(manager.owner, connection_id, action, options)
+        if action == "cdp_close" and result["ok"]:
+            with self._target_lock:
+                slots = self._browser_slots.get(manager.owner, {})
+                for name, slot in tuple(slots.items()):
+                    if not slot._session.connected:
+                        del slots[name]
+        self.audit_ledger.append("browser_page_action", {"action": action, "ok": result["ok"]})
+        return result
+
     def cdp_slot(self, name):
         if self.cdp_connections:
             with self._target_lock:
-                return self._browser_slots.get(self.cdp_connections.owner, {}).get(name)
+                slots = self._browser_slots.get(self.cdp_connections.owner, {})
+                slot = slots.get(name)
+                if slot is not None and not slot._session.connected:
+                    del slots[name]
+                    return None
+                return slot
         return None
 
     def _retire_browser(self, browser):
@@ -1542,7 +1782,7 @@ class JizaiEngine:
             slots = self._browser_slots.setdefault(manager.owner, {})
             if self._closed or not page.connected or slot_id in self.state_slots or slot_id in self.targets:
                 raise ValueError("Unavailable slot")
-            if slot_id in slots or any(s._session is page for s in slots.values()):
+            if self.cdp_slot(slot_id) or any(s._session is page for s in slots.values()):
                 raise ValueError("Slot or page already mounted")
             slot = CdpVirtualStateSlot(slot_id, session=page, root_expr="globalThis")
             slots[slot_id] = slot
@@ -1828,6 +2068,8 @@ class JizaiEngine:
                     diagnostic["error"] = insp.error or "Probe returned no value"
             except Exception as exc:
                 diagnostic["error"] = str(exc)
+            from jizaihou.analyzer.trainer_table import JizaiTrainerTable, StateAddressEntry
+
             entry = StateAddressEntry(
                 address=clean_name, kind=diagnostic["value_type"], source_file="<runtime_scan>",
                 lineno=1, writable=bool(writable), summary=str(summary or f"Promoted from {clean_path}"),
@@ -1898,6 +2140,8 @@ class JizaiEngine:
         if not effective_app:
             effective_app = str(target or "app").strip() or "app"
 
+        from jizaihou.analyzer.trainer_table import BaseCommandEntry, JizaiTrainerTable
+
         entry = BaseCommandEntry(
             name=clean_name,
             category=str(category or "mutate").strip() or "mutate",
@@ -1950,6 +2194,9 @@ class JizaiEngine:
         record = self.kernel.storage.get_trainer_table(app_name)
         if record is None or not isinstance(record.get("table"), Mapping):
             raise KeyError(f"No stored trainer table for {app_name!r}")
+        from jizaihou.analyzer.jct_bundle import export_jct_bundle
+        from jizaihou.analyzer.trainer_table import JizaiTrainerTable
+
         table = JizaiTrainerTable.from_dict(record["table"])
         payload = export_jct_bundle(table, output_path, author=author, notes=notes)
         return {
@@ -1978,6 +2225,13 @@ class JizaiEngine:
         save: bool = True,
     ) -> dict[str, Any]:
         """Import a .jct.json bundle with optional repo/slot fuzzy structural rebinding."""
+        from jizaihou.analyzer.jct_bundle import (
+            load_jct_bundle,
+            rebind_bundle_to_slot,
+            rebind_bundle_to_table,
+        )
+        from jizaihou.analyzer.trainer_table import JizaiTrainerTable
+
         bundle = load_jct_bundle(jct_path, verify_checksum=True)
         table = bundle.table
         report = None
@@ -2127,6 +2381,12 @@ class JizaiEngine:
             self._cdp_action.reset(token)
         self.kernel.storage.record_receipt(intent, receipt)
         self.kernel.hooks.emit("after_act", {"receipt": receipt.to_dict()})
+        mgr = self._backup_manager
+        if mgr is not None and mgr.policy.enabled:
+            try:
+                mgr.maybe_backup(reason="event")
+            except Exception:
+                logging.getLogger(__name__).warning("Auto-backup on event failed", exc_info=True)
         return receipt
 
     def compile_skill(

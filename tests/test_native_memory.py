@@ -453,10 +453,32 @@ class NativeMemoryTests(unittest.TestCase):
                 return 1
             api.Process32FirstW.side_effect, api.Process32NextW.return_value = process_first, 0
             api.Module32FirstW.side_effect, api.Module32NextW.return_value = module_first, 0
-            api.OpenProcess.side_effect = [101, 102]
+            open_handles = iter([101, 102])
+            def open_proc(access, inherit, pid):
+                if access == 0x1000:
+                    return 99
+                return next(open_handles)
+            def query_image(handle, flags, buf, size_ptr):
+                self.assertEqual((handle, flags), (99, 0))
+                buf.value = r"C:\Apps\demo.exe"
+                return 1
+            api.OpenProcess.side_effect = open_proc
+            api.QueryFullProcessImageNameW.side_effect = query_image
             ro = backend.open_process(42)
             rw = backend.open_process(42, writable=True)
-            self.assertEqual([call.args[0] for call in api.OpenProcess.call_args_list], [0x410, 0x438])
+            self.assertEqual(
+                [call.args[0] for call in api.OpenProcess.call_args_list if call.args[0] != 0x1000],
+                [0x410, 0x438],
+            )
+            self.assertGreaterEqual(
+                sum(1 for call in api.OpenProcess.call_args_list if call.args == (0x1000, False, 42)),
+                2,
+            )
+            self.assertGreaterEqual(
+                sum(1 for call in api.CloseHandle.call_args_list if call.args == (99,)),
+                2,
+            )
+            self.assertEqual(backend.list_processes(), [ProcessInfo(42, "demo.exe", r"C:\Apps\demo.exe")])
             self.assertEqual(backend.list_modules(42), [ModuleInfo("demo.exe", 0x1000, 256)])
             last_error.return_value = 87
             def query(handle, address, pointer, size):
@@ -487,6 +509,83 @@ class NativeMemoryTests(unittest.TestCase):
             with self.assertRaisesRegex(MemoryBackendError, "enumeration failed"):
                 backend.list_processes()
             self.assertEqual(api.CloseHandle.call_args.args, (9,))
+
+    def test_win32_list_processes_exe_path_retry_fallback_and_handle_cleanup(self):
+        import ctypes as c
+        from types import SimpleNamespace
+        api = Mock()
+        entries = [
+            (0, "[System Process]"),
+            (10, "ok.exe"),
+            (20, "long.exe"),
+            (30, "denied.exe"),
+            (40, "oserr_open.exe"),
+            (50, "query_fail.exe"),
+            (60, "query_oserr.exe"),
+        ]
+        state = {"idx": 0, "last_err": 18, "closed": []}
+        with patch("jizaihou.backends.win32_memory.os", SimpleNamespace(name="nt")), \
+                patch.object(c, "WinDLL", return_value=api, create=True), \
+                patch.object(c, "get_last_error", side_effect=lambda: state["last_err"], create=True):
+            backend = Win32ProcessMemoryBackend()
+            api.CreateToolhelp32Snapshot.return_value = 7
+            def fill_next(snapshot, pointer):
+                if state["idx"] >= len(entries):
+                    state["last_err"] = 18
+                    return 0
+                pid, name = entries[state["idx"]]
+                state["idx"] += 1
+                pointer._obj.pid, pointer._obj.name = pid, name
+                return 1
+            api.Process32FirstW.side_effect = fill_next
+            api.Process32NextW.side_effect = fill_next
+            def close_handle(h):
+                state["closed"].append(h)
+                return 1
+            api.CloseHandle.side_effect = close_handle
+            def open_proc(access, inherit, pid):
+                self.assertEqual((access, inherit), (0x1000, False))
+                if pid == 30:
+                    return 0
+                if pid == 40:
+                    raise OSError("access denied")
+                return 1000 + pid
+            api.OpenProcess.side_effect = open_proc
+            long_path = "C:\\" + ("d" * 1200) + "\\long.exe"
+            def query_image(handle, flags, buf, size_ptr):
+                self.assertEqual(flags, 0)
+                if handle == 1010:
+                    buf.value = r"C:\Games\ok.exe"
+                    return 1
+                if handle == 1020:
+                    if size_ptr._obj.value < len(long_path) + 1:
+                        state["last_err"] = 122
+                        return 0
+                    buf.value = long_path
+                    return 1
+                if handle == 1050:
+                    state["last_err"] = 5
+                    return 0
+                if handle == 1060:
+                    raise OSError("query exploded")
+                return 0
+            api.QueryFullProcessImageNameW.side_effect = query_image
+
+            procs = backend.list_processes()
+            self.assertEqual(
+                procs,
+                [
+                    ProcessInfo(0, "[System Process]", ""),
+                    ProcessInfo(10, "ok.exe", r"C:\Games\ok.exe"),
+                    ProcessInfo(20, "long.exe", long_path),
+                    ProcessInfo(30, "denied.exe", ""),
+                    ProcessInfo(40, "oserr_open.exe", ""),
+                    ProcessInfo(50, "query_fail.exe", ""),
+                    ProcessInfo(60, "query_oserr.exe", ""),
+                ],
+            )
+            # Snapshot handle 7 and every opened temporary query handle (1010, 1020, 1050, 1060) must be closed.
+            self.assertEqual(state["closed"], [7, 1010, 1020, 1050, 1060])
 
 
 if __name__ == "__main__":

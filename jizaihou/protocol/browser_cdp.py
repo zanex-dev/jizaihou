@@ -53,6 +53,40 @@ class BrowserCdp:
             self._dispatch()
             return [p for p in pages if p["targetId"] in self._available]
 
+    def create_page(self, url="about:blank", *, new_window=False, background=True):
+        if type(new_window) is not bool or type(background) is not bool:
+            raise ValueError("Expected boolean new_window and background")
+        if not isinstance(url, str) or any(ch.isspace() or ord(ch) < 32 for ch in url):
+            raise ValueError("Invalid page URL")
+        if url != "about:blank":
+            parsed = urlsplit(url)
+            if (parsed.scheme not in ("https", "http") or not parsed.hostname or
+                    parsed.username is not None or "\\" in url or parsed.port == 0):
+                raise ValueError("Expected HTTP(S) URL without credentials or about:blank")
+        with self.lock:
+            params = {"url": url, "newWindow": new_window, "background": background}
+            key = self.session.call("Target.createTarget", params).get("targetId")
+            if not isinstance(key, str) or not re.fullmatch("[A-Za-z0-9_-]+", key):
+                raise CdpProtocolError("Invalid target ID after page creation")
+            self._available.add(key)
+            self._dispatch()
+            return key
+
+    def control_page(self, target_id, *, close):
+        with self.lock:
+            self._dispatch()
+            if target_id not in self._available:
+                raise ValueError("Unknown browser page")
+            params = {"targetId": target_id}
+            if close:
+                if self.session.call("Target.closeTarget", params).get("success") is not True:
+                    raise CdpProtocolError("Browser refused to close page")
+                self._available.discard(target_id)
+                self._forget(target_id)
+            else:
+                self.session.call("Target.activateTarget", params)
+            self._dispatch()
+
     def attach(self, target_id):
         with self.lock:
             self._dispatch()

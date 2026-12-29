@@ -84,7 +84,7 @@ class Wave6DiscoveryTests(unittest.TestCase):
 class Wave6FocusTests(unittest.TestCase):
     def setUp(self):
         self.now = 0.
-        self.api = SimpleNamespace(IsWindow=Mock(return_value=True), IsIconic=Mock(return_value=False),
+        self.api = SimpleNamespace(IsWindow=Mock(return_value=True), IsIconic=Mock(return_value=False), ShowWindow=Mock(),
                                    SetForegroundWindow=Mock(), GetForegroundWindow=Mock(side_effect=lambda: 7 if self.now >= .1 else 8))
         self.probe = SimpleNamespace(get_idle_seconds=lambda: .8 if self.now >= .2 else 0.,
                                      get_cursor_pos=lambda: (100, 100), get_screen_size=lambda: (1920, 1080))
@@ -114,6 +114,52 @@ class Wave6FocusTests(unittest.TestCase):
         receipt = self.execute()
         self.assertFalse(receipt.ok)
         self.assertIn('final guard refused', receipt.error)
+
+    def test_single_inputs_wait_passively_for_user_focus_and_800ms_idle(self):
+        self.probe.get_idle_seconds = lambda: .799 if self.now < .2 else .8
+        for operation, params in (('click', {'x': 1, 'y': 2}), ('type_text', {'text': 'x'}),
+                                  ('key_press', {'key': 'A'}), ('hotkey', {'chord': 'ctrl+A'})):
+            with self.subTest(operation=operation):
+                self.now = 0.
+                dispatch = Mock(return_value={})
+                setattr(self.driver._input_backend, operation, dispatch)
+                result = self.driver.execute(ActionIntent(operation, 'desktop', operation, params={
+                    'hwnd': 7, 'await_user_focus_ms': 1000, **params}))
+                self.assertTrue(result.ok, result.error)
+                self.assertEqual(result.post_diff['phase'], 'ready')
+                self.assertEqual(self.now, .2)
+                dispatch.assert_called_once()
+                self.api.SetForegroundWindow.assert_not_called()
+                self.api.ShowWindow.assert_not_called()
+
+    def test_only_explicit_focus_can_restore_and_request_foreground(self):
+        self.api.IsIconic.return_value = True
+        self.api.ShowWindow.side_effect = lambda hwnd, command: setattr(self.api.IsIconic, 'return_value', False)
+        self.api.GetForegroundWindow.side_effect = lambda: 8 if self.api.IsIconic.return_value else 7
+        self.driver._input_backend.type_text = Mock(return_value={})
+        result = self.driver.execute(ActionIntent('text', 'desktop', 'type_text', params={
+            'hwnd': 7, 'text': 'x', 'await_user_focus_ms': 150, 'ignore_human_yield': True}))
+        self.assertFalse(result.ok)
+        self.assertEqual((result.post_diff['phase'], result.post_diff['reason_code']), ('focus', 'foreground_lock'))
+        self.assertTrue(result.post_diff['needs_user_focus'])
+        self.assertEqual(result.post_diff['waited_ms'], 150)
+        self.driver._input_backend.type_text.assert_not_called()
+        self.api.ShowWindow.assert_not_called()
+        self.api.SetForegroundWindow.assert_not_called()
+        self.assertTrue(self.execute().ok)
+        self.api.ShowWindow.assert_called_once()
+        self.api.SetForegroundWindow.assert_called_once()
+
+    def test_zero_budget_preserves_350ms_idle_threshold_without_waiting(self):
+        self.driver._input_backend.type_text = Mock(return_value={})
+        intent = ActionIntent('text', 'desktop', 'type_text', params={'hwnd': 7, 'text': 'x'})
+        self.probe.get_idle_seconds = lambda: .349
+        self.assertFalse(self.driver.execute(intent).ok)
+        self.probe.get_idle_seconds = lambda: .35
+        self.assertTrue(self.driver.execute(intent).ok)
+        self.assertEqual(self.now, 0.)
+        self.driver._input_backend.type_text.assert_called_once_with(7, 'x')
+        self.api.SetForegroundWindow.assert_not_called()
 
     def test_timeout_cancel_corner_and_invalid_budget(self):
         default = self.driver._input_backend.focus_window(7)
@@ -155,7 +201,7 @@ class Wave6FocusTests(unittest.TestCase):
         self.driver._input_backend.type_text.assert_not_called()
 
     def test_engine_wires_focus_wait_and_dispatches_only_after_idle(self):
-        backend = SimpleNamespace(focus_window=self.driver._input_backend.focus_window, type_text=Mock(return_value={}))
+        backend = SimpleNamespace(focus_window=Mock(wraps=self.driver._input_backend.focus_window), type_text=Mock(return_value={}))
         windows = SimpleNamespace(get_window_geometry=lambda hwnd: WindowGeometry(hwnd, 1, 'mock', '', 0, 0, 100, 80, is_foreground=self.now >= .1))
         with TemporaryDirectory() as tmp, JizaiEngine(home=tmp, load_plugins=False, probe=windows, input_probe=self.probe,
                                                      input_backend=backend, capture_backend=Mock()) as engine:
@@ -163,6 +209,8 @@ class Wave6FocusTests(unittest.TestCase):
             self.assertTrue(result.ok, result.error)
             self.assertGreaterEqual(self.now, .2)
             backend.type_text.assert_called_once_with(7, 'x')
+            backend.focus_window.assert_not_called()
+            self.api.GetForegroundWindow.assert_not_called()
 
     def test_cancel_at_ready_and_idle_probe_budget_overrun_never_dispatch(self):
         self.api.GetForegroundWindow.side_effect = lambda: 7

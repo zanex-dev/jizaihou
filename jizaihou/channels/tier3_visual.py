@@ -691,13 +691,14 @@ class Tier3VisualFallbackDriver:
         started: float,
     ) -> ActionReceipt:
         action_spec = {**intent.params, "operation": intent.operation, "target": intent.target}
-        from jizaihou.backends.win32_actuation import Win32TargetStateError
+        from jizaihou.backends.win32_actuation import Win32InputBackend, Win32TargetStateError, wait_for_user_focus
         wait_result = None
         click_coords = None
         budget = intent.params.get("await_user_focus_ms", 0)
         ignore_human_yield = intent.params.get("ignore_human_yield", False)
         if budget:
-            wait_deadline = time.monotonic() + budget / 1000
+            wait_started = time.monotonic()
+            wait_deadline = wait_started + budget / 1000
         if budget or ignore_human_yield:
             if self._live_guard is None or self._probe is None:
                 raise ValueError("Focus wait or ignore_human_yield requires a live guard and window probe")
@@ -706,9 +707,16 @@ class Tier3VisualFallbackDriver:
                 return ActionReceipt(intent.intent_id, False, channel_used=self.tier, pre_guard_passed=False, error="Target window not found")
         if budget or (ignore_human_yield and intent.operation == "window_focus"):
             try:
-                wait_result = self._input_backend.focus_window(hwnd, await_user_focus_ms=budget,
-                    human_guard=self._guard if self._guard is not None else guard, cancel_event=getattr(self._runner, "_global_stop", None),
-                    **({"ignore_human_yield": True} if ignore_human_yield else {}))
+                human_guard = self._guard if self._guard is not None else guard
+                cancel_event = getattr(self._runner, "_global_stop", None)
+                if intent.operation == "window_focus":
+                    wait_result = self._input_backend.focus_window(hwnd, await_user_focus_ms=budget,
+                        human_guard=human_guard, cancel_event=cancel_event,
+                        **({"ignore_human_yield": True} if ignore_human_yield else {}))
+                else:
+                    wait_result = wait_for_user_focus(hwnd, started=wait_started, await_user_focus_ms=budget,
+                        human_guard=human_guard, cancel_event=cancel_event, ignore_human_yield=ignore_human_yield,
+                        probe=None if isinstance(self._input_backend, Win32InputBackend) else self._probe)
                 if not wait_result.get("focused"):
                     return ActionReceipt(intent.intent_id, False, channel_used=self.tier, pre_guard_passed=False,
                         post_diff=wait_result, error=wait_result["host_hint"], elapsed_ms=(time.perf_counter() - started) * 1000)

@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import socket
 import struct
 import time
@@ -150,13 +151,23 @@ def _ws_recv_message(sock: socket.socket, buf: bytearray, *, deadline=None, pong
             return msg_opcode, b"".join(fragments)
 
 
-def _ws_handshake(sock: socket.socket, host: str, port: int, path: str) -> bytearray:
+class DevToolsApproval:
+    """Optional browser grant held only in memory, never in a receipt or repr."""
+
+    token: str | None = None
+
+
+def _ws_handshake(sock: socket.socket, host: str, port: int, path: str,
+                  *, approval: DevToolsApproval | None = None) -> bytearray:
     """Perform RFC 6455 HTTP/1.1 Upgrade handshake and return any leftover bytes."""
     key = base64.b64encode(os.urandom(16)).decode("ascii")
     expected_accept = base64.b64encode(
         hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
     ).decode("ascii")
     host_header = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    auth = ""
+    if approval is not None and approval.token:
+        auth = f"X-DevTools-Auth-Token: {approval.token}\r\n"
     request = (
         f"GET {path} HTTP/1.1\r\n"
         f"Host: {host_header}\r\n"
@@ -164,6 +175,7 @@ def _ws_handshake(sock: socket.socket, host: str, port: int, path: str) -> bytea
         "Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {key}\r\n"
         "Sec-WebSocket-Version: 13\r\n"
+        f"{auth}"
         "\r\n"
     ).encode("ascii")
     sock.sendall(request)
@@ -182,18 +194,26 @@ def _ws_handshake(sock: socket.socket, host: str, port: int, path: str) -> bytea
     leftover = bytearray(raw[header_end + 4 :])
 
     lines = header_bytes.decode("iso-8859-1").split("\r\n")
-    if not lines or " 101 " not in lines[0]:
-        raise CdpProtocolError(f"WebSocket upgrade rejected: {lines[0] if lines else 'empty'}")
+    if not re.match(r"^HTTP/1\.1 101(?: |$)", lines[0]):
+        if approval is not None and lines[0].startswith("HTTP/1.1 403"):
+            approval.token = None
+        raise CdpProtocolError("WebSocket upgrade rejected")
 
     headers: dict[str, str] = {}
+    grants = []
     for line in lines[1:]:
         if ":" in line:
             k, v = line.split(":", 1)
             headers[k.strip().lower()] = v.strip()
+            if k.lower() == "x-devtools-auth-token":
+                grants.append(v.strip(" \t"))
 
     if headers.get("sec-websocket-accept") != expected_accept:
         raise CdpProtocolError("Invalid Sec-WebSocket-Accept header in handshake response")
 
+    # A token-authenticated upgrade usually omits this header. Keep the prior grant.
+    if approval is not None and grants:
+        approval.token = grants[0] if len(grants) == 1 and re.fullmatch(r"[!-~]{1,512}", grants[0]) else None
     return leftover
 
 
@@ -347,6 +367,49 @@ class LoopbackCdpClient:
                 break
         return compact
 
+    def dispatch_dom(self, ws_url: str, selector: str, *, text: str | None = None,
+                     timeout: float | None = None) -> dict[str, Any]:
+        """Apply one operation to one element without focusing the window."""
+        if not isinstance(selector, str) or not selector.strip():
+            raise ValueError("Expected a non-empty CSS selector")
+        script = """((selector, text) => {
+            let matches;
+            try { matches = document.querySelectorAll(selector); }
+            catch { return {ok:false, error:"invalid_selector"}; }
+            if (!matches.length) return {ok:false, error:"selector_not_found"};
+            if (matches.length !== 1) return {ok:false, error:"ambiguous_selector"};
+            const el = matches[0];
+            if (el.matches(":disabled") || el.closest('[inert], [aria-disabled="true"]'))
+                return {ok:false, error:"element_disabled"};
+            if (text === null) {
+                if (typeof el.click !== "function") return {ok:false, error:"not_clickable"};
+                el.click();
+            } else {
+                const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype :
+                    el instanceof HTMLInputElement && ["text","email","search","tel","url"].includes(el.type)
+                    ? HTMLInputElement.prototype : null;
+                if (!proto || el.readOnly) return {ok:false, error:"not_editable"};
+                Object.getOwnPropertyDescriptor(proto, "value").set.call(el, text);
+                el.dispatchEvent(new Event("input", {bubbles:true, composed:true}));
+                el.dispatchEvent(new Event("change", {bubbles:true}));
+            }
+            return {ok:true};
+        })"""
+        expression = f"{script}({json.dumps(selector)}, {json.dumps(text)})"
+        result = self.evaluate_js(ws_url, expression, timeout=timeout)
+        reply = result.get("result", {}).get("value")
+        if not isinstance(reply, dict):
+            raise CdpProtocolError("DOM action failed")
+        if reply.get("ok") is not True:
+            raise CdpProtocolError(reply.get("error", "DOM action failed"))
+        return reply
+
+    def check_mouse_target(self, ws_url: str, *, timeout: float | None = None) -> None:
+        if self._page is not None:
+            visibility = self.evaluate_js(ws_url, "document.hidden", timeout=timeout)
+            if visibility.get("result", {}).get("value") is True:
+                raise ValueError("Hidden page: use a CSS selector or activate the page first")
+
     def dispatch_click(
         self,
         ws_url: str,
@@ -357,6 +420,7 @@ class LoopbackCdpClient:
         click_count: int = 1,
         timeout: float | None = None,
     ) -> dict[str, Any]:
+        self.check_mouse_target(ws_url, timeout=timeout)
         self.call_method(
             ws_url,
             "Input.dispatchMouseEvent",
@@ -456,6 +520,8 @@ class Tier1CdpDriver:
                     timeout=timeout,
                 )
             elif op == "cdp_call":
+                if page and params["method"] == "Input.dispatchMouseEvent":
+                    client.check_mouse_target(ws_url, timeout=timeout)
                 out = client.call_method(
                     ws_url,
                     params["method"],
@@ -476,6 +542,14 @@ class Tier1CdpDriver:
                     max_nodes=int(params.get("max_nodes", 200)),
                     timeout=timeout,
                 )
+            elif op in ("dispatch_click", "insert_text") and "selector" in params:
+                text = params.get("text") if op == "insert_text" else None
+                if op == "insert_text" and not isinstance(text, str):
+                    raise ValueError("Expected text for insert_text")
+                if op == "dispatch_click" and (params.get("button", "left") != "left"
+                                               or params.get("click_count", 1) != 1):
+                    raise ValueError("CSS selector supports a single left click")
+                out = client.dispatch_dom(ws_url, params["selector"], text=text, timeout=timeout)
             elif op == "dispatch_click":
                 out = client.dispatch_click(
                     ws_url,

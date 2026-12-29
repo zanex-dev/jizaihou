@@ -182,6 +182,7 @@ class Win32ProcessMemoryBackend:
         import ctypes as c
         from ctypes import wintypes as w
         self._c = c
+        self._w = w
         self._api = c.WinDLL("kernel32", use_last_error=True)
         self.handles = {}
         class ProcessEntry(c.Structure):
@@ -204,6 +205,7 @@ class Win32ProcessMemoryBackend:
             "CreateToolhelp32Snapshot": ([w.DWORD, w.DWORD], w.HANDLE),
             "OpenProcess": ([w.DWORD, w.BOOL, w.DWORD], w.HANDLE),
             "CloseHandle": ([w.HANDLE], w.BOOL),
+            "QueryFullProcessImageNameW": ([w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD)], w.BOOL),
             "VirtualQueryEx": ([w.HANDLE, c.c_void_p, c.POINTER(MemoryInfo), c.c_size_t], c.c_size_t),
             "ReadProcessMemory": ([w.HANDLE, c.c_void_p, c.c_void_p, c.c_size_t, c.POINTER(c.c_size_t)], w.BOOL),
             "WriteProcessMemory": ([w.HANDLE, c.c_void_p, c.c_void_p, c.c_size_t, c.POINTER(c.c_size_t)], w.BOOL),
@@ -237,8 +239,40 @@ class Win32ProcessMemoryBackend:
             if not api.CloseHandle(snapshot):
                 raise MemoryBackendError(f"CloseHandle(snapshot) failed: {c.get_last_error()}")
 
+    def _query_exe_path(self, pid):
+        if pid <= 0:
+            return ""
+        c, w, api = self._c, self._w, self._api
+        try:
+            raw = api.OpenProcess(0x1000, False, pid)
+        except OSError:
+            return ""
+        if not raw:
+            return ""
+        try:
+            for capacity in (1024, 32768):
+                buf = c.create_unicode_buffer(capacity)
+                size = w.DWORD(capacity)
+                try:
+                    ok = api.QueryFullProcessImageNameW(raw, 0, buf, c.byref(size))
+                except OSError:
+                    return ""
+                if ok:
+                    return buf.value
+                if c.get_last_error() != 122:  # ERROR_INSUFFICIENT_BUFFER
+                    return ""
+            return ""
+        finally:
+            try:
+                api.CloseHandle(raw)
+            except OSError:
+                pass
+
     def list_processes(self):
-        return self._snapshot(0, False)
+        return [
+            ProcessInfo(proc.pid, proc.name, self._query_exe_path(proc.pid))
+            for proc in self._snapshot(0, False)
+        ]
 
     def list_modules(self, pid):
         _pid(pid)

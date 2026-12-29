@@ -34,6 +34,14 @@ _BM_CLICK = 0x00F5
 _WM_SETTEXT = 0x000C
 
 
+def _node_query(intent: ActionIntent) -> str:
+    query = intent.params.get("query")
+    if query is None:
+        # Hosts often repeat the window handle in target. It cannot identify a control.
+        query = "" if intent.target.strip() == str(intent.params["hwnd"]) else intent.target
+    return str(query).strip()
+
+
 def _node_area(node: SemanticNode) -> int:
     _, _, width, height = node.rect
     if width <= 0 or height <= 0:
@@ -177,9 +185,9 @@ class UiaBackend(Protocol):
         self,
         hwnd: int,
         node: SemanticNode,
-        value: str,
+        value: str | bool,
     ) -> Mapping[str, Any]:
-        """Set a node's text/value without moving the physical mouse cursor."""
+        """Set text or a Toggle's boolean target. Toggle success reports before, after and changed."""
         ...
 
 
@@ -226,7 +234,7 @@ class Win32MessageUiaBackend:
         self,
         hwnd: int,
         node: SemanticNode,
-        value: str,
+        value: str | bool,
     ) -> Mapping[str, Any]:
         return self._native.set_node_value(hwnd, node, value)
 
@@ -301,7 +309,8 @@ class Tier2SemanticUiaDriver:
                 post_diff={"window_state": "minimized", "host_hint": WINDOW_STATE_HOST_HINT,
                            **execution_outcome_meta("not_started", retryable=True, fallback_allowed=False,
                                                     reason_code="window_minimized")})
-        raw_nodes = tuple(self._backend.collect_nodes(hwnd))
+        collected = self._backend.collect_nodes(hwnd)
+        raw_nodes = tuple(collected)
         window_area = self._backend.get_window_area(hwnd)
         if self._pruner.is_hollow_tree(raw_nodes, window_area):
             raise UnsupportedChannelError(
@@ -313,7 +322,8 @@ class Tier2SemanticUiaDriver:
             )
 
         if intent.operation == "snapshot":
-            return self._exec_snapshot(intent, hwnd, raw_nodes, started)
+            return self._exec_snapshot(intent, hwnd, raw_nodes, started,
+                                       getattr(collected, "truncation_reason", None))
         if intent.operation == "invoke":
             return self._exec_invoke(intent, hwnd, raw_nodes, started)
         return self._exec_set_value(intent, hwnd, raw_nodes, started)
@@ -324,16 +334,19 @@ class Tier2SemanticUiaDriver:
         hwnd: int,
         raw_nodes: tuple[SemanticNode, ...],
         started: float,
+        truncation_reason: str | None,
     ) -> ActionReceipt:
-        query = str(intent.params.get("query", intent.target))
-        max_nodes = int(intent.params.get("max_nodes", 40))
+        query = _node_query(intent)
+        max_nodes = max(0, int(intent.params.get("max_nodes", 40)))
         min_area = int(intent.params.get("min_area", 16))
-        pruned = self._pruner.prune(
-            raw_nodes,
-            query=query,
-            max_nodes=max_nodes,
-            min_area=min_area,
-        )
+        # Count query hits after visibility pruning but before limiting the ranked output.
+        ranked = self._pruner.prune(raw_nodes, query=query, max_nodes=len(raw_nodes), min_area=min_area)
+        normalized = query.lower()
+        tokens = tuple(normalized.split())
+        matched_count = sum(self._pruner.query_match_score(node, normalized, tokens) > 0 for node in ranked)
+        pruned = ranked[:max_nodes]
+        if not truncation_reason and len(ranked) > max_nodes:
+            truncation_reason = "max_nodes"
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         return ActionReceipt(
             intent_id=intent.intent_id,
@@ -344,6 +357,9 @@ class Tier2SemanticUiaDriver:
                 "nodes": [node.to_dict() for node in pruned],
                 "total_raw": len(raw_nodes),
                 "returned": len(pruned),
+                "matched_count": matched_count,
+                "truncated": truncation_reason is not None,
+                "truncation_reason": truncation_reason,
             },
             elapsed_ms=elapsed_ms,
         )
@@ -390,13 +406,14 @@ class Tier2SemanticUiaDriver:
         raw_nodes: tuple[SemanticNode, ...],
         started: float,
     ) -> ActionReceipt:
-        if "value" not in intent.params or not isinstance(intent.params["value"], str):
+        new_value = intent.params.get("value")
+        if not isinstance(new_value, (str, bool)):
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             return ActionReceipt(
                 intent_id=intent.intent_id,
                 ok=False,
                 channel_used=self.tier,
-                error="params.value must be a string for set_value",
+                error="params.value must be a string for text or a boolean for Toggle",
                 elapsed_ms=elapsed_ms,
             )
 
@@ -411,12 +428,22 @@ class Tier2SemanticUiaDriver:
                 elapsed_ms=elapsed_ms,
             )
 
-        new_value = intent.params["value"]
+        is_toggle = isinstance(new_value, bool)
         if node.is_password:
             result = {"ok": False, "error": "unsafe_password_control", **execution_outcome_meta(
                 "not_started", retryable=False, fallback_allowed=False, reason_code="unsafe_password_control")}
+        elif is_toggle and "Toggle" not in node.patterns:
+            result = {"ok": False, "error": "pattern_unavailable", **execution_outcome_meta(
+                "not_started", retryable=False, fallback_allowed=False, reason_code="pattern_unavailable")}
         else:
             result = dict(self._backend.set_node_value(hwnd, node, new_value))
+        if result.get("ok") is False:
+            diff = result
+        elif is_toggle:
+            diff = {"node_id": node.node_id, "before": result["before"], "after": result["after"],
+                    "changed": result["changed"]}
+        else:
+            diff = {"node_id": node.node_id, "before": node.value, "after": new_value}
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         return ActionReceipt(
             intent_id=intent.intent_id,
@@ -429,7 +456,7 @@ class Tier2SemanticUiaDriver:
                 "value": new_value,
                 "backend_result": result,
             },
-            post_diff=result if result.get("ok") is False else {"node_id": node.node_id, "before": node.value, "after": new_value},
+            post_diff=diff,
             error=str(result.get("error", "UIA set_value failed")) if result.get("ok") is False else None,
             elapsed_ms=elapsed_ms,
         )
@@ -446,10 +473,7 @@ class Tier2SemanticUiaDriver:
                     return node, None
             return None, f"Target semantic node not found: {node_id!r}"
 
-        raw_query = intent.params.get("query")
-        if raw_query is None:
-            raw_query = intent.target
-        query = str(raw_query).strip()
+        query = _node_query(intent)
         if not query:
             return None, f"Target semantic node not found: {intent.target!r}"
 
