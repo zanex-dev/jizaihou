@@ -85,7 +85,7 @@ finally:
 - **[Stardew Valley](https://github.com/zanex-dev/jizaihou-stardew)** for playing with one to three AI farmhands on a Windows PC. Requires the game and its mod setup.
 - **[RPG Maker](https://github.com/zanex-dev/jizai-rpg)** for inspecting VX Ace saves or connecting to MV/MZ games to view items, actors and variables.
 
-[Full technical guide](GUIDE.md) · [Protocol contract](PROTOCOL.md) · [Report a problem](https://github.com/zanex-dev/jizaihou/issues)
+[Full technical guide](GUIDE.md) · [Protocol contract](PROTOCOL.md) · [Glama MCP directory](https://glama.ai/mcp/servers/zanex-dev/jizaihou) · [Report a problem](https://github.com/zanex-dev/jizaihou/issues)
 
 ## License and contributions
 
